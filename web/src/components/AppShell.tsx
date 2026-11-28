@@ -8,6 +8,7 @@ import { Suspense, useEffect, useState } from "react";
 import { Outlet, useLocation } from "react-router";
 import { cn } from "cn";
 import { CommandPalette } from "@/components/CommandPalette";
+import { ScrollToHash } from "@/components/ScrollToHash";
 import { FilterBar } from "@/components/FilterBar";
 import { HistoryImportingBanner } from "@/components/HistoryImportingBanner";
 import { FindPlayer } from "@/components/Identity";
@@ -196,6 +197,7 @@ export function AppShell() {
 	usePageTitle(current?.label);
 	return (
 		<div className="flex min-h-svh">
+			<ScrollToHash />
 			<aside className="sticky top-0 hidden h-svh w-60 shrink-0 border-r bg-sidebar md:block">
 				<SidebarPanel search={search} />
 			</aside>

@@ -20,6 +20,7 @@ import { fmtInt, fmtPct, plural } from "@/lib/format";
 import { ACCOUNT_AGE, ACCOUNT_AGE_ORDER, countryName, languageName } from "@/lib/audience";
 import type { FilterState } from "@/lib/filters";
 import { useAnalytics, useFilters } from "@/lib/hooks";
+import { sectionAnchor } from "@/lib/sections";
 import type { DemographicDimension, DemographicsResult, RobloxDemographicBreakdown, RobloxDemographics } from "@/lib/types";
 
 /** One bar of a card. */
@@ -205,7 +206,7 @@ function RobloxCards({ r }: { r: RobloxDemographics }) {
 			{ROBLOX_CARDS.map((c) => {
 				const card = r.breakdowns[c.key];
 				return (
-					<Section key={c.key} title={c.title} description={"error" in card ? undefined : `${fmtInt(card.total)} daily active users`}>
+					<Section key={c.key} id={`roblox-${sectionAnchor(c.title)}`} title={c.title} description={"error" in card ? undefined : `${fmtInt(card.total)} daily active users`}>
 						{"error" in card ? <EmptyState>Roblox refused this card: {card.error}</EmptyState> : <BarList rows={robloxRows(c.key, card.rows)} unit="daily active user" {...(c.top ? { top: c.top } : {})} />}
 					</Section>
 				);
@@ -235,7 +236,7 @@ function OwnSection() {
 						<p className="text-xs text-muted-foreground">{plural(d.players, "player")} with a join; every filter applies, and each player counts once per card.</p>
 						<div className="grid gap-4 md:grid-cols-2">
 							{OWN_CARDS.map((c) => (
-								<Section key={c.key} title={c.title} description={c.info}>
+								<Section key={c.key} id={`ours-${sectionAnchor(c.title)}`} title={c.title} description={c.info}>
 									<BarList rows={ownRows(c.key, d)} unit="player" {...(c.top ? { top: c.top } : {})} />
 								</Section>
 							))}

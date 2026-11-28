@@ -124,6 +124,7 @@ export function RobloxAcquisition({ days, bench, onSet }: { days: number; bench?
 	const off = q.error instanceof ApiError && q.error.status === 409;
 	return (
 		<Section
+			id="acquisition"
 			title={
 				<span className="flex items-center gap-1.5">
 					Acquisition, from Roblox

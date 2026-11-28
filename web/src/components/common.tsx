@@ -7,6 +7,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ApiError } from "@/lib/api";
+import { sectionAnchor } from "@/lib/sections";
 
 export function PageHeader({ title, description, actions }: { title: string; description?: ReactNode; actions?: ReactNode }) {
 	return (
@@ -20,7 +21,12 @@ export function PageHeader({ title, description, actions }: { title: string; des
 	);
 }
 
+/**
+ * A titled card. Its `id` (the command palette jumps to it, lib/sections.ts) is `id`, else the title's anchor when the
+ * title is plain text ("Error kinds" -> "error-kinds").
+ */
 export function Section({
+	id,
 	title,
 	description,
 	actions,
@@ -28,6 +34,7 @@ export function Section({
 	className,
 	contentClassName,
 }: {
+	id?: string;
 	title?: ReactNode;
 	description?: ReactNode;
 	actions?: ReactNode;
@@ -35,8 +42,9 @@ export function Section({
 	className?: string;
 	contentClassName?: string;
 }) {
+	const anchor = id ?? (typeof title === "string" ? sectionAnchor(title) : undefined);
 	return (
-		<Card className={cn("gap-3", className)}>
+		<Card id={anchor} className={cn("scroll-mt-16 gap-3", className)}>
 			{title || description || actions ? (
 				<CardHeader>
 					{title ? <CardTitle>{title}</CardTitle> : null}

@@ -735,7 +735,6 @@ function CompareSection({ filters, marks, seqOf }: { filters: Filters; marks: De
 				</Tabs>
 			}
 		>
-			<div id="compare" className="scroll-mt-16" />
 			{mode === "around" ? (
 				<div className="flex flex-wrap items-center gap-2">
 					<Select value={around?.id ?? ""} onValueChange={setAround}>

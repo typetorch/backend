@@ -12,6 +12,7 @@ import { CalendarRange, FilterX, Link2, LogOut, Monitor, RefreshCw, SunMoon, Use
 import { useEffect } from "react";
 import { DEFAULT_RANGE, FILTER_KEYS, RANGE_LABELS, RANGE_PRESETS, type FilterState } from "./filters";
 import { canSee, NAV, NAV_GROUPS } from "./nav";
+import { anchorOf, SECTION_PAGES, SECTIONS } from "./sections";
 import type { Theme } from "./theme";
 import type { AuthInfo } from "./types";
 
@@ -50,13 +51,19 @@ export interface Command {
 	icon?: LucideIcon;
 	/** Keys shown on the right, e.g. ["Ctrl", "Enter"]. Display only: the page handles the keys itself. */
 	shortcut?: string[];
+	/** Muted text on the right (a section's page). */
+	hint?: string;
+	/** Listed only for a query (or as a recent one): the many page sections would bury the rest of an empty list. */
+	searchOnly?: boolean;
+	/** Its match score is multiplied by this (default 1): sections rank under a page that matches as well. */
+	weight?: number;
 	/** Shown only when this says so (role, page, state). */
 	when?(ctx: CommandContext): boolean;
 	run(ctx: CommandContext): void | Promise<void>;
 }
 
 /** The order groups are listed in on an empty query (unknown groups go after, page commands first of those). */
-export const GROUP_ORDER = ["Recent", "Player", "This page", "Pages", "Date range", "Filters", "View", "Account"];
+export const GROUP_ORDER = ["Recent", "Player", "This page", "Pages", "Sections", "Date range", "Filters", "View", "Account"];
 
 // ---------------------------------------------------------------- registry
 
@@ -182,6 +189,23 @@ export function builtinCommands(): Command[] {
 		when: (ctx) => canSee(item, ctx.role ? { role: ctx.role } : null),
 		run: (ctx) => ctx.navigate(withFilters(item.path, ctx.search)),
 	}));
+	// Every page's sections, tabs and chart views (lib/sections.ts): open the page there and scroll to it.
+	const sections: Command[] = SECTIONS.map((s) => {
+		const item = SECTION_PAGES.get(s.path);
+		const anchor = anchorOf(s);
+		return {
+			id: `section:${s.path}${s.params ? `?${new URLSearchParams(s.params).toString()}` : ""}#${anchor}`,
+			title: s.title,
+			group: "Sections",
+			hint: item?.label,
+			icon: item?.icon,
+			searchOnly: true,
+			weight: 0.6,
+			keywords: [item?.label ?? "", ...(s.keywords ?? [])].filter(Boolean),
+			when: (ctx) => (!item || canSee(item, ctx.role ? { role: ctx.role } : null)) && (!s.ownerOnly || ctx.role === "admin"),
+			run: (ctx) => ctx.navigate(`${withFilters(s.path, ctx.search, s.params)}${anchor ? `#${anchor}` : ""}`),
+		};
+	});
 	const ranges: Command[] = RANGE_PRESETS.map((range) => ({
 		id: `range:${range}`,
 		title: RANGE_LABELS[range],
@@ -193,6 +217,7 @@ export function builtinCommands(): Command[] {
 	}));
 	return [
 		...pages,
+		...sections,
 		...ranges,
 		{
 			id: "filters:clear",
@@ -328,13 +353,16 @@ export function rankCommands(commands: readonly Command[], query: string, ctx: C
 		const recentCommands = recent.map((id) => byId.get(id)).filter((c): c is Command => !!c);
 		const taken = new Set(recentCommands.map((c) => c.id));
 		for (const c of recentCommands) add("Recent", c);
-		const rest = visible.filter((c) => !taken.has(c.id));
+		const rest = visible.filter((c) => !taken.has(c.id) && !c.searchOnly);
 		const order = [...new Set(rest.map((c) => c.group))].sort(byGroupOrder);
 		for (const g of order) for (const c of rest) if (c.group === g) add(g, c);
 		return [...groups].map(([group, list]) => ({ group, commands: list }));
 	}
 	const scored = visible
-		.map((c, i) => ({ c, i, score: scoreCommand(c, query) }))
+		.map((c, i) => {
+			const score = scoreCommand(c, query);
+			return { c, i, score: score === null ? null : score * (c.weight ?? 1) };
+		})
 		.filter((s): s is { c: Command; i: number; score: number } => s.score !== null)
 		.sort((a, b) => b.score - a.score || a.i - b.i);
 	for (const { c } of scored) add(c.group, c);

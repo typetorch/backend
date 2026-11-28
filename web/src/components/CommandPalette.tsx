@@ -200,6 +200,7 @@ function PaletteBody({ close }: { close(): void }) {
 								>
 									{Icon ? <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden /> : <span className="size-4 shrink-0" aria-hidden />}
 									<span className="min-w-0 flex-1 truncate">{c.title}</span>
+									{c.hint ? <span className="shrink-0 text-xs text-muted-foreground">{c.hint}</span> : null}
 									{c.shortcut?.length ? (
 										<span className="flex shrink-0 gap-1" aria-hidden>
 											{c.shortcut.map((k) => (

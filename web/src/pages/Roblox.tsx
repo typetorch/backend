@@ -295,7 +295,7 @@ function ordinal(n: number): string {
 function BenchmarkCard({ spec, current, previous, bench, days, onSet }: { spec: CardSpec; current: BenchmarkPeriod; previous: BenchmarkPeriod; bench?: Benchmark; days: number; onSet(): void }) {
 	const value = spec.value(current);
 	return (
-		<Card className="gap-2 py-4">
+		<Card id={`card-${spec.id}`} className="scroll-mt-16 gap-2 py-4">
 			<CardContent className="space-y-2">
 				<div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
 					{spec.title}
@@ -579,6 +579,7 @@ function DeviceCcu({ filters }: { filters: Filters }) {
 	const span = Math.max(24, Math.min(hours, 30 * 24));
 	return (
 		<Section
+			id="concurrent-by-device"
 			title={
 				<span className="flex items-center gap-1.5">
 					Concurrent players by device
@@ -730,6 +731,7 @@ function Trends({ filters }: { filters: Filters }) {
 	const spec = TRENDS.find((t) => t.key === metric) ?? TRENDS[0];
 	return (
 		<Section
+			id="trends"
 			title={
 				<span className="flex items-center gap-1.5">
 					{step.title}

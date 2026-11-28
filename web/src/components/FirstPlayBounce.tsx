@@ -124,6 +124,7 @@ export function FirstPlayBounce() {
 	const q = useAnalytics("first-play-bounce", options, { filters: apiFilters, keepPrevious: true });
 	return (
 		<Section
+			id="first-play-bounce"
 			title={
 				<span className="flex items-center gap-1.5">
 					First play bounce rate (&lt;{barLabel(bar)})

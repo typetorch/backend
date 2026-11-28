@@ -285,6 +285,7 @@ export default function SessionTime() {
 			<div className="space-y-6">
 				<QueryState query={q} loadingRows={4}>{(r) => <Tiles s={r.summary} p={r.previous} />}</QueryState>
 				<Section
+					id="chart"
 					title={
 						<span className="flex items-center gap-1.5">
 							{spec.label}
