@@ -20,7 +20,7 @@
  *   POST /v1/sql                    { sql, limit? }: one read-only SELECT
  *   GET  /v1/storage                bytes and files per part of the data folder
  *   GET  /v1/settings               live dials from data/settings.json
- *   GET  /v1/identity?pid=|uid=     pid <-> UserId; POST /v1/identity/backfill
+ *   GET  /v1/identity?pid=|uid=|name=  pid <-> UserId (name: a Roblox username); POST /v1/identity/backfill
  *   GET  /v1/identity/resolve?pid=a,b|uid=1,2  pid <-> UserId in bulk (<= 100); admin, or the lookup token (its only route)
  *   GET  /v1/identity/<pid>/profile  the pid's UserId and its Roblox name, display name and avatar (server-side, cached)
  *   GET  /v1/place                  the game's name, live players and icon (TYPETORCH_UNIVERSE_ID, else the fleet's PlaceId; cached 60 s)
@@ -166,7 +166,7 @@ import { RobloxPlace } from "./roblox-place.ts";
 import { MAX_PRODUCT_IDS, parseIdList, RobloxProducts } from "./roblox-products.ts";
 import { RobloxServers, RobloxServersError, SEARCH_MAX, SEVERITY_PATTERN } from "./roblox-servers.ts";
 import { ACQUISITION_DAYS, OFF_MESSAGE as ANALYTICS_OFF, RobloxAnalytics, RobloxAnalyticsError } from "./roblox-analytics.ts";
-import { RobloxProfiles } from "./roblox-profiles.ts";
+import { RobloxProfiles, USERNAME_SEARCH } from "./roblox-profiles.ts";
 import { ENV_ONLY, RuntimeSettings, SETTINGS, SETTINGS_BODY_MAX, SettingsError, type SettingsActor } from "./runtime-settings.ts";
 import { SqlInputError, SqlSandbox } from "./sql.ts";
 import { handleSavedQueries, SavedQueryStore, WRITES_PER_MINUTE as SAVED_QUERY_WRITES_PER_MINUTE } from "./saved-queries.ts";
@@ -1384,6 +1384,12 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			if (uid === undefined) return json(400, { error: "uid must be a UserId (digits)" });
 			return json(200, { identities: await identities.byUid(uid) });
 		}
+		const nameText = url.searchParams.get("name");
+		if (nameText) {
+			if (!USERNAME_SEARCH.test(nameText)) return json(400, { error: "name must be a Roblox username" });
+			const uid = await robloxProfiles.resolveUsername(nameText);
+			return json(200, { identities: uid === undefined ? [] : await identities.byUid(uid) });
+		}
 		return json(200, { count: await identities.count(), backfill: Boolean(config.openCloudKey && config.universeId) });
 	}
 
@@ -1678,6 +1684,13 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		delete queryOptions.uid;
 		if (name === "players" && typeof queryOptions.search === "string" && /^\d{1,16}$/.test(queryOptions.search)) {
 			const known = await identities.byUid(Number(queryOptions.search));
+			const given = Array.isArray(queryOptions.pids) ? (queryOptions.pids as unknown[]) : [];
+			if (known.length) queryOptions.pids = [...given, ...known.map((k) => k.pid)].slice(0, 50);
+		}
+		// A Roblox username as a players search: its UserId's pids (the pid substring search still runs too).
+		if (name === "players" && typeof queryOptions.search === "string" && !/^\d+$/.test(queryOptions.search) && USERNAME_SEARCH.test(queryOptions.search)) {
+			const uid = await robloxProfiles.resolveUsername(queryOptions.search);
+			const known = uid === undefined ? [] : await identities.byUid(uid);
 			const given = Array.isArray(queryOptions.pids) ? (queryOptions.pids as unknown[]) : [];
 			if (known.length) queryOptions.pids = [...given, ...known.map((k) => k.pid)].slice(0, 50);
 		}

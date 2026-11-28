@@ -24,10 +24,16 @@ const PID = /^[A-Za-z0-9_-]{1,64}$/;
 
 const UID = /^\d{1,16}$/;
 
-/** A pid, or a UserId mapped to its most recently seen pid (undefined when the server doesn't know it). */
+/** A Roblox username (the server resolves it to a UserId, then its pids). */
+const USERNAME = /^@?[A-Za-z0-9_]{3,20}$/;
+
+/** A pid, or a UserId / username mapped to its most recently seen pid (undefined when the server doesn't know it). */
 async function pidFor(text: string): Promise<string | undefined> {
 	if (UID.test(text)) {
 		const known = await api.identity({ uid: text }).catch(() => []);
+		if (known.length) return known[0].pid;
+	} else if (USERNAME.test(text)) {
+		const known = await api.identity({ name: text.replace(/^@/, "") }).catch(() => []);
 		if (known.length) return known[0].pid;
 	}
 	return PID.test(text) && text.length >= 8 ? text : undefined;
@@ -42,7 +48,7 @@ function PlayerList({ selected, onPick, initial }: { selected: string; onPick(pi
 		setSearch(initial);
 	}, [initial]);
 	useEffect(() => {
-		const timer = setTimeout(() => setSearch(text.trim()), 400);
+		const timer = setTimeout(() => setSearch(text.trim().replace(/^@/, "")), 400);
 		return () => clearTimeout(timer);
 	}, [text]);
 	const [sort, setSort] = useState<SortSpec | undefined>();
@@ -56,15 +62,15 @@ function PlayerList({ selected, onPick, initial }: { selected: string; onPick(pi
 	return (
 		<Section
 			title="Players"
-			description="The 100 first in the sort you pick (most recent by default). Search by part of a pid, or by a UserId."
+			description="The 100 first in the sort you pick (most recent by default). Search by part of a pid, a UserId or a Roblox username."
 			contentClassName="space-y-3"
 		>
 			<div className="flex gap-2">
 				<div className="relative flex-1">
 					<Search className="pointer-events-none absolute top-2 left-2 size-4 text-muted-foreground" />
-					<Input aria-label="Search pid or UserId" className="h-8 pl-8" placeholder="pid, part of one, or a UserId" value={text} onChange={(e) => setText(e.target.value)} />
+					<Input aria-label="Search pid, UserId or username" className="h-8 pl-8" placeholder="pid, part of one, a UserId or a username" value={text} onChange={(e) => setText(e.target.value)} />
 				</div>
-				{(PID.test(text.trim()) && text.trim().length >= 8) || UID.test(text.trim()) ? (
+				{(PID.test(text.trim()) && text.trim().length >= 8) || UID.test(text.trim()) || USERNAME.test(text.trim()) ? (
 					<Button
 						size="sm"
 						variant="outline"
@@ -81,8 +87,8 @@ function PlayerList({ selected, onPick, initial }: { selected: string; onPick(pi
 				) : null}
 			</div>
 			{!valid ? <p className="text-xs text-muted-foreground">A pid has only letters, digits, _ and -.</p> : null}
-			{missing ? <p className="text-xs text-muted-foreground">No player found for UserId {missing}.</p> : null}
-			<QueryState query={q} isEmpty={(d) => d.players.length === 0} empty={search ? "No pid matches." : "No players in this range."}>
+			{missing ? <p className="text-xs text-muted-foreground">No player found for {UID.test(missing) ? "UserId " : ""}{missing}.</p> : null}
+			<QueryState query={q} isEmpty={(d) => d.players.length === 0} empty={search ? "No pid, UserId or username matches." : "No players in this range."}>
 				{(data) => (
 					<DataTable
 						id="players-list"

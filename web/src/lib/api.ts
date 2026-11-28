@@ -237,8 +237,8 @@ export function createApi(options: ApiOptions = {}) {
 		/** What the server keeps on disk (measured at most every 30 s). */
 		storage: (signal?: AbortSignal) => get<StorageReport>("/v1/storage", signal),
 		/** pid <-> UserId: the identities of a pid or a UserId (most recently seen first). */
-		identity: (who: { pid: string } | { uid: number | string }, signal?: AbortSignal) =>
-			get<{ identities: Identity[] }>(`/v1/identity${qs("pid" in who ? { pid: who.pid } : { uid: String(who.uid) })}`, signal).then((r) => r.identities),
+		identity: (who: { pid: string } | { uid: number | string } | { name: string }, signal?: AbortSignal) =>
+			get<{ identities: Identity[] }>(`/v1/identity${qs("pid" in who ? { pid: who.pid } : "uid" in who ? { uid: String(who.uid) } : { name: who.name })}`, signal).then((r) => r.identities),
 		/** How many pids are mapped, and whether the server can backfill older ones from the DataStore. */
 		identitySummary: (signal?: AbortSignal) => get<{ count: number; backfill: boolean }>("/v1/identity", signal),
 		backfillIdentities: (pageToken?: string, signal?: AbortSignal) => post<BackfillResult>("/v1/identity/backfill", pageToken ? { pageToken } : {}, signal),

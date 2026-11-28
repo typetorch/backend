@@ -13,6 +13,9 @@ import { RateLimiter } from "./http.ts";
 
 export const ROBLOX_USERS_URL = "https://users.roblox.com/v1/users/";
 export const ROBLOX_HEADSHOT_URL = "https://thumbnails.roblox.com/v1/users/avatar-headshot";
+export const ROBLOX_USERNAMES_URL = "https://users.roblox.com/v1/usernames/users";
+/** A Roblox username as typed in a search (3-20 letters, digits or `_`, an optional leading `@`). */
+export const USERNAME_SEARCH = /^@?[A-Za-z0-9_]{3,20}$/;
 /** The largest answer read from either API (a user or one thumbnail is well under 2 KB). */
 const MAX_BODY = 64 * 1024;
 
@@ -63,6 +66,8 @@ const USERNAME = /^[A-Za-z0-9_]{1,32}$/;
 
 export class RobloxProfiles {
 	private readonly cache = new Map<number, Entry>();
+	/** Username (lowercase) -> UserId (null: no such user), from the usernames API. */
+	private readonly names = new Map<string, { userId: number | null; expires: number }>();
 	private readonly inFlight = new Map<number, Promise<ProfileAnswer>>();
 	private readonly doFetch: (input: string, init?: RequestInit) => Promise<Response>;
 	private readonly clock: () => number;
@@ -104,6 +109,40 @@ export class RobloxProfiles {
 			else if (p.displayName && p.displayName.toLowerCase() === want) display.push(userId);
 		}
 		return [...exact, ...display].slice(0, limit);
+	}
+
+	/**
+	 * The UserId of a username (case-insensitive): memory first (a cached profile or an earlier lookup), else one POST to
+	 * Roblox's usernames API (same rate limit and timeout as profiles). undefined when there is no such user, the name
+	 * isn't a username, or Roblox didn't answer.
+	 */
+	async resolveUsername(name: string): Promise<number | undefined> {
+		if (!USERNAME_SEARCH.test(name)) return undefined;
+		const want = name.replace(/^@/, "").toLowerCase();
+		const now = this.clock();
+		const known = this.names.get(want);
+		if (known && known.expires > now) return known.userId ?? undefined;
+		for (const [userId, entry] of this.cache) if (entry.answer.profile.name?.toLowerCase() === want) return userId;
+		if (!this.limiter.take("roblox")) return known?.userId ?? undefined;
+		const answer = await this.postJson(ROBLOX_USERNAMES_URL, { usernames: [want], excludeBannedUsers: false });
+		if (answer.status !== 200 || !("body" in answer)) {
+			if (answer.status === 400) this.rememberName(want, null, this.ttlMs);
+			return known?.userId ?? undefined;
+		}
+		const data = typeof answer.body === "object" && answer.body !== null ? (answer.body as { data?: unknown }).data : undefined;
+		const item = Array.isArray(data)
+			? data.find((d): d is Record<string, unknown> => typeof d === "object" && d !== null && typeof (d as { requestedUsername?: unknown }).requestedUsername === "string" && ((d as { requestedUsername: string }).requestedUsername.toLowerCase() === want))
+			: undefined;
+		const userId = item && Number.isSafeInteger(item.id) && (item.id as number) > 0 ? (item.id as number) : null;
+		if (!Array.isArray(data)) return known?.userId ?? undefined;
+		this.rememberName(want, userId, userId === null ? this.failTtlMs * 10 : this.ttlMs);
+		return userId ?? undefined;
+	}
+
+	private rememberName(name: string, userId: number | null, ttl: number): void {
+		this.names.delete(name);
+		this.names.set(name, { userId, expires: this.clock() + ttl });
+		while (this.names.size > this.maxEntries) this.names.delete(this.names.keys().next().value as string);
 	}
 
 	/** A UserId's profile from memory only (no lookup, no rate limit used), and whether it is still fresh; undefined when not cached. */
@@ -185,10 +224,32 @@ export class RobloxProfiles {
 		}
 	}
 
-	private async fetchJson(url: string, signal: AbortSignal): Promise<Fetched> {
+	/** One POST of a JSON body, with the same deadline as getJson. */
+	private async postJson(url: string, body: unknown): Promise<Fetched> {
+		const controller = new AbortController();
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const deadline = new Promise<Fetched>((resolve) => {
+			timer = setTimeout(() => {
+				controller.abort();
+				resolve({ status: 0 });
+			}, this.timeoutMs);
+		});
+		try {
+			return await Promise.race([this.fetchJson(url, controller.signal, body), deadline]);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	private async fetchJson(url: string, signal: AbortSignal, body?: unknown): Promise<Fetched> {
 		let response: Response;
 		try {
-			response = await this.doFetch(url, { headers: { accept: "application/json" }, redirect: "error", signal });
+			response = await this.doFetch(
+				url,
+				body === undefined
+					? { headers: { accept: "application/json" }, redirect: "error", signal }
+					: { method: "POST", headers: { accept: "application/json", "content-type": "application/json" }, body: JSON.stringify(body), redirect: "error", signal },
+			);
 		} catch {
 			return { status: 0 };
 		}

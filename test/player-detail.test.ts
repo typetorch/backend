@@ -5,7 +5,7 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { gzipSync } from "node:zlib";
-import { ROBLOX_HEADSHOT_URL, ROBLOX_USERS_URL, RobloxProfiles } from "../src/server/roblox-profiles.ts";
+import { ROBLOX_HEADSHOT_URL, ROBLOX_USERNAMES_URL, ROBLOX_USERS_URL, RobloxProfiles } from "../src/server/roblox-profiles.ts";
 import { ADMIN, API, T0, asJson, bearer, cookieOf, harness, json, type Harness } from "./harness.ts";
 
 const XT = { "x-typetorch": "1" };
@@ -314,5 +314,25 @@ describe("player-stats over HTTP", () => {
 		expect(r.result.totals).toMatchObject({ sessions: 0, robux: 0, firstSeen: null });
 		expect(r.result.series.length).toBe(7);
 		expect(r.result.uid).toBeUndefined();
+	});
+});
+
+describe("RobloxProfiles.resolveUsername (players search by username)", () => {
+	test("one POST to the usernames API, cached after, case-insensitive; unknown names and non-usernames are undefined", async () => {
+		const calls: { url: string; body: string }[] = [];
+		const f = (async (url: string, init?: RequestInit) => {
+			calls.push({ url, body: String(init?.body) });
+			const want = (JSON.parse(String(init?.body)) as { usernames: string[] }).usernames[0];
+			const data = want === "phasenull_dev" ? [{ requestedUsername: want, id: 42, name: "phasenull_dev" }] : [];
+			return new Response(JSON.stringify({ data }), { status: 200 });
+		}) as typeof fetch;
+		const profiles = new RobloxProfiles({ fetch: f });
+		expect(await profiles.resolveUsername("Phasenull_Dev")).toBe(42);
+		expect(await profiles.resolveUsername("@phasenull_dev")).toBe(42);
+		expect(calls.length).toBe(1);
+		expect(calls[0].url).toBe(ROBLOX_USERNAMES_URL);
+		expect(await profiles.resolveUsername("nobody_here")).toBeUndefined();
+		expect(await profiles.resolveUsername("not a name")).toBeUndefined();
+		expect(calls.length).toBe(2);
 	});
 });
