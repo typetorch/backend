@@ -30,6 +30,8 @@ import {
 	checkLoopLag,
 	checkMemory,
 	checkNewErrorKinds,
+	checkUiRegression,
+	type UiRegressionInput,
 	type DeployInfo,
 	type DiskNow,
 	type DiskSample,
@@ -88,6 +90,11 @@ export interface EvaluatorOptions {
 	disk: () => DiskNow | null;
 	settings: () => BackendAlertSettings;
 	raise: (alert: RaisedAlert) => Promise<unknown>;
+	/**
+	 * The latest deploy's UI lint against the build before it (the uiRegression rule). Slow (seconds per session), so it
+	 * runs in the background at most every `everyMinutes`; the rule reads the last answer. Null: no deploy with a build.
+	 */
+	uiRegression?: () => Promise<UiRegressionInput | null>;
 	/** Each tick's fleet sample, once taken (the mobile app's CCU history). Must not throw. */
 	onSample?: (sample: Sample) => void;
 	clock?: () => number;
@@ -138,6 +145,8 @@ export class BackendAlerts {
 	private readonly lastRaised = new Map<string, number>();
 	private readonly sentTimes: number[] = [];
 	private readonly verdicts = new Map<RuleId, { state: RuleState; note: string }>();
+	/** The uiRegression lint: the last answer, when it was asked, and whether one is running. */
+	private ui: { last: UiRegressionInput | null; askedAt: number; running: boolean } = { last: null, askedAt: -Infinity, running: false };
 	private readonly raisedAt = new Map<RuleId, number>();
 	private diskSamples: DiskSample[] | undefined;
 	private lastDiskHour = -1;
@@ -204,6 +213,30 @@ export class BackendAlerts {
 			async () => {
 				const deploy = await this.latestDeploy();
 				return checkNewErrorKinds(deploy, deploy ? await this.newKinds(deploy, now, q("errorNewAfterDeploy")) : [], now, q("errorNewAfterDeploy"));
+			},
+		]);
+		runs.push([
+			"uiRegression",
+			async () => {
+				const p = q("uiRegression") as { minSessions: number; sharePercent: number; hours: number; everyMinutes: number; lowToo: number };
+				const deploy = await this.latestDeploy();
+				if (!this.o.uiRegression) return { state: "waiting", note: "not wired on this server" };
+				const inWindow = deploy && deploy.artifact && now <= deploy.at + p.hours * HOUR;
+				const stale = !this.ui.last || this.ui.last.deploy.seq !== deploy?.seq || now - this.ui.askedAt >= p.everyMinutes * MINUTE;
+				if (inWindow && stale && !this.ui.running) {
+					this.ui.running = true;
+					this.ui.askedAt = now;
+					const ask = this.o.uiRegression;
+					void ask()
+						.then((answer) => {
+							this.ui.last = answer;
+						})
+						.catch((e) => this.log(`backend alert uiRegression: the lint failed (${(e as Error).message.slice(0, 160)})`))
+						.finally(() => {
+							this.ui.running = false;
+						});
+				}
+				return checkUiRegression(this.ui.last, deploy, now, p);
 			},
 		]);
 		runs.push(["ccuDrop", () => checkCcuDrop(this.samples, now, q("ccuDrop"), tickMs)]);

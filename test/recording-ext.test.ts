@@ -216,16 +216,31 @@ describe("tt-ext-1 decoding", () => {
 		const oldChunk = parseTtExt1Chunk(old.finish());
 		const node = oldChunk.records.find((r) => r.tag === 20 && r.id === 1) as Extract<(typeof oldChunk.records)[number], { tag: 20 }>;
 		expect(node.fields).toEqual({ rect: [1, 2, 3, 4], order: 1, background: { color: "#010203", transparency: 0 }, gradient: { keys: [[0, "#000000"]], rotation: 0 } });
-		// a newer recorder: second-mask bit 2 (two bytes this decoder can't read) after a known group; the next record decodes
+		// a newer recorder: second-mask bit 3 (two bytes this decoder can't read) after a known group; the next record decodes
 		const newer = new ExtChunkWriter({ keyframe: true })
 			.keyframe()
-			.uiNode(0, 65535, 9, { order: 1, rect: [0, 0, 10, 10], group: [0.2, 1, 2, 3], moreUnknown: { bits: 4, bytes: [7, 7] } })
+			.uiNode(0, 65535, 9, { order: 1, rect: [0, 0, 10, 10], group: [0.2, 1, 2, 3], moreUnknown: { bits: 8, bytes: [7, 7] } })
 			.uiGone(0, 50);
 		const chunk = parseTtExt1Chunk(newer.finish());
 		expect(chunk.records.map((r) => r.tag)).toEqual([2, 20, 22]);
 		const first = chunk.records[1] as Extract<(typeof chunk.records)[number], { tag: 20 }>;
 		expect(first.fields).toEqual({ order: 1, rect: [0, 0, 10, 10], group: { transparency: 0.2, color: "#010203" } });
 		expect(chunk.skipped).toBe(0);
+	});
+
+	test("names (second-mask bit 2, framework 0.7.6): a string id, resolved; 65535 and empty are none", () => {
+		const c = new ExtChunkWriter({ keyframe: true })
+			.keyframe()
+			.string(0, "HUD")
+			.string(1, "Crosshair")
+			.string(2, "")
+			.uiNode(0, 65535, 0, { order: 1, rect: [0, 0, 800, 600], name: 0 })
+			.uiNode(1, 0, 1, { rect: [395, 295, 10, 10], order: 2, background: [1, 2, 3, 0], name: 1, textScale: 2 })
+			.uiNode(2, 0, 1, { rect: [0, 0, 1, 1], order: 3, background: [1, 2, 3, 0], name: 2 })
+			.uiNode(3, 0, 1, { rect: [0, 0, 1, 1], order: 4, background: [1, 2, 3, 0], name: 65535 });
+		const x = decodeTtExt1([c.row(0, T0)], T0);
+		expect(x.ui.map((n) => n.f.name)).toEqual(["HUD", "Crosshair", undefined, undefined]);
+		expect(x.ui[1]?.f.textScale).toBe(2);
 	});
 
 	test("a lost chunk: everything alive ends at the last decoded moment; decoding resumes at the next keyframe chunk", () => {

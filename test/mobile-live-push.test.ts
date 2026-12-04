@@ -313,11 +313,11 @@ describe("mobile live and push through the app", () => {
 		const ok = await register(token, { token: PUSH_A, milestones: true });
 		expect(ok.status).toBe(200);
 		const text = await ok.text();
-		expect(JSON.parse(text)).toEqual({ ok: true, milestones: true });
+		expect(JSON.parse(text)).toEqual({ ok: true, milestones: true, alerts: false });
 		expect(text).not.toContain("aaaa");
-		expect(await registration(id)).toEqual({ pushToken: PUSH_A, milestones: true });
-		expect(await asJson(await register(token, { token: PUSH_C, milestones: false }))).toEqual({ ok: true, milestones: false });
-		expect(await registration(id)).toEqual({ pushToken: PUSH_C, milestones: false });
+		expect(await registration(id)).toEqual({ pushToken: PUSH_A, milestones: true, alerts: false });
+		expect(await asJson(await register(token, { token: PUSH_C, milestones: false }))).toEqual({ ok: true, milestones: false, alerts: false });
+		expect(await registration(id)).toEqual({ pushToken: PUSH_C, milestones: false, alerts: false });
 		// The same phone under a second token: the older registration goes (one push per phone).
 		const other = await mint();
 		expect((await register(other.token, { token: PUSH_C, milestones: true })).status).toBe(200);
@@ -349,7 +349,7 @@ describe("mobile live and push through the app", () => {
 		await register(c.token, { token: PUSH_C, milestones: true });
 		const refreshed = await asJson(await h.call("/v1/auth/mobile/refresh", { method: "POST", headers: bearer(c.token), ip: ip() }));
 		expect(await registration(c.id)).toBeUndefined();
-		expect(await registration(refreshed.id)).toEqual({ pushToken: PUSH_C, milestones: true });
+		expect(await registration(refreshed.id)).toEqual({ pushToken: PUSH_C, milestones: true, alerts: false });
 
 		const d = await mint();
 		await register(d.token, { token: PUSH_A, milestones: true });
@@ -396,9 +396,26 @@ describe("mobile live and push through the app", () => {
 		fake.down = true;
 		expect((await testPush(token)).status).toBe(502);
 		fake.down = false;
-		expect(await registration(id)).toEqual({ pushToken: PUSH_B, milestones: false });
+		expect(await registration(id)).toEqual({ pushToken: PUSH_B, milestones: false, alerts: false });
 		await unregister(token);
 		h.setNow(T0);
+	});
+
+	test("alert pushes: opt-in `alerts` on the registration; sendAlerts reaches only those; a bad value 400", async () => {
+		const yes = await mint("Alerts on");
+		const no = await mint("Alerts off");
+		expect((await register(yes.token, { token: PUSH_A, milestones: false, alerts: "yes" })).status).toBe(400);
+		const ok = await register(yes.token, { token: PUSH_A, milestones: false, alerts: true });
+		expect(await asJson(ok)).toEqual({ ok: true, milestones: false, alerts: true });
+		await register(no.token, { token: PUSH_B, milestones: true });
+		expect(await registration(yes.id)).toEqual({ pushToken: PUSH_A, milestones: false, alerts: true });
+		expect(await registration(no.id)).toEqual({ pushToken: PUSH_B, milestones: true, alerts: false });
+		fake.pushes = [];
+		const sent = await h.app.mobilePush.sendAlerts((to) => ({ to, title: "UI regression", body: "x", channelId: "alerts" }));
+		expect(sent.sent).toBe(1);
+		expect(fake.pushes.map((p) => p.to)).toEqual([PUSH_A]);
+		await unregister(yes.token);
+		await unregister(no.token);
 	});
 
 	test("a CCU milestone: the alert goes where alerts go, and a push to every registration with milestones on", async () => {
@@ -440,7 +457,7 @@ describe("mobile live and push through the app", () => {
 		expect(await h.app.mobilePush.checkReceipts()).toBe(1);
 		expect(fake.receiptsAsked.at(-1)).toContain(ticketId);
 		expect(await registration(on.id)).toBeUndefined();
-		expect(await registration(off.id)).toEqual({ pushToken: PUSH_B, milestones: false });
+		expect(await registration(off.id)).toEqual({ pushToken: PUSH_B, milestones: false, alerts: false });
 		// Expo down: the evaluator goes on (the push failure is logged, never thrown).
 		await register(on.token, { token: PUSH_A, milestones: true });
 		fake.down = true;
