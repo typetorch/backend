@@ -18,6 +18,8 @@
  *        churn also each player's notification opt-in for owners)
  *   GET  /v1/rollups/<daily|players|player_days|edges>?from=&to=&pid=&limit=   (from / to: dates, or unix ms / ISO instants)
  *   POST /v1/sql                    { sql, limit? }: one read-only SELECT
+ *   GET  /v1/recordings/<sid>/frame.png | sheet.png | ui | ui-lint | summary, GET /v1/recordings/ui-lint, POST /v1/mcp
+ *        replays for agents: frames of the recorded UI, the UI lint, an MCP server (agent-replays.ts; read-only, web too)
  *   GET  /v1/storage                bytes and files per part of the data folder
  *   GET  /v1/settings               live dials from data/settings.json
  *   GET  /v1/identity?pid=|uid=|name=  pid <-> UserId (name: a Roblox username); POST /v1/identity/backfill
@@ -127,6 +129,7 @@ import { RemoteDebugWaker } from "../fleet/remote-debug-wake.ts";
 import { LiveDebugHub } from "../fleet/live-debug.ts";
 import { handleLiveDebug, isLiveDebugPath, STREAM_POSTS_PER_MINUTE } from "../fleet/live-debug-http.ts";
 import { describeQueries, isQueryName, renderQuery } from "../queries/index.ts";
+import { createAgentReplays, isAgentReplayPath } from "./agent-replays.ts";
 import { ALERT_TICK_MS, BackendAlerts, diskOf } from "../alerts/evaluator.ts";
 import { runtimeName, serve, type Served } from "../runtime.ts";
 import { validateSettings } from "../settings.ts";
@@ -307,7 +310,7 @@ const RESOLVE_PER_MINUTE = 60;
  * The only non-GET routes the web role may call: the two read-only query routes (a POST body carries the filters / the
  * SELECT; nothing changes). Every other POST / PUT / PATCH / DELETE is refused to that role before any handler runs.
  */
-const WEB_POST_ALLOWED = /^\/v1\/(query\/[A-Za-z-]+|sql)$/;
+const WEB_POST_ALLOWED = /^\/v1\/(query\/[A-Za-z-]+|sql|mcp)$/;
 const READ_METHODS = new Set(["GET", "HEAD"]);
 const OAUTH_COOKIE = "tt_oauth";
 const OAUTH_PATH = "/v1/auth/roblox";
@@ -807,6 +810,20 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	const images = new ImageStore({ dataDir: config.dataDir, clock, log, ...(options.fetch ? { fetch: options.fetch } : {}), ...(options.manualJobs ? { auto: false } : {}) });
 	const anims = new AnimStore({ dataDir: config.dataDir, clock, log, ...(options.fetch ? { fetch: options.fetch } : {}), ...options.mapExport });
 	installImageStore(images);
+	// Replays for agents (frames, the UI lint, MCP): queries run as POST /v1/query/<name> would (src/server/agent-replays.ts).
+	const agentReplays = createAgentReplays({
+		async query(name, filters, options) {
+			const res = await query(new Request("http://local/v1/query/" + name, { method: "POST", body: JSON.stringify({ filters, options }) }), name);
+			const body = (await res.json()) as { result?: unknown; error?: string };
+			return res.ok ? { ok: true, result: body.result } : { ok: false, status: res.status, error: body.error ?? `query failed (${res.status})` };
+		},
+		queries: describeQueries,
+		imageBytes(id) {
+			const answer = images.get(id);
+			return answer.state === "stored" && answer.type === "png" ? answer.bytes : null;
+		},
+		now: clock,
+	});
 	installAnimStore(anims);
 	const maps = new MapStore({ dataDir: config.dataDir, clock, log, noteImages: (ids) => images.note(ids), ...(options.fetch ? { fetch: options.fetch } : {}), ...options.mapExport });
 	const assetsLimiter = new RateLimiter(1200, clock);
@@ -4117,6 +4134,14 @@ ${goesTo}
 			}
 			// Live events: every reader sees them and their reports; owners schedule and cancel (`manage`, audited).
 			if (path === "/v1/live-events" || path.startsWith("/v1/live-events/")) return liveEventsRoute(req, path, url, manage);
+			// Replays for agents: frames, the UI lint, a summary, and the MCP server (read-only, every signed-in role).
+			if (isAgentReplayPath(path)) {
+				if (path !== "/v1/mcp") {
+					const warehouse = analyticsOr();
+					if (warehouse instanceof Response) return warehouse;
+				}
+				return agentReplays.handle(req, path, url);
+			}
 			const q = /^\/v1\/query\/([A-Za-z-]+)$/.exec(path);
 			if (q) return method === "POST" ? query(req, q[1], gate.principal.role === "admin") : json(405, { error: "POST only" });
 			const r = /^\/v1\/rollups\/(daily|players|edges|player_days)$/.exec(path);

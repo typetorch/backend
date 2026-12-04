@@ -868,6 +868,9 @@ server is `/api`. They hold no data or settings, and answer `404` outside `TYPET
 A new route goes into `ROUTES` in `src/server/openapi.ts`: `test/openapi.test.ts` fails when `app.ts` answers a path the
 spec doesn't list.
 
+For recorded sessions there is also an MCP server, `POST /v1/mcp`, whose tools return images of what players' screens
+showed and the UI lint: see [Replays for agents](#replays-for-agents-frames-ui-lint-mcp).
+
 ## Deploy on Coolify
 
 The backend builds from this repo into one container: the root `Dockerfile` builds the explorer and runs the server;
@@ -2035,6 +2038,48 @@ animations their Animators play) and the on-screen UI tree. Today's queries keep
   shows its path and fields), click / tap rings, the latest button / screen / prompt, and "AFK". Images (clothing, UI)
   come from `GET /api/v1/images/<id>` (200 the PNG, 202 retried, 404 a placeholder). Under the timeline: AFK spans, the
   captions strip and an FPS strip (View records, else the client tech rows). "Free camera" orbits the same scene.
+
+### Replays for agents (frames, UI lint, MCP)
+
+What a person finds by watching an extended replay, as images and findings an LLM agent can read without a browser
+(`src/server/agent-replays.ts`; every signed-in role, read-only). Made after a tutorial bubble covered the crosshair on
+phones for days and only a person watching a recording noticed.
+
+- **Frames** (`src/render/`): `GET /v1/recordings/<sid>/frame.png?t=12.5s` draws the recorded screen at that moment on
+  the server: every visible UI node (backgrounds with corners and gradients, strokes, images from the image store,
+  text in a stand-in font: DejaVu Sans Bold as an embedded bitmap, `scripts/gen-font.py`), the screen centre as a
+  magenta ring (where a crosshair sits), the top bar inset and recent taps. `labels=1` numbers the nodes,
+  `highlight=4,5` outlines some, `w` caps the width (960). Not drawn: the 3D world (a flat background), rotation,
+  9-slice, the real fonts. The explorer's Player view stays the faithful one. `sheet.png` is a contact sheet (24
+  frames over the session, or `every` / `from_t` / `to_t`); `ui?t=` the visible nodes as JSON (i, class path, box,
+  text, text px). Pure TypeScript (PNG through `node:zlib`), no browser and no native module.
+- **UI lint** (`src/recording-ui-lint.ts`): `GET /v1/recordings/<sid>/ui-lint` walks the recorded UI at every change
+  and reports, with the node, its text, the screen time (at least 500 ms) and a moment to render:
+  `center-occluded` (high: something drawn over the crosshair. The session's crosshair is learned: a top-level
+  container that stays small and near the centre and was centred on it at least once; while it is drawn, what it
+  draws, with its ScreenGui's hit markers and combo text, is the zone to keep clear, wherever it sits (crosshairs sit
+  off the exact centre and kick with recoil). A game without one gets a square at the screen centre, while no
+  full-screen menu is open), `offscreen` (text or a button past the screen edge),
+  `small-text` (under 12 px on phones / tablets, 9 elsewhere), `small-touch-target` (a button under 32 px on phones /
+  tablets), `text-overlap` (text of two ScreenGuis over each other), `text-overflow` (low: one-line text wider than its
+  box, estimated). `GET /v1/recordings/ui-lint?dev=phone&days=7` runs it over the latest extended sessions (`limit`
+  10, max 25; a session takes 0.5-3 s the first time, results are kept) and groups the issues by rule, node path and text, with how many sessions and devices and an example.
+  Nodes have no names on the wire, so paths are `ScreenGui[2]/Frame[1]/TextLabel[1]` (class and index among siblings).
+- **Summary**: `GET /v1/recordings/<sid>/summary`, one session in a page (device, viewports, maps, a timeline of taps
+  with their screen position, buttons, screens, prompts and game events, fps, AFK, the lint's counts).
+- **MCP**: `POST /v1/mcp` is an MCP server (Streamable HTTP, JSON answers, no SSE; protocol 2025-06-18, 2025-03-26 and
+  2024-11-05) with tools `list_recordings`, `replay_summary`, `render_frame` and `contact_sheet` (image results),
+  `ui_tree`, `ui_lint`, `ui_lint_recent`, `list_queries` and `run_query` (any logical query, as `POST /v1/query`).
+  Tool failures (an unknown session, no extended recording) come back as results with `isError`, so the agent can
+  adjust. For Claude Code, with a read-only [mobile app token](#mobile-app) of a viewer (or the admin token):
+
+  ```sh
+  claude mcp add --transport http typetorch https://backend.example.com/v1/mcp --header "Authorization: Bearer ttm_..."
+  ```
+
+Every route takes `days` (how far back to find the session, default 30) or `from` / `to`; a session without tt-ext-1
+rows answers 409 (no UI to draw). The last 8 replays and 300 decoded images are kept in memory for a minute / until
+pushed out, so stepping through one session decodes it once.
 
 ## Cloudflare Basin setup
 
