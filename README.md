@@ -2076,7 +2076,8 @@ phones for days and only a person watching a recording noticed.
   post-deploy check for the latest deploy (or `seq`, `art`, `branch`): the build's recorded sessions (devices, quits),
   that diff and a verdict. The **UI regression** alert rule (`backend_ui_regression`, [Backend alerts](#backend-alerts))
   runs the same diff in the background every 20 minutes for 24 hours after a deploy and raises one alert per new
-  problem seen in at least 30% of the linted sessions (3 at least; high and medium severity), with a frame link. It also
+  problem seen in at least 30% of the linted sessions (3 at least; high and medium severity), with a frame link and
+  without the UI text (it can show players' names; the alert goes to the webhook and phones). It also
   goes as a push to the phones that turned **Alerts** on in the mobile app (`POST /v1/mobile/push` `alerts: true`).
 - **Last screens**: `GET /v1/recordings/last-screens.png` draws what the newest quitters (`why` left, extended) saw 1 s
   before the end, one frame each; `last-screens` lists them with their last taps, buttons and screens. On the

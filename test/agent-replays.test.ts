@@ -239,7 +239,7 @@ describe("MCP over the app", () => {
 describe("uiRegression rule", () => {
 	const deploy = { seq: 12, branch: "prod", artifact: "new-1", at: 1_000_000 };
 	const q = { minSessions: 3, sharePercent: 30, hours: 24, lowToo: 0 };
-	const issue = (rule: string, severity: string, sessions: number) => ({ key: `${rule}|HUD/Bubble|`, rule, severity, path: "TutorialGuide/Bubble", sessions, devices: { phone: sessions }, example: { sid: "s1", at: 4000 } });
+	const issue = (rule: string, severity: string, sessions: number) => ({ key: `${rule}|HUD/Bubble|`, rule, severity, path: "TutorialGuide/Bubble", text: "Hi WolfToast_23", sessions, devices: { phone: sessions }, example: { sid: "s1", at: 4000 } });
 	const input = (sessions: number, issues: UiRegressionInput["issues"]): UiRegressionInput => ({ deploy, base: "old-1", sessions, issues, at: 1_100_000 });
 	test("waits for a deploy, a lint of this deploy and enough sessions; quiet after the window", () => {
 		expect(checkUiRegression(null, null, 1_100_000, q).state).toBe("waiting");
@@ -255,6 +255,7 @@ describe("uiRegression rule", () => {
 		expect(v.findings).toHaveLength(1);
 		expect(v.findings[0]).toMatchObject({ key: "12:center-occluded|HUD/Bubble|", seq: 12, artifact: "new-1", details: { lint: "center-occluded", sid: "s1", at: 4000, frame: "/v1/recordings/s1/frame.png?t=4000" } });
 		expect(v.findings[0]?.message).toContain("in 4 of 10 sessions (4 phone)");
+		expect(JSON.stringify(v.findings[0])).not.toContain("WolfToast");
 		const low = checkUiRegression(input(10, [issue("text-overflow", "low", 9)]), deploy, 1_100_000, { ...q, lowToo: 1 });
 		expect(low.state).toBe("firing");
 	});

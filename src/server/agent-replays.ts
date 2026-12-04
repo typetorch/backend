@@ -81,7 +81,17 @@ export interface UiBuildDiff {
 
 /** A path the same on a ScreenGui the game re-created (the unnamed ScreenGui's index dropped). */
 const stablePath = (path: string) => path.replace(/^ScreenGui\[\d+\]/, "ScreenGui");
-const groupKey = (rule: string, path: string, text: string | undefined) => `${rule}|${stablePath(path)}|${(text ?? "").replace(/\d+/g, "#")}`;
+/**
+ * The same problem across sessions and builds. Named paths (framework 0.7.6) are stable: rule + path + text. Class-index
+ * paths shift between sessions (a ScreenGui's index, sibling counts), so a text problem there is keyed by its class
+ * and text instead, and a textless one by its path without the ScreenGui's index.
+ */
+const groupKey = (rule: string, path: string, text: string | undefined, cls = "") => {
+	const words = (text ?? "").replace(/\d+/g, "#").replace(/\s+/g, " ").trim();
+	const named = path.split("/").some((part) => !/\[\d+\]$/.test(part));
+	if (!named && words) return `${rule}|${cls}|${words}`;
+	return `${rule}|${stablePath(path)}|${words}`;
+};
 
 /** Who called the MCP endpoint: the request (its Authorization / cookie) and its address. */
 export interface Caller {
@@ -338,7 +348,7 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 			}
 			const seen = new Set<string>();
 			for (const i of result.issues) {
-				const key = groupKey(i.rule, i.path, i.text);
+				const key = groupKey(i.rule, i.path, i.text, i.cls);
 				let g = groups.get(key);
 				if (!g) {
 					g = { key, rule: i.rule, severity: i.severity, path: i.path, ...(i.text ? { text: i.text } : {}), sessions: 0, devices: {}, ms: 0, example: { sid: s.sid, at: i.at, detail: i.detail } };
@@ -440,7 +450,7 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 		const base = typeof input.base === "string" && input.base ? input.base : (previous?.artifact ?? null);
 		const days = deploy.at ? Math.max(1, Math.ceil((deps.now() - deploy.at) / DAY_MS) + 1) : 7;
 		const filters: Record<string, unknown> = { ...rangeOf({ days: Math.min(days, 30) }), art };
-		const list = (await run("recording-sessions", filters, { limit: 2000 })) as { total: number; sessions: { dev: string; why: string | null; extended?: boolean; seconds: number }[] };
+		const list = (await run("recording-sessions", filters, { limit: 500 })) as { total: number; sessions: { dev: string; why: string | null; extended?: boolean; seconds: number }[] };
 		const devices: Record<string, number> = {};
 		for (const x of list.sessions) devices[x.dev] = (devices[x.dev] ?? 0) + 1;
 		const left = list.sessions.filter((x) => x.why === "left").length;
@@ -448,7 +458,7 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 		const out: Record<string, unknown> = {
 			deploy: deploy.seq ? { seq: deploy.seq, branch: deploy.branch, artifact: art, at: new Date(deploy.at).toISOString() } : { artifact: art },
 			previous: base ? { artifact: base, ...(previous && previous.artifact === base ? { seq: previous.seq, at: new Date(previous.at).toISOString() } : {}) } : null,
-			recordings: { sessions: list.sessions.length, extended: list.sessions.filter((x) => x.extended).length, devices, quitInRecording: left },
+			recordings: { sessions: list.total ?? list.sessions.length, ...(list.total > list.sessions.length ? { listed: list.sessions.length } : {}), extended: list.sessions.filter((x) => x.extended).length, devices, quitInRecording: left },
 			ui: { linted: ui.sessions, baseLinted: ui.baseSessions, newIssues: ui.newIssues.slice(0, 20), fixed: ui.fixed.slice(0, 10).map((g) => `${g.rule} ${g.path}${g.text ? ` "${g.text}"` : ""}`), persisting: ui.persisting },
 		};
 		if (caller && deps.read) {

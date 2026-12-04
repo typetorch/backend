@@ -131,8 +131,10 @@ export function checkUiRegression(input: UiRegressionInput | null | undefined, d
 				.join(", ");
 			return {
 				key: `${deploy.seq}:${i.key}`,
-				message: `UI regression after deploy seq ${deploy.seq}: ${i.rule} on ${shortText(i.path, 80)}${i.text ? ` "${shortText(i.text, 40)}"` : ""} in ${i.sessions} of ${input.sessions} sessions (${devices})`,
-				details: { lint: i.rule, severity: i.severity, path: i.path, text: i.text ?? null, sessions: i.sessions, of: input.sessions, base: input.base, sid: i.example.sid, at: i.example.at, frame: `/v1/recordings/${i.example.sid}/frame.png?t=${i.example.at}` },
+				// No UI text in the alert: it can show players' names, and alerts go to the webhook and to phones. The path
+				// and the moment (sid, at) are enough to open it through the API, where roles apply.
+				message: `UI regression after deploy seq ${deploy.seq}: ${i.rule} on ${shortText(i.path, 80)} in ${i.sessions} of ${input.sessions} sessions (${devices})`,
+				details: { lint: i.rule, severity: i.severity, path: i.path, sessions: i.sessions, of: input.sessions, base: input.base, sid: i.example.sid, at: i.example.at, frame: `/v1/recordings/${i.example.sid}/frame.png?t=${i.example.at}` },
 				branch: deploy.branch,
 				artifact: deploy.artifact,
 				seq: deploy.seq,
