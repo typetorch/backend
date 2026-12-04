@@ -96,6 +96,51 @@ export function checkNewErrorKinds(deploy: DeployInfo | null, kinds: readonly Ne
 	);
 }
 
+// UI regressions -----------------------------------------------------------------------------------------------------------
+
+/** The latest deploy's UI lint against the build before it (src/server/agent-replays.ts uiRegression), as the rule reads it. */
+export interface UiRegressionInput {
+	deploy: DeployInfo;
+	base: string | null;
+	/** Extended sessions linted on the new build. */
+	sessions: number;
+	/** Problems the new build has and the base doesn't. */
+	issues: { key: string; rule: string; severity: string; path: string; text?: string; sessions: number; devices: Record<string, number>; example: { sid: string; at: number } }[];
+	/** When the lint ran. */
+	at: number;
+}
+
+/**
+ * New UI problems after a deploy: each one in at least `sharePercent` of the new build's linted sessions (and 1), when
+ * at least `minSessions` were linted; high and medium severity (low too with `lowToo`). One finding per problem.
+ */
+export function checkUiRegression(input: UiRegressionInput | null | undefined, deploy: DeployInfo | null, now: number, q: { minSessions: number; sharePercent: number; hours: number; lowToo: number }): Verdict {
+	if (!deploy || !deploy.artifact) return waiting("no deploy with a build recorded yet");
+	if (now > deploy.at + q.hours * 60 * MINUTE) return ok(`seq ${deploy.seq}: the watch window is over`);
+	if (!input || input.deploy.seq !== deploy.seq) return waiting(`seq ${deploy.seq}: not linted yet`);
+	if (input.sessions < q.minSessions) return waiting(`seq ${deploy.seq}: ${plural(input.sessions, "extended session")} on the new build so far (needs ${q.minSessions})`);
+	const need = Math.max(1, Math.ceil((input.sessions * q.sharePercent) / 100));
+	const hits = input.issues.filter((i) => i.sessions >= need && (i.severity !== "low" || q.lowToo > 0));
+	if (!hits.length) return ok(`seq ${deploy.seq}: no new UI problems in ${plural(input.sessions, "session")}${input.base ? ` against ${input.base}` : ""}`);
+	return firing(
+		`seq ${deploy.seq}: ${plural(hits.length, "new UI problem")}`,
+		hits.map((i) => {
+			const devices = Object.entries(i.devices)
+				.sort((a, b) => b[1] - a[1])
+				.map(([d, n]) => `${n} ${d}`)
+				.join(", ");
+			return {
+				key: `${deploy.seq}:${i.key}`,
+				message: `UI regression after deploy seq ${deploy.seq}: ${i.rule} on ${shortText(i.path, 80)}${i.text ? ` "${shortText(i.text, 40)}"` : ""} in ${i.sessions} of ${input.sessions} sessions (${devices})`,
+				details: { lint: i.rule, severity: i.severity, path: i.path, text: i.text ?? null, sessions: i.sessions, of: input.sessions, base: input.base, sid: i.example.sid, at: i.example.at, frame: `/v1/recordings/${i.example.sid}/frame.png?t=${i.example.at}` },
+				branch: deploy.branch,
+				artifact: deploy.artifact,
+				seq: deploy.seq,
+			};
+		}),
+	);
+}
+
 // Players and ingest ------------------------------------------------------------------------------------------------------
 
 /** One evaluator sample: the fleet as heartbeats tell it and the ingest counter. */

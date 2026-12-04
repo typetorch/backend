@@ -9,6 +9,7 @@ import { uiAt } from "../src/recording-ui.ts";
 import type { ReplayResult } from "../src/queries/recordings.ts";
 import { createAgentReplays, parseMoment } from "../src/server/agent-replays.ts";
 import { ADMIN, asJson, harness, post, type Harness } from "./harness.ts";
+import { checkUiRegression, type UiRegressionInput } from "../src/alerts/checks.ts";
 
 /**
  * A phone session (844 x 390, no inset): a HUD with a crosshair at the centre and a score label, and from 2 s to 6 s a
@@ -120,6 +121,13 @@ describe("ui lint", () => {
 		expect(hits.map((i) => i.node)).toEqual([9]);
 		expect(hits[0]?.detail).toContain("the crosshair");
 	});
+	test("paths use recorded names (framework 0.7.6), else Class[k]", () => {
+		const named = phoneSession();
+		named.ui[3] = { ...named.ui[3], f: { ...named.ui[3]?.f, name: "TutorialGuide" } } as ExtUiNode;
+		named.ui[4] = { ...named.ui[4], f: { ...named.ui[4]?.f, name: "Bubble" } } as ExtUiNode;
+		const hit = lintUi(named, { device: "phone", duration: 8000 }).issues.find((i) => i.rule === "center-occluded" && i.node === 5);
+		expect(hit?.path).toBe("TutorialGuide/Bubble/TextLabel[1]");
+	});
 	test("parseMoment", () => {
 		expect(parseMoment("12.5s")).toBe(12_500);
 		expect(parseMoment("1:05")).toBe(65_000);
@@ -202,6 +210,17 @@ describe("MCP over the app", () => {
 		expect((await asJson(await rpc({ jsonrpc: "2.0", id: 3, method: "nope" }))).error.code).toBe(-32601);
 		expect((await h.call("/v1/mcp", { method: "GET", headers: { authorization: `Bearer ${ADMIN}` } })).status).toBe(405);
 	});
+	test("passthrough tools run as the caller: live_servers, error_logs, deploys answer; a path outside the list can't be reached", async () => {
+		for (const name of ["live_servers", "error_logs", "deploys", "alerts", "experiments"]) {
+			const r = await asJson(await rpc({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name, arguments: {} } }));
+			expect(r.result.isError).toBeUndefined();
+			expect(() => JSON.parse(r.result.content[0].text)).not.toThrow();
+		}
+		// error_detail's fp can't climb out of /v1/errors/
+		const sneaky = await asJson(await rpc({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "error_detail", arguments: { fp: "../settings" } } }));
+		expect(sneaky.result.isError).toBe(true);
+		expect(sneaky.result.content[0].text).not.toContain("backendAlerts");
+	});
 	test("needs a reader: no token 401", async () => {
 		expect((await h.call("/v1/mcp", post(undefined, { jsonrpc: "2.0", id: 1, method: "tools/list" }))).status).toBe(401);
 	});
@@ -214,5 +233,88 @@ describe("MCP over the app", () => {
 		expect(f.result.content[0].text).toContain("no recording");
 		const route = await h.call("/v1/recordings/nope/frame.png?t=0", { headers: { authorization: `Bearer ${ADMIN}` } });
 		expect(route.status).toBe(404);
+	});
+});
+
+describe("uiRegression rule", () => {
+	const deploy = { seq: 12, branch: "prod", artifact: "new-1", at: 1_000_000 };
+	const q = { minSessions: 3, sharePercent: 30, hours: 24, lowToo: 0 };
+	const issue = (rule: string, severity: string, sessions: number) => ({ key: `${rule}|HUD/Bubble|`, rule, severity, path: "TutorialGuide/Bubble", sessions, devices: { phone: sessions }, example: { sid: "s1", at: 4000 } });
+	const input = (sessions: number, issues: UiRegressionInput["issues"]): UiRegressionInput => ({ deploy, base: "old-1", sessions, issues, at: 1_100_000 });
+	test("waits for a deploy, a lint of this deploy and enough sessions; quiet after the window", () => {
+		expect(checkUiRegression(null, null, 1_100_000, q).state).toBe("waiting");
+		expect(checkUiRegression(null, deploy, 1_100_000, q).state).toBe("waiting");
+		expect(checkUiRegression({ ...input(5, []), deploy: { ...deploy, seq: 11 } }, deploy, 1_100_000, q).state).toBe("waiting");
+		expect(checkUiRegression(input(2, [issue("center-occluded", "high", 2)]), deploy, 1_100_000, q).state).toBe("waiting");
+		expect(checkUiRegression(input(5, [issue("center-occluded", "high", 5)]), deploy, deploy.at + 25 * 3_600_000, q).state).toBe("ok");
+	});
+	test("fires per new problem in enough of the sessions; low severity only with lowToo", () => {
+		const v = checkUiRegression(input(10, [issue("center-occluded", "high", 4), issue("small-text", "medium", 2), issue("text-overflow", "low", 9)]), deploy, 1_100_000, q);
+		expect(v.state).toBe("firing");
+		if (v.state !== "firing") return;
+		expect(v.findings).toHaveLength(1);
+		expect(v.findings[0]).toMatchObject({ key: "12:center-occluded|HUD/Bubble|", seq: 12, artifact: "new-1", details: { lint: "center-occluded", sid: "s1", at: 4000, frame: "/v1/recordings/s1/frame.png?t=4000" } });
+		expect(v.findings[0]?.message).toContain("in 4 of 10 sessions (4 phone)");
+		const low = checkUiRegression(input(10, [issue("text-overflow", "low", 9)]), deploy, 1_100_000, { ...q, lowToo: 1 });
+		expect(low.state).toBe("firing");
+	});
+});
+
+describe("build diff and report over a fake query", () => {
+	const mk = (bubble: boolean): ReplayResult => {
+		const ext = phoneSession();
+		if (!bubble) {
+			ext.ui[4] = { ...ext.ui[4], to: 2001 } as ExtUiNode;
+			ext.ui[5] = { ...ext.ui[5], to: 2001 } as ExtUiNode;
+			ext.ui[4] = { ...ext.ui[4], f: { ...ext.ui[4]?.f, rect: [0, 300, 100, 40] } } as ExtUiNode;
+			ext.ui[5] = { ...ext.ui[5], f: { ...ext.ui[5]?.f, rect: [0, 300, 100, 40] } } as ExtUiNode;
+		}
+		return { found: true, sid: bubble ? "new" : "old", dev: "phone", why: "left", start: 0, duration: 8000, extended: ext, inputs: [{ t: 7500, type: "button", target: "Shop/Buy" }] };
+	};
+	const reads: string[] = [];
+	const ar = createAgentReplays({
+		async query(name, filters, options) {
+			if (name === "recording-replay") return { ok: true, result: mk(options.sid === "new") };
+			if (name === "recording-sessions") {
+				const art = filters.art;
+				const sid = art === "new-1" ? "new" : "old";
+				return { ok: true, result: { total: 1, sessions: [{ sid, dev: "phone", start: 1, seconds: 8, why: "left", extended: true }], sampling: {} } };
+			}
+			return { ok: false, status: 404, error: "x" };
+		},
+		queries: () => [],
+		imageBytes: () => null,
+		now: () => 2_000_000,
+		async deploys() {
+			return [
+				{ seq: 12, branch: "prod", artifact: "new-1", at: 1_000_000 },
+				{ seq: 11, branch: "dev", artifact: "dev-9", at: 900_000 },
+				{ seq: 10, branch: "prod", artifact: "old-1", at: 500_000 },
+			];
+		},
+		async read(_caller, path) {
+			reads.push(path);
+			return { status: 200, body: { path } };
+		},
+	});
+	test("the diff: the bubble is new on new-1 against the previous prod build (dev skipped)", async () => {
+		const d = await ar.buildDiff("new-1", "old-1", {});
+		expect(d.newIssues.some((g) => g.rule === "center-occluded")).toBe(true);
+		expect(d.fixed.some((g) => g.rule === "center-occluded")).toBe(false);
+		const r = await ar.uiRegression();
+		expect(r?.base).toBe("old-1");
+		expect(r?.deploy.seq).toBe(12);
+	});
+	test("build_report as the caller: errors and alerts read through the router", async () => {
+		const r = await ar.buildReport({}, { req: new Request("http://x"), ip: "1.2.3.4" });
+		expect(r.deploy).toMatchObject({ seq: 12, artifact: "new-1" });
+		expect(r.previous).toMatchObject({ artifact: "old-1", seq: 10 });
+		expect((r.verdict as string[])[0]).toContain("new high UI issue");
+		expect(reads).toEqual(["/v1/errors", "/v1/fleet/alerts"]);
+	});
+	test("last screens: one frame per quitter, their last inputs", async () => {
+		const r = await ar.lastScreens({});
+		expect(decodePng(r.png)?.width).toBeGreaterThan(300);
+		expect(r.sessions[0]).toMatchObject({ sid: "old", at: 7000, last: ["7.5s button Shop/Buy"] });
 	});
 });

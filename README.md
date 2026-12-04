@@ -296,6 +296,7 @@ It needs the fleet part (the alert store lives there).
 | Server errors (`backend_5xx`) | the share of 5xx answers over the window, with a minimum of requests | warning; 5%, 5 min, 100 requests |
 | Disk space low (`backend_disk_low`) | free space on the data folder's disk below X% or below X GB (0 turns one off) | critical; 10%, 2 GB |
 | Disk filling up (`backend_disk_growth`) | at the growth since the oldest hourly sample of the last 7 days (at least one day of them), the disk is full within N days | warning; 7 days |
+| UI regression after a deploy (`backend_ui_regression`) | the latest deploy's build shows a UI lint problem the build before it didn't (UI over the crosshair, text off screen, tiny text or buttons on phones...) in at least a share of its linted extended sessions, within N hours of the deploy; also a push to phones with Alerts on. Needs analytics | warning; 3 sessions, 30%, 24 h, every 20 min |
 
 **Quiet on a small test place.** Every rule that compares against "before" needs volume first (a minimum count, peak or rows
 a minute), and a rule without enough data yet says "waiting" instead of firing. Samples are kept from the server's start, so
@@ -2064,14 +2065,37 @@ phones for days and only a person watching a recording noticed.
   tablets), `text-overlap` (text of two ScreenGuis over each other), `text-overflow` (low: one-line text wider than its
   box, estimated). `GET /v1/recordings/ui-lint?dev=phone&days=7` runs it over the latest extended sessions (`limit`
   10, max 25; a session takes 0.5-3 s the first time, results are kept) and groups the issues by rule, node path and text, with how many sessions and devices and an example.
-  Nodes have no names on the wire, so paths are `ScreenGui[2]/Frame[1]/TextLabel[1]` (class and index among siblings).
+- **Names**: from framework 0.7.6 the recorder sends each node's `Name` (tt-ext-1 second-mask bit 2, a string id;
+  names containing a player's name or id are left out by the recorder), so paths read `TutorialGuide/Bubble/Text`
+  instead of `ScreenGui[2]/Frame[1]/TextLabel[1]`; older recordings keep the class paths.
 - **Summary**: `GET /v1/recordings/<sid>/summary`, one session in a page (device, viewports, maps, a timeline of taps
   with their screen position, buttons, screens, prompts and game events, fps, AFK, the lint's counts).
+- **Builds**: `GET /v1/recordings/ui-lint/diff?art=<build>` lints a build's latest extended sessions against the
+  previous build (default: the deploy before it on its branch; its sessions from the last `baseDays`, 14) and lists
+  the problems that are new, the ones it fixed and how many stayed. `GET /v1/recordings/build-report` is the
+  post-deploy check for the latest deploy (or `seq`, `art`, `branch`): the build's recorded sessions (devices, quits),
+  that diff and a verdict. The **UI regression** alert rule (`backend_ui_regression`, [Backend alerts](#backend-alerts))
+  runs the same diff in the background every 20 minutes for 24 hours after a deploy and raises one alert per new
+  problem seen in at least 30% of the linted sessions (3 at least; high and medium severity), with a frame link. It also
+  goes as a push to the phones that turned **Alerts** on in the mobile app (`POST /v1/mobile/push` `alerts: true`).
+- **Last screens**: `GET /v1/recordings/last-screens.png` draws what the newest quitters (`why` left, extended) saw 1 s
+  before the end, one frame each; `last-screens` lists them with their last taps, buttons and screens. On the
+  Recordings page, the quit autopsy's and first actions' example sessions show that last screen (`frame.png?t=end`).
 - **MCP**: `POST /v1/mcp` is an MCP server (Streamable HTTP, JSON answers, no SSE; protocol 2025-06-18, 2025-03-26 and
-  2024-11-05) with tools `list_recordings`, `replay_summary`, `render_frame` and `contact_sheet` (image results),
-  `ui_tree`, `ui_lint`, `ui_lint_recent`, `list_queries` and `run_query` (any logical query, as `POST /v1/query`).
-  Tool failures (an unknown session, no extended recording) come back as results with `isError`, so the agent can
-  adjust. For Claude Code, with a read-only [mobile app token](#mobile-app) of a viewer (or the admin token):
+  2024-11-05). Recordings: `list_recordings`, `replay_summary`, `render_frame`, `contact_sheet` and `last_screens`
+  (image results), `ui_tree`, `ui_lint`, `ui_lint_recent`, `ui_lint_diff`. Deploys: `build_report`, `deploys`,
+  `deploy`. The game: `error_logs`, `error_detail`, `live_servers`, `alerts`, `experiments`. Analytics: `list_queries`
+  and `run_query` (any logical query, as `POST /v1/query`). Tool failures (an unknown session, no extended recording)
+  come back as results with `isError`, so the agent can adjust.
+  - **Access.** Every signed-in role (admin, web, a mobile app token) may call it; the lookup and game keys can't. It
+    only reads: the tools that wrap other routes (errors, servers, deploys, alerts, experiments, and the errors and
+    alerts in `build_report`) send a GET through the router with the caller's own `Authorization` / cookie and
+    address, so the same role rules apply as for a direct call (the web role gets no server addresses, admin-only
+    routes stay admin-only, the allow list holds). Only a fixed list of paths can be reached (a path parameter can't
+    climb out of it); settings, keys, access, audit, storage and every write are out of reach. A cookie call needs the
+    explorer's origin like any other POST. Answers are cut at 30,000 characters by default.
+  - **Untrusted text.** Tool results carry game and player data (UI text, event props, error messages); the server's
+    instructions tell the agent to treat them as data, not instructions. For Claude Code, with a read-only [mobile app token](#mobile-app) of a viewer (or the admin token):
 
   ```sh
   claude mcp add --transport http typetorch https://backend.example.com/v1/mcp --header "Authorization: Bearer ttm_..."

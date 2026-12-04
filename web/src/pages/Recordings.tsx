@@ -482,9 +482,7 @@ function AutopsyTable({ rows, openReplay, caption }: { rows: QuitAutopsyRow[]; o
 						<TableCell>
 							<div className="flex flex-wrap gap-1">
 								{r.examples.map((sid) => (
-									<button key={sid} type="button" className="font-mono text-xs underline" onClick={() => openReplay(sid)} aria-label={`Replay ${sid}`}>
-										{shortId(sid, 6)}
-									</button>
+									<ExampleThumb key={sid} sid={sid} openReplay={openReplay} />
 								))}
 							</div>
 						</TableCell>
@@ -604,15 +602,35 @@ function SplitTable({ title, rows }: { title: string; rows: FirstActionSplit[] }
 	);
 }
 
+/**
+ * An example session: its id, with the last thing the player saw (the server-drawn frame 1 s before the recording's end,
+ * GET /api/v1/recordings/<sid>/frame.png?t=end) when it has an extended recording; no picture otherwise.
+ */
+export function ExampleThumb({ sid, openReplay }: { sid: string; openReplay: (sid: string) => void }) {
+	const [shown, setShown] = useState<"loading" | "ok" | "none">("loading");
+	return (
+		<button type="button" className="inline-flex flex-col items-start gap-0.5 font-mono text-xs underline" onClick={() => openReplay(sid)} aria-label={`Replay ${sid}`} title="The last screen before the recording ended">
+			<img
+				src={`/api/v1/recordings/${encodeURIComponent(sid)}/frame.png?t=end&w=240`}
+				alt=""
+				loading="lazy"
+				onLoad={() => setShown("ok")}
+				onError={() => setShown("none")}
+				className={shown === "none" ? "hidden" : shown === "loading" ? "h-12 w-20 rounded border bg-muted" : "h-12 rounded border"}
+				data-testid="example-thumb"
+			/>
+			{shortId(sid, 6)}
+		</button>
+	);
+}
+
 function Examples({ ids, openReplay, label }: { ids: string[]; openReplay: (sid: string) => void; label: string }) {
 	if (!ids.length) return null;
 	return (
 		<span className="inline-flex flex-wrap items-center gap-1">
 			<span className="text-xs text-muted-foreground">{label}</span>
 			{ids.map((sid) => (
-				<button key={sid} type="button" className="font-mono text-xs underline" onClick={() => openReplay(sid)} aria-label={`Replay ${sid}`}>
-					{shortId(sid, 6)}
-				</button>
+				<ExampleThumb key={sid} sid={sid} openReplay={openReplay} />
 			))}
 		</span>
 	);

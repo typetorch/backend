@@ -158,7 +158,11 @@ export function uiAt(ext: Pick<ExtTimeline, "ui" | "view">, t: number): { view: 
 	return { view, nodes };
 }
 
-/** A readable path: nodes have no names on the wire, so the class and the index among same-class siblings (1-based). */
+/**
+ * A readable path: each node's Name when the recording has it (framework 0.7.6: "HUD/Crosshair/Dot"), else its class and
+ * index among same-class siblings, 1-based ("ScreenGui[2]/Frame[1]"). Named nodes take no index: a ScreenGui the game
+ * re-creates keeps its path.
+ */
 const paths = new WeakMap<readonly ExtUiNode[], Map<number, string>>();
 
 export function uiPath(ui: readonly ExtUiNode[], i: number): string {
@@ -176,6 +180,13 @@ export function uiPath(ui: readonly ExtUiNode[], i: number): string {
 
 /** Same-class siblings by parent, built once per `ui`. */
 const siblingsOf = new WeakMap<readonly ExtUiNode[], Map<string, number[]>>();
+
+/** A node's recorded Name (framework 0.7.6), from its first fields or a later change; "/" kept out of paths. */
+export function nameOf(node: ExtUiNode): string | undefined {
+	let name = node.f.name;
+	for (const [, change] of node.ch ?? []) if (change.name) name = change.name;
+	return name ? name.replace(/\//g, "∕") : undefined;
+}
 
 function uiPathNow(ui: readonly ExtUiNode[], i: number): string {
 	let sib = siblingsOf.get(ui);
@@ -196,8 +207,12 @@ function uiPathNow(ui: readonly ExtUiNode[], i: number): string {
 	while (node && !seen.has(node.i)) {
 		seen.add(node.i);
 		const current = node;
-		const siblings = sib.get(`${current.parent}|${current.cls}`) ?? [current.i];
-		parts.unshift(`${uiClassName(current.cls)}[${siblings.indexOf(current.i) + 1}]`);
+		const name = nameOf(current);
+		if (name) parts.unshift(name);
+		else {
+			const siblings = sib.get(`${current.parent}|${current.cls}`) ?? [current.i];
+			parts.unshift(`${uiClassName(current.cls)}[${siblings.indexOf(current.i) + 1}]`);
+		}
 		node = current.parent === null ? undefined : byI.get(current.parent);
 	}
 	return parts.join("/");
