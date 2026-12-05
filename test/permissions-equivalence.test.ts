@@ -1,19 +1,53 @@
 /**
  * Equivalence (plans/38 test 2): every route in the OpenAPI spec × every legacy principal gives the same allow / deny as
  * the code before the permissions refactor, recorded in test/fixtures/permissions-matrix.json by the same driver
- * (test/permissions-matrix.ts). Intentional differences are listed in CHANGED below, each with its reason.
+ * (test/permissions-matrix.ts). Intentional differences are the rules in `changed` below, each with its reason.
  *
  * Record again (only when a route is added, with its new cells checked by hand): TT_RECORD_MATRIX=1 bun test permissions-equivalence
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { classOf, PRINCIPALS, runMatrix, specRoutes, type Matrix, type MatrixRun, type PrincipalName } from "./permissions-matrix.ts";
+import { openApiSpec } from "../src/server/openapi.ts";
+import { classOf, PRINCIPALS, runMatrix, specRoutes, type Cell, type Matrix, type MatrixRun, type PrincipalName } from "./permissions-matrix.ts";
 
 const FIXTURE = new URL("./fixtures/permissions-matrix.json", import.meta.url);
 const RECORD = process.env.TT_RECORD_MATRIX === "1";
 
-/** Cells whose allow / deny changes on purpose: route key -> principal -> the new class. */
-const CHANGED: Record<string, Partial<Record<PrincipalName, "allow" | "deny">>> = {};
+type Klass = "allow" | "deny";
+const spec = openApiSpec() as { paths: Record<string, Record<string, { "x-roles": string[] }>> };
+const rolesOf = (key: string): string[] => {
+	const [method, path] = key.split(" ") as [string, string];
+	return spec.paths[path]?.[method.toLowerCase()]?.["x-roles"] ?? [];
+};
+const NAMED_KEYS: PrincipalName[] = ["key-game", "key-lookup", "key-support", "key-analyst", "key-admin"];
+
+/**
+ * The intentional differences (plans/38), each a rule with its reason. Returns the new class for a cell, or undefined
+ * when the cell must stay as it was.
+ */
+function changed(key: string, p: PrincipalName, row: Matrix[string]): Klass | undefined {
+	const roles = rolesOf(key);
+	const was = (q: PrincipalName) => (row[q] ? classOf(row[q] as Cell) : undefined);
+	// 1. Open routes (docs, sign-in pages) no longer refuse a named key before the handler: every named key gets what an
+	//    admin named key got (it passed that check), e.g. the docs, and the mint's own "a named key can't sign in".
+	if (roles.includes("open") && NAMED_KEYS.includes(p) && was(p) === "deny") return was("key-admin");
+	// 2. The analyst group holds explorer:read: an analyst key reads what a viewer reads (the plan's one widening).
+	if (p === "key-analyst" && !roles.includes("open") && was("session-viewer") === "allow" && !roles.includes("mobile")) return "allow";
+	// 3. The admin group holds every permission, ingest:write too: the env admin token may write game data like an admin
+	//    named key already could. And POST /v1/fleet/streams (a game route) now takes a fleet named key, as it takes the
+	//    env fleet key (plans/31's scope list missed it).
+	if (roles.length === 1 && roles[0] === "game" && p === "env-admin") return "allow";
+	if (key === "POST /v1/fleet/streams" && p === "key-game") return "allow";
+	// 4. PUT /v1/access/keys takes the env admin token only: the gate says so before the handler's "Sign in with
+	//    typetorch.dev is off" 404 (the recording ran with it off, so the old code never reached its own check).
+	if (key === "PUT /v1/access/keys" && p !== "env-admin") return "deny";
+	return undefined;
+}
+
+/** Refusals whose status changes on purpose: a named key on a mobile-app route hears "a mobile app token is required" (401). */
+function statusChangeOk(key: string, p: PrincipalName, before: Cell, after: Cell): boolean {
+	return NAMED_KEYS.includes(p) && rolesOf(key).includes("mobile") && before.status === 403 && after.status === 401;
+}
 
 describe("permissions equivalence", () => {
 	let run: MatrixRun;
@@ -35,10 +69,11 @@ describe("permissions equivalence", () => {
 		for (const route of specRoutes()) if (!(route.key in recorded)) throw new Error(`${route.key} is not in the fixture: record it (see the header)`);
 	});
 
-	test("every route × every legacy principal: the same allow / deny as before (CHANGED aside)", () => {
+	test("every route × every legacy principal: the same allow / deny as before (the listed changes aside)", () => {
 		expect(existsSync(FIXTURE)).toBe(true);
 		const recorded = JSON.parse(readFileSync(FIXTURE, "utf8")) as Matrix;
 		const diffs: string[] = [];
+		let changes = 0;
 		for (const [key, row] of Object.entries(recorded)) {
 			const now = run.matrix[key];
 			if (!now) continue;
@@ -46,12 +81,16 @@ describe("permissions equivalence", () => {
 				const before = row[p];
 				const after = now[p];
 				if (!before || !after) continue;
-				const expected = CHANGED[key]?.[p] ?? classOf(before);
+				const change = changed(key, p, row);
+				const expected = change ?? classOf(before);
+				if (change !== undefined && change !== classOf(before)) changes++;
 				if (classOf(after) !== expected) diffs.push(`${key} as ${p}: was ${before.status} ${before.error ?? ""}, now ${after.status} ${after.error ?? ""}`);
 				// A refusal keeps its kind: 401 (who are you) stays 401, 403 (not allowed) stays 403.
-				else if (expected === "deny" && !CHANGED[key]?.[p] && before.status !== after.status) diffs.push(`${key} as ${p}: refused with ${before.status}, now ${after.status} ${after.error ?? ""}`);
+				else if (expected === "deny" && change === undefined && before.status !== after.status && !statusChangeOk(key, p, before, after)) diffs.push(`${key} as ${p}: refused with ${before.status}, now ${after.status} ${after.error ?? ""}`);
 			}
 		}
 		expect(diffs).toEqual([]);
+		// The listed differences stay few (a rule that suddenly matches much more is a mistake).
+		expect(changes).toBeLessThan(200);
 	});
 });

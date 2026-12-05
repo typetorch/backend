@@ -86,6 +86,11 @@ export class AccessStore {
 		return { seq: this.record.seq, owners: [...this.record.owners], updatedAt: this.record.updatedAt };
 	}
 
+	/** The owners (no copy: read per request for membership). */
+	ownerIds(): readonly number[] {
+		return this.record.owners;
+	}
+
 	isOwner(userId: number): boolean {
 		return this.owners.has(userId);
 	}
