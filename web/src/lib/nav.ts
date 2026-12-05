@@ -61,6 +61,8 @@ export interface NavItem {
 	ownerOnly?: boolean;
 	/** Plans/38: only for a session holding this permission (the page's data needs it). Wins over `ownerOnly`. */
 	permission?: Permission;
+	/** Or this one (Settings: its Access tab is for access:manage alone). */
+	orPermission?: Permission;
 }
 
 export interface NavGroup {
@@ -120,7 +122,7 @@ export const NAV_GROUPS: NavGroup[] = [
 		id: "admin",
 		label: "Admin",
 		items: [
-			{ label: "Settings", path: "/settings", icon: Settings, noFilters: true, ownerOnly: true, permission: "sensitive:read" },
+			{ label: "Settings", path: "/settings", icon: Settings, noFilters: true, ownerOnly: true, permission: "sensitive:read", orPermission: "access:manage" },
 			{ label: "Backend stats", path: "/backend", icon: Cpu, noFilters: true, ownerOnly: true, permission: "data:manage" },
 			{ label: "Audit log", path: "/audit", icon: ScrollText, noFilters: true, ownerOnly: true, permission: "sensitive:read" },
 		],
@@ -154,7 +156,7 @@ export function findNavItem(pathname: string, items: readonly NavItem[] = NAV): 
 
 /** May this session see the item? Its permission when it names one (an older backend: the role), else `ownerOnly`. */
 export function canSee(item: NavItem, auth: Pick<AuthInfo, "role" | "permissions"> | null | undefined): boolean {
-	if (item.permission) return can(auth, item.permission);
+	if (item.permission) return can(auth, item.permission) || (item.orPermission !== undefined && can(auth, item.orPermission));
 	return !item.ownerOnly || auth?.role === "admin";
 }
 

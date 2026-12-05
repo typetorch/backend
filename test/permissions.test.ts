@@ -33,7 +33,7 @@ describe("permissions: groups, members, escalation", () => {
 	const session = (userId: number, role: "admin" | "web" = "admin") => ({ cookie: `tt_session=${h.app.sessions.create({ kind: "roblox", userId, name: `User${userId}` }, role)}`, ...XT });
 
 	beforeAll(async () => {
-		h = await harness({ TYPETORCH_WEB_VIEWERS: String(VIEWER) });
+		h = await harness({ TYPETORCH_WEB_VIEWERS: String(VIEWER) }, { ssePingSeconds: 0.05 });
 		expect((await h.call("/v1/access", call("PUT", ADMIN, { seq: 1, owners: [OWNER] }))).status).toBe(200);
 	});
 	afterAll(() => h.close());
@@ -182,6 +182,48 @@ describe("permissions: groups, members, escalation", () => {
 		expect((await h.call("/v1/fleet/servers", { headers: cookie, ip: ip() })).status).toBe(401);
 		const fleet = (await key("pasted-fleet", ["fleet"])).body.key;
 		expect((await h.call("/v1/auth/login", { method: "POST", body: JSON.stringify({ token: fleet }), headers: XT, ip: ip() })).status).toBe(403);
+	});
+
+	test("a key in a custom group without explorer:read still reaches the routes it holds", async () => {
+		for (const [group, permissions, method, path, body] of [
+			["settings-only", ["settings:write"], "PATCH", "/v1/admin/settings", { ipPerMinute: 6000 }],
+			["access-only", ["access:manage"], "GET", "/v1/admin/keys", undefined],
+			["debug-only", ["fleet:debug"], "GET", "/v1/fleet/debug/audit", undefined],
+			["data-only", ["data:manage"], "GET", "/v1/admin/backups", undefined],
+		] as const) {
+			expect((await h.call("/v1/admin/groups", { ...call("POST", ADMIN, { name: group, permissions }), ip: ip() })).status).toBe(201);
+			const made = (await key(`${group}-key`, [group])).body.key as string;
+			const res = await as(made, path, call(method, made, body));
+			expect(`${group} ${method} ${path} ${res.status}`).toBe(`${group} ${method} ${path} 200`);
+			// And nothing it doesn't hold.
+			expect((await as(made, "/v1/fleet/servers")).status).toBe(403);
+		}
+		expect((await as(ADMIN, "/v1/admin/settings", call("PATCH", ADMIN, { ipPerMinute: null }))).status).toBe(200);
+	});
+
+	test("an open stream closes when its caller loses a permission it held at the start (owner-only fields were decided then)", async () => {
+		expect((await h.call("/v1/admin/members", { ...call("POST", ADMIN, { userId: 6006, groups: ["admin"] }), ip: ip() })).status).toBe(201);
+		const s = session(6006);
+		const read = async (res: Response, ms: number) => {
+			const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+			const deadline = Date.now() + ms;
+			while (Date.now() < deadline) {
+				const next = await Promise.race([reader.read(), new Promise<"wait">((r) => setTimeout(() => r("wait"), Math.max(1, deadline - Date.now())))]);
+				if (next === "wait") break;
+				if (next.done) return true;
+			}
+			await reader.cancel().catch(() => {});
+			return false;
+		};
+		const demoted = await h.call("/v1/fleet/stream", { headers: s, ip: ip() });
+		const kept = await h.call("/v1/fleet/stream", { headers: bearer(ADMIN), ip: ip() });
+		expect([demoted.status, kept.status]).toEqual([200, 200]);
+		// Down to a viewer: still signed in and reading, but without sensitive:read the stream (with IPs) closes.
+		expect((await h.call("/v1/admin/members/6006", { ...call("PATCH", ADMIN, { groups: ["viewer"] }), ip: ip() })).status).toBe(200);
+		expect(await read(demoted, 2000)).toBe(true);
+		expect(await read(kept, 300)).toBe(false);
+		expect((await h.call("/v1/fleet/servers", { headers: s, ip: ip() })).status).toBe(200);
+		expect((await as(ADMIN, "/v1/admin/members/6006", call("DELETE", ADMIN))).status).toBe(200);
 	});
 
 	test("GET /v1/admin/permissions: the list, the groups and the route table", async () => {

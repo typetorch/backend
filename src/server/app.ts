@@ -56,12 +56,16 @@
  *   POST /v1/erasure                Roblox Right to Erasure webhook (signed), or { pid | pids } with the admin token
  *   GET|PUT /v1/notify/config, GET /v1/notify/status | user | recent | users, PUT /v1/notify/keys, POST /v1/notify/test | send   (owners;
  *                                   experience notifications, plans/29: the pushed config, the queue, the signing keys, sends)
- *   GET|POST /v1/admin/keys, DELETE /v1/admin/keys/<id>   named API keys (plans/31, server/keys.ts; the secret only in the POST answer)
+ *   GET|POST /v1/admin/keys, PATCH|DELETE /v1/admin/keys/<id>   keys in groups (plans/31, plans/38, server/keys.ts; the secret only in the POST answer)
  *   GET  /v1/players/by-uid/<uid>/events | summary   one player's support rows (plans/31; a `players:read` key or an admin;
  *                                   pids from identities, the event names in `players.supportEvents` unless admin; audited)
  *
- *   named API keys (`ttk_<id>_<secret>`, plans/31): a Bearer with a role (game, lookup, support, analyst, admin); each
- *   route needs one scope (keys.ts scopeOf); outside it 403 { error: "forbidden", need }; `keys.ratePerMinute` per key.
+ *   GET|POST /v1/admin/groups, PATCH|DELETE /v1/admin/groups/<name>, GET|POST /v1/admin/members,
+ *   PATCH|DELETE /v1/admin/members/<userId>, GET /v1/admin/permissions   groups and members (plans/38, server/groups.ts)
+ *
+ *   permissions (plans/38, server/permissions.ts): every caller (env keys, `ttk_` keys, sessions, mobile app tokens)
+ *   holds its groups' permissions; each route needs one (ROUTES), checked by `authorize` before any handler; outside it
+ *   403 { error, need }; `keys.ratePerMinute` per named key.
  *   GET  /v1/admin/settings         runtime settings (server/runtime-settings.ts): values, sources, bounds, audit; secrets as set/not set
  *   PATCH /v1/admin/settings        { key: value | null } (null = back to the environment), applied at once; lockout guards
  *   POST /v1/admin/settings/test-alert   one test alert through the current webhook (3 a minute)
@@ -971,7 +975,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 
 	// The audit log's notes ---------------------------------------------------------------------------------------------
 	// `handle` writes one audit entry per request that changed something on the admin side, after the route answered:
-	// the gate notes who called (readGate), a handler may name the action and add details (and, for the open sign-in
+	// the gate notes who called (authorize), a handler may name the action and add details (and, for the open sign-in
 	// routes, who it was). A write nobody named is still recorded under its method and route (routeAction).
 	interface AuditNote {
 		principal?: Principal;
@@ -2875,7 +2879,7 @@ ${goesTo}
 		if (bearer(req) !== undefined) {
 			if (!auth.hasAdminBearer(req)) {
 				if (auth.mobilePrincipal(req)) return json(400, { error: "a mobile app token renews itself with POST /v1/auth/mobile/refresh" });
-				// A named key (keyGate already checked it) never signs anything in, like it never opens an explorer session.
+				// A named key never signs the mobile app in (a pasted key's explorer session follows the key; an app token would not).
 				if (auth.key(req)) return json(403, { error: "a named API key can't sign the mobile app in: use the admin token or the browser sign-in" });
 				failedAuth(ip, "mobile app token (admin token)", "bearer");
 				return json(401, { error: "wrong token" });
@@ -4068,13 +4072,14 @@ ${goesTo}
 	/**
 	 * For a long-lived stream: whether its caller still is who opened it, asked again on every keep-alive ping. The same
 	 * checks as a new request (auth.principal: a mobile app token still live and its user still a member, a session not
-	 * signed out or revoked, a named key not revoked), the allow list, and still the permission the stream needs.
+	 * signed out or revoked, a named key not revoked), the allow list, and every permission it held when the stream opened
+	 * (what the stream sends, owner-only fields too, was decided then: a demoted caller's stream closes).
 	 */
-	function stillSignedIn(req: Request, ip: string, first: Principal, permission: Permission = "explorer:read"): () => boolean {
+	function stillSignedIn(req: Request, ip: string, first: Principal): () => boolean {
 		return () => {
 			if (!adminIpOk(ip)) return false;
 			const now = auth.principal(req);
-			return now !== undefined && now.via === first.via && can(now, permission);
+			return now !== undefined && now.via === first.via && [...first.permissions].every((p) => now.permissions.has(p));
 		};
 	}
 
@@ -4239,7 +4244,7 @@ ${goesTo}
 			);
 		}
 		if (path === "/v1/erasure") return method === "POST" ? erasure(req, ip) : json(405, { error: "POST only" });
-		// pid <-> UserId for the admin role and the lookup token (which reaches nothing else; readGate refuses it).
+		// pid <-> UserId with identity:resolve (admins, analysts, support and lookup keys; the gate checked it).
 		if (path === "/v1/identity/resolve") return resolveIdentity(req, url, ip);
 
 		// Plans/31: one player's support rows (a players:read key, or an admin).

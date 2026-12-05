@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError } from "@/lib/api";
+import { AuthProvider } from "@/lib/auth";
 import type { RuntimeSetting, SettingsView } from "@/lib/types";
 import Settings, { buildChanges, bytesHint, numberProblem, splitList } from "./Settings";
 
@@ -244,5 +245,24 @@ describe("settings helpers", () => {
 		expect(changes).toEqual({ ipPerMinute: 9000, keepDays: null, adminAllowIps: [], tokenLogin: true });
 		expect(problems).toEqual({});
 		expect(buildChanges(settings, { jobPerMinute: "1" }, "http://insecure.example").problems).toEqual({ jobPerMinute: "from 10 to 100,000", alertWebhookUrl: "an https:// URL" });
+	});
+
+	it("a session that manages access but can't read the server's settings gets the Access panel alone", async () => {
+		const settingsCall = vi.spyOn(api, "settings").mockResolvedValue(view);
+		vi.spyOn(api, "accessGroups").mockResolvedValue({ groups: [], permissions: [] });
+		vi.spyOn(api, "accessKeys").mockResolvedValue([]);
+		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<QueryClientProvider client={client}>
+				<AuthProvider value={{ ok: true, role: "web", via: "cookie", permissions: ["explorer:read", "access:manage"], groups: ["managers"] }}>
+					<MemoryRouter initialEntries={["/settings"]}>
+						<Settings />
+					</MemoryRouter>
+				</AuthProvider>
+			</QueryClientProvider>,
+		);
+		expect(await screen.findByRole("tab", { name: "Keys" })).toBeTruthy();
+		expect(screen.queryByRole("tab", { name: /General/ })).toBeNull();
+		expect(settingsCall).not.toHaveBeenCalled();
 	});
 });

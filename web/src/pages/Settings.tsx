@@ -648,7 +648,17 @@ function SettingsForm({ data }: { data: SettingsView }) {
 }
 
 export default function Settings() {
-	const query = useQuery({ queryKey: SETTINGS_KEY, queryFn: ({ signal }) => api.settings(signal), staleTime: 0 });
+	const auth = useAuth();
+	// Plans/38: a session that manages access but can't read the server's settings gets the Access panel alone.
+	const accessOnly = auth !== null && !allows(auth, "sensitive:read") && allows(auth, "access:manage");
+	const query = useQuery({ queryKey: SETTINGS_KEY, queryFn: ({ signal }) => api.settings(signal), staleTime: 0, enabled: !accessOnly });
+	if (accessOnly)
+		return (
+			<div className="space-y-4">
+				<PageHeader title="Settings" description="Who gets in: keys for machines, members for people, groups for what they may do." />
+				<AccessPanel />
+			</div>
+		);
 	if (query.data) return <SettingsForm data={query.data} />;
 	return (
 		<div className="space-y-4">

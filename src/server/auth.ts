@@ -341,8 +341,8 @@ export type SignedIn = Principal & { role: AccessRole };
 /** The env tokens as built-in keys (plans/38): their ids, env names, groups and what they are in plain words. */
 export const ENV_KEYS = {
 	admin: { id: "env:admin", name: "TYPETORCH_ADMIN_TOKEN", groups: ["admin"], about: "Admin key: everything, including who gets in. The owner's CLI (.env) holds it; it is also the token login of the explorer." },
-	fleet: { id: "env:fleet", name: "TYPETORCH_FLEET_KEY", groups: ["fleet"], about: "Fleet key: game servers use it to send data (events, heartbeats, errors). It reads nothing. The CLI writes it into the signed settings record (backend.key)." },
-	fleetPrevious: { id: "env:fleet-previous", name: "TYPETORCH_FLEET_KEY_PREVIOUS", groups: ["fleet"], about: "The previous fleet key, still accepted while game servers move to the new one. Remove it once they all have." },
+	fleet: { id: "env:fleet", name: "TYPETORCH_FLEET_KEY / TYPETORCH_API_KEY", groups: ["fleet"], about: "Fleet key: game servers use it to send data (events, heartbeats, errors). It reads nothing. The CLI writes it into the signed settings record (backend.key)." },
+	fleetPrevious: { id: "env:fleet-previous", name: "TYPETORCH_FLEET_KEY_PREVIOUS / TYPETORCH_API_KEY_PREVIOUS", groups: ["fleet"], about: "The previous fleet key, still accepted while game servers move to the new one. Remove it once they all have." },
 	lookup: { id: "env:lookup", name: "TYPETORCH_LOOKUP_TOKEN", groups: ["lookup"], about: "Lookup key: maps player ids to Roblox UserIds and nothing else, for scripts and LLM agents." },
 } as const;
 
@@ -528,13 +528,18 @@ export class Auth {
 		return this.o.mobileTokens.deadReason(given);
 	}
 
-	/** The principal of a key (env or named). */
+	/**
+	 * The principal of a key (env or named). A key that only writes game data (role game) or only looks players up
+	 * (identity:resolve, players:read: role lookup) is not signed in; any other key is, with role admin (every permission)
+	 * or web (the rest, e.g. a custom group with settings:write only).
+	 */
 	keyPrincipal(key: CallerKey): Principal {
 		const grants = this.grants(key.groups);
-		const role = legacyRole(grants.permissions);
-		if (role === "game" || role === "lookup") return { role, via: "bearer", key, ...grants };
+		const held = [...grants.permissions];
+		if (held.length && held.every((p) => p === "ingest:write")) return { role: "game", via: "bearer", key, ...grants };
+		if (held.every((p) => p === "identity:resolve" || p === "players:read")) return { role: "lookup", via: "bearer", key, ...grants };
 		const user: SessionUser = key.id === ENV_KEYS.admin.id ? { kind: "token" } : { kind: "key", id: key.id, name: key.name };
-		return { role, via: "bearer", user, key, ...grants };
+		return { role: legacyRole(grants.permissions) === "admin" ? "admin" : "web", via: "bearer", user, key, ...grants };
 	}
 
 	/**

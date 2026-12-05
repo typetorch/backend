@@ -28,3 +28,16 @@ describe("permissions in the explorer", () => {
 		expect(can(null, "explorer:read")).toBe(false);
 	});
 });
+
+describe("the Settings nav item", () => {
+	it("shows for sensitive:read or access:manage", async () => {
+		const { NAV, canSee } = await import("./nav");
+		const settings = NAV.find((i) => i.path === "/settings");
+		if (!settings) throw new Error("no Settings item");
+		expect(canSee(settings, { role: "web", permissions: ["explorer:read", "access:manage"] })).toBe(true);
+		expect(canSee(settings, { role: "web", permissions: ["explorer:read", "sensitive:read"] })).toBe(true);
+		expect(canSee(settings, { role: "web", permissions: ["explorer:read"] })).toBe(false);
+		expect(canSee(settings, { role: "admin" })).toBe(true);
+		expect(canSee(settings, { role: "web" })).toBe(false);
+	});
+});
