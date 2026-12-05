@@ -139,7 +139,7 @@ import { PACKAGE } from "../version.ts";
 import { AccessError, AccessStore } from "./access.ts";
 import { KeyError, KeyStore, type CallerKey } from "./keys.ts";
 import { GroupError, GroupStore, MemberStore, parseUserId } from "./groups.ts";
-import { can, isPermission, legacyRole, PERMISSION_INFO, PERMISSIONS, pathRules, ROUTES, ruleFor, type Permission, type RouteRule } from "./permissions.ts";
+import { can, isPermission, legacyRole, PERMISSION_INFO, PERMISSIONS, pathRules, ROUTES, ruleFor, VIEWER_PERMISSIONS, type Permission, type RouteRule } from "./permissions.ts";
 import { NAMES_MAX } from "../queries/player-support.ts";
 import { ANONYMOUS, AUDIT_PAGE_MAX, AuditLog, actorOfUser, routeAction, settingChanges, type AuditActor, type AuditOutcome, type AuditRole, type AuditVia } from "./audit.ts";
 import { BackupError, Backups } from "./backup.ts";
@@ -4106,14 +4106,19 @@ ${goesTo}
 		} else if (path.startsWith("/v1/")) {
 			// A method the route doesn't take: the gate of one of the path's rules (the handler answers 405), else a path no
 			// rule names (explorer:read to read, every permission to change anything).
+			// The game routes outside /v1/fleet answer 405 themselves, before any key (as they always did).
 			const named = pathRules(path);
-			if (!named.some((r) => r.permission === null)) {
+			const gameOnly = named.length > 0 && named.every((r) => r.only === "key") && !path.startsWith("/v1/fleet/");
+			if (!gameOnly && !named.some((r) => r.permission === null)) {
 				let refused: Response | undefined;
 				for (const r of named.length ? named : [undefined]) {
 					refused = authorize(req, ip, path, r);
 					if (!refused) break;
 				}
 				if (refused) return refused;
+				// A caller that only reads changes nothing, known route or not.
+				const principal = gatedPrincipals.get(req);
+				if (principal && !READ_METHODS.has(method) && [...principal.permissions].every((p) => VIEWER_PERMISSIONS.has(p))) return refusal(principal, "admin");
 			}
 		}
 		if (path === "/healthz" && method === "GET") return health(req, ip);
