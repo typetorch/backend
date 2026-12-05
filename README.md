@@ -13,8 +13,9 @@ The TypeTorch backend: one server for everything a game's TypeTorch needs from t
 - a small programmatic API for the CLI: `createStore`, `store.query`, `writeBackendSettings` (through the game's TypeTorch
   CLI), `createFleetClient`, `graph.toMermaid()`.
 
-Two keys, nothing else to remember: game servers write with **`TYPETORCH_API_KEY`**; the CLI and the explorer read and
-manage with **`TYPETORCH_ADMIN_TOKEN`**. Runs on Bun and on Node 20+ (the fleet part needs Node 22.5+ for `node:sqlite`,
+Two keys, nothing else to remember: game servers write with the **fleet key** (`TYPETORCH_FLEET_KEY`, also read as
+`TYPETORCH_API_KEY`); the CLI and the explorer read and manage with the **admin key** (`TYPETORCH_ADMIN_TOKEN`). Everything
+else (bots, agents, people who sign in with Roblox) gets [groups and permissions](#permissions-groups-and-members). Runs on Bun and on Node 20+ (the fleet part needs Node 22.5+ for `node:sqlite`,
 or Bun). Ships as one Docker image that works as a Coolify app. It is not published to npm (`"private": true`): run it from
 a checkout or the image.
 
@@ -109,11 +110,11 @@ See [Runtime settings](#runtime-settings-the-settings-page).
 
 | Variable | Required | What |
 |---|---|---|
-| `TYPETORCH_API_KEY` | yes | The game role: game servers write events, heartbeats, deploy reports, alerts and error logs with it. 32+ characters. It reads nothing. |
-| `TYPETORCH_ADMIN_TOKEN` | yes | The admin role: the CLI (Bearer) and the explorer's token login read and manage with it. 32+ characters, **different** from the API key. |
+| `TYPETORCH_API_KEY` (or `TYPETORCH_FLEET_KEY`) | yes | The fleet key (built-in key `env:fleet`, group **fleet**): game servers write events, heartbeats, deploy reports, alerts and error logs with it. 32+ characters. It reads nothing. `TYPETORCH_FLEET_KEY` is its newer name; set either (both only with the same value). |
+| `TYPETORCH_ADMIN_TOKEN` | yes | The admin key (built-in key `env:admin`, group **admin**): the CLI (Bearer) and the explorer's token login read and manage with it. 32+ characters, **different** from the API key. |
 | `TYPETORCH_WEB_VIEWERS` | no | Comma-separated Roblox UserIds who may **Sign in with Roblox** as read-only viewers (the **web** role: they see everything, change nothing). Owners (the access list) are admins regardless. Also settable on the Settings page. See [Read-only access](#read-only-access-the-web-role). |
 | `TYPETORCH_LOOKUP_TOKEN` | no | A narrow token for scripts and LLM agents: it reaches `GET /v1/identity/resolve` (pid <-> UserId) and nothing else. 32+ characters, different from the API key and the admin token. Unset = that route takes the admin role only. See [The lookup token](#the-lookup-token-for-scripts-and-llm-agents). |
-| `TYPETORCH_API_KEY_PREVIOUS` | no | Also accepted as a game key, for a rotation without downtime: put the old key here, update the games, remove it. The server prints a reminder at every start while it is set. |
+| `TYPETORCH_API_KEY_PREVIOUS` (or `TYPETORCH_FLEET_KEY_PREVIOUS`) | no | Also accepted as a game key (built-in key `env:fleet-previous`), for a rotation without downtime: put the old key here, update the games, remove it. The server prints a reminder at every start while it is set. |
 | `TYPETORCH_DATA_DIR` | no | Where the data lives. `/data` in Docker, `./data` otherwise. |
 | `PORT`, `HOST` | no | Listen address (8787; `127.0.0.1`, `0.0.0.0` in Docker). |
 | `TYPETORCH_PUBLIC_URL` | no | The public https address, no trailing slash. Used for the Roblox sign-in redirect, `Secure` cookies and origin checks. |
@@ -178,7 +179,7 @@ See [Runtime settings](#runtime-settings-the-settings-page).
 | `TYPETORCH_AUDIT_KEEP_DAYS` | `365` | Days of [audit log](#audit-log) entries kept (also on the Settings page). |
 | `TYPETORCH_BACKUP_DIR`, `TYPETORCH_BACKUP_KEEP`, `TYPETORCH_BACKUP_HOURS` | `<data dir>/backups`, `3`, `24` | [Local backups](#backups-and-restore): where, how many are kept, hours between them (`0` = no schedule). |
 | `TYPETORCH_DISK_WARN_PERCENT`, `TYPETORCH_DISK_CRITICAL_PERCENT` | `15`, `5` | [Disk space](#disk-space): free percent of the data disk under which the explorer warns and a `disk_low` alert is raised (`0` = never). |
-| `TYPETORCH_KEYS_RATE_PER_MINUTE` | `120` | Requests a minute per [named API key](#named-api-keys-and-roles) (`game`-role keys keep the ingest limits). Also on the Settings page. |
+| `TYPETORCH_KEYS_RATE_PER_MINUTE` | `120` | Requests a minute per [named API key](#permissions-groups-and-members) (`game`-role keys keep the ingest limits). Also on the Settings page. |
 | `TYPETORCH_PLAYERS_SUPPORT_EVENTS` | `ac_flag,ac_action,ac_honeypot,join,leave` | Comma-separated event names a `support` key may read per player (at most 64; `join` / `leave` / `device` are session rows, `feedback` the player feedback). Also on the Settings page. |
 | `TYPETORCH_NOTIFY_*` | see [Experience notifications](#experience-notifications) | The notification switches' defaults (`ENABLED`, `DRY_RUN`, `RATE`, `CLOCK`, `PRESENCE_STALE_HOURS`, `KINDS_OFF`), `TYPETORCH_NOTIFY_KEY`, and `OPENCLOUD_NOTIFY_KEY`. |
 | `TYPETORCH_RUNTIME_SETTINGS` | `on` | `off` ignores what the Settings page saved (the file stays) and makes the page read only: the way back in after locking yourself out. |
@@ -412,7 +413,9 @@ needs the admin or the web role. `GET /v1/auth/check` and the login routes only 
 
 ### Read-only access (the web role)
 
-To let someone look at the explorer without letting them change anything, give them the **web** role. It sees the game's
+To let someone look at the explorer without letting them change anything, give them the **web** role: the built-in
+**viewer** group (list them in the Viewers setting, or add them as members in the viewer group on Settings, Access; see
+[Permissions, groups and members](#permissions-groups-and-members)). It sees the game's
 data (the queries, the SQL page, the rollups, error logs, the live stream, the fleet lists and streams, a server's page with
 its heartbeats and its location) and nothing about the server itself. Game servers' IP addresses are for owners: the web
 role gets every server's location but no `ip` / `firstIp` (lists, a server's view, deploy reports, the fleet stream).
@@ -437,37 +440,82 @@ A web session shows **read-only** next to the name in the sidebar, hides the Set
 from a server's page. The backend enforces all of it regardless of what the page hides: `GET /v1/auth/check` answers
 `role: "web"` for these credentials.
 
-### Named API keys and roles
+### Permissions, groups and members
 
-Plans/31 (`plans/31-api-keys-rbac.md`; code `src/server/keys.ts`). `typetorch keys create --name <name> --role <role>
-[--expires 365d]` (`POST /v1/admin/keys { name, role, expiresDays? }`) makes a key `ttk_<id>_<secret>`: the id is public,
-the secret is shown once and never stored (the `api_keys` table in `fleet.sqlite` holds the SHA-256 of the whole key) or
-logged or audited. `GET /v1/admin/keys` lists them (and the env tokens as built-in `env:api`, `env:api-previous`,
-`env:admin`, `env:lookup`, which the API can't revoke: rotate them on Coolify); `DELETE /v1/admin/keys/<id>` revokes.
-Revoked and expired keys answer 401 like unknown ones; `last_used_at` is written at most once a minute.
+Plans/38 (`plans/38-permissions-groups.md`; code `src/server/permissions.ts`, `groups.ts`, `keys.ts`). Every caller holds
+**permissions**, the union of its **groups'**. **Keys** are for machines (game servers, the CLI, bots, agents); **members**
+are Roblox users who sign in to the explorer or the TypeTorch app. Each route needs exactly one permission (the route
+table `ROUTES` in `permissions.ts`; the spec's `x-permission`; `GET /v1/admin/permissions`), checked in one gate before any
+handler: `401` without a known credential, `403 { error, need }` without the permission. Field-level owner details (server
+IPs, private ban reasons, a debug bundle's player logs) need `sensitive:read`. `GET /v1/auth/me` (= `GET /v1/auth/check`)
+answers the caller's `permissions` and `groups`, plus the derived `role` for older clients.
 
-| Scope | Routes |
+| Permission | What it allows |
 |---|---|
-| `ingest:write` | `POST /v1/ingest`, `/v1/errors`, `/v1/identity`, `/v1/fleet/heartbeat\|report\|alert\|closing\|deploy\|mark\|bundle\|results`, `GET /v1/fleet/commands`, `POST /v1/notify/intents\|opened\|played` |
+| `ingest:write` | game data in: `POST /v1/ingest`, `/v1/errors`, `/v1/identity`, the game-side `/v1/fleet/*` posts and `GET /v1/fleet/commands`, `POST /v1/notify/intents\|opened\|played` (a Bearer key only, never the env admin token) |
 | `identity:resolve` | `GET /v1/identity/resolve` |
 | `players:read` | `GET /v1/players/by-uid/<uid>/events`, `/summary` |
-| `analytics:query` | `POST /v1/query/<name>`, `GET /v1/queries` |
-| `analytics:sql` | `POST /v1/sql` |
-| `settings:write` | `PATCH /v1/admin/settings` |
-| `admin` | every other route |
+| `explorer:read` | every read the explorer makes (analytics, recordings, error logs, servers, maps, experiments, live events, `POST /v1/query/<name>`, the MCP server) |
+| `analytics:sql` | `POST /v1/sql` (saved-query runs) |
+| `sensitive:read` | owner-only details: server IPs, private ban reasons and moderators, notify per-player views, `GET /v1/settings`, `/v1/storage`, `/v1/admin/settings`, `/v1/admin/alert-rules`, `/v1/admin/audit` |
+| `settings:write` | `PATCH /v1/admin/settings`, the test alert, error drop-rule previews, alert acks |
+| `experiments:write` | experiment changes, live events |
+| `notify:manage` | the `/v1/notify/*` admin routes (config, status, keys, test, send) |
+| `maps:manage` | map and animation exports, map overrides |
+| `queries:write` | saved queries: create, edit, delete |
+| `fleet:debug` | remote debug: watch, commands, streams, the live map, the debug audit |
+| `data:manage` | erasure, the identity backfill, exports (the env admin token only), backups, the migration (not a named key), `/v1/admin/stats` |
+| `access:manage` | keys, groups, members, devices, every mobile app token, `GET /v1/access`; `PUT /v1/access` and `PUT /v1/access/keys` take the env admin token only |
 
-| Role | Scopes |
-|---|---|
-| `game` | ingest:write |
-| `lookup` | identity:resolve |
-| `support` | identity:resolve, players:read |
-| `analyst` | analytics:sql, analytics:query, identity:resolve |
-| `admin` | all |
+**Built-in groups** are the same on every backend and can't be edited or deleted:
 
-- A key is a Bearer only; it never opens an explorer session. Admin keys act like the admin token, except the owner list
+| Group | Permissions | Who is in it |
+|---|---|---|
+| `admin` | all | the admin key (`env:admin`), the owners (the CLI's access list), admin keys |
+| `fleet` | `ingest:write` | the fleet key (`env:fleet`, `env:fleet-previous`), game keys |
+| `viewer` | `explorer:read`, `analytics:sql` | the Viewers setting (`TYPETORCH_WEB_VIEWERS`) |
+| `analyst` | `explorer:read`, `analytics:sql`, `identity:resolve` | analyst keys (MCP agents that resolve ids) |
+| `support` | `identity:resolve`, `players:read` | support bots |
+| `lookup` | `identity:resolve` | the lookup token (`env:lookup`), lookup keys |
+
+**Custom groups** (`POST /v1/admin/groups { name, description?, permissions }`, `PATCH`, `DELETE /v1/admin/groups/<name>`)
+are stored in `fleet.sqlite` (`groups`). A group with keys or members in it can't be deleted (409). Changing a group's
+permissions applies to everyone in it on their next request.
+
+**Keys.** `POST /v1/admin/keys { name, groups, expiresDays? }` (`role` is still accepted instead of `groups`: game =
+fleet, the others by name) makes a key `ttk_<id>_<secret>`: the id is public, the secret is shown once and never stored
+(the `api_keys` table holds the SHA-256 of the whole key), logged or audited. `PATCH /v1/admin/keys/<id> { groups }`
+changes its groups; `DELETE /v1/admin/keys/<id>` revokes it. `GET /v1/admin/keys` lists them, the env tokens first as
+built-in keys (`env:admin`, `env:fleet`, `env:fleet-previous`, `env:lookup`) with what each is for (`about`); those are
+rotated on Coolify, never through the API. Revoked and expired keys answer 401 like unknown ones; `last_used_at` is written
+at most once a minute. `api_keys.groups` (JSON) was added by an additive migration that fills it from `role`; `role` is
+still written, as the widest old role the key's permissions cover (`none` when no old role fits, which an older build
+refuses), so a rollback never grants more.
+
+**Members.** `GET /v1/admin/members` lists Roblox users with their groups and `source`: `settings` (the CLI's access list:
+group admin), `env` (the Viewers setting: group viewer) and `explorer` (added with `POST /v1/admin/members { userId,
+groups, note? }`, changed with `PATCH`, removed with `DELETE /v1/admin/members/<userId>`, stored in `fleet.sqlite`
+`members`). The first two are read-only here (change them where they come from). A Roblox user with no group can't sign in.
+Sessions and mobile app tokens carry a role that caps them: `admin` holds what the user's groups give, `web` at most what a
+viewer holds (a viewer, or an owner on a typetorch.dev browser that was never trusted). Membership is resolved on every
+request: a removed member or a changed group takes effect on the next one.
+
+**No granting up.** `access:manage` is needed for any of it, and a caller only gives (or takes away) permissions it holds
+itself: a key, group or member with more than the caller is out of its reach (403). Nobody can revoke or edit the key they
+are calling with, or remove or demote their own admin membership; the env admin token always exists, so the admin group
+always keeps a way in. Every change is audited (`keys.create|update|revoke`, `groups.*`, `members.*`: who, and the groups
+or permissions before and after; never a key).
+
+**Pasting a key.** The explorer's token login also takes a key whose groups give `explorer:read`: the session follows the
+key (revoked = signed out on the next request; it ends while the token login is off, like the admin token's). A fleet-only
+key can't sign in.
+
+### Named keys: details
+
+- Admin keys act like the admin token, except the owner list
   (`PUT /v1/access`), the trust-link signing keys (`PUT /v1/access/keys`), the export API (`/v1/admin/export/*`) and
-  starting or steering a migration (`POST /v1/admin/migrate`): those take the env admin token only (403 for a named key). Analyst keys read like the web role within their scopes.
-- The CLI's `typetorch keys create | list | revoke` ship in the next CLI release (after 0.18.1); the routes work today.
+  starting or steering a migration (`POST /v1/admin/migrate`): those take the env admin token only (403 for a named key).
+- The CLI's key commands (`typetorch apikeys`) are built against these routes; the routes work today.
 - Rate limit: runtime setting `keys.ratePerMinute` (`TYPETORCH_KEYS_RATE_PER_MINUTE`, default 120) per key, `429 { error: "rate_limited" }` + Retry-After;
   game keys keep the ingest limits; the env tokens keep theirs.
 - `GET /v1/players/by-uid/<uid>/events?names=&since=&before=&limit=` (1..100, default 50; `since` / `before` unix ms,
@@ -475,8 +523,7 @@ Revoked and expired keys answer 401 like unknown ones; `last_used_at` is written
   UserId from `identities`, newest first, `props` an object. Names must be in the runtime setting `players.supportEvents`
   (default `ac_flag,ac_action,ac_honeypot,join,leave`; `join` / `leave` / `device` are the `session` rows; `feedback` is the
   player feedback, the `feedback` kind's rows (named `feedback` in the answer) and the older `custom/feedback` rows, and
-  no other name reaches the `feedback` kind) unless the caller is an
-  admin: else `403 { error: "event_not_allowed", name }`. `GET .../summary?since=`: `{ uid, known, pids, since, byName,
+  no other name reaches the `feedback` kind) unless the caller holds `explorer:read`: else `403 { error: "event_not_allowed", name }`. `GET .../summary?since=`: `{ uid, known, pids, since, byName,
   byCategory, sessions, lastSeen, playtimeSecs, robuxSpent, purchases }`. An unknown UserId: `known: false`. Named queries `player-events` / `player-summary`
   (DuckDB and Basin). Every call writes a `players.read` audit row (key id and name, role, route template, status, IP, a
   pid count; never the UserId). The admin allow list doesn't apply to these two routes (the key is the gate).
@@ -755,12 +802,14 @@ The full steps are in [Deploy on Coolify](#deploy-on-coolify).
 
 ## Routes and roles
 
-**game** = the API key (or the previous key). **admin** = the admin token as a Bearer header, or an owner's explorer session
+Each route needs one permission ([Permissions, groups and members](#permissions-groups-and-members); `x-permission` in
+`/openapi.json`); the roles below are the built-in groups' view of it.
+**game** = the fleet key (or the previous key), or a key in a group with `ingest:write`. **admin** = the admin token as a Bearer header, or an owner's explorer session
 cookie. **web** = the read-only role: a Roblox viewer's session cookie (no token); it gets every route marked `admin, web`
 below, `403` on the rest of the admin routes, and `403` on any `POST` / `PUT` / `PATCH` other than the two query routes.
 A [mobile app token](#mobile-app) (`ttm_...`) as a Bearer header is admin or web, as its sign-in was.
 **lookup** = `TYPETORCH_LOOKUP_TOKEN` as a Bearer header: the routes marked `lookup` only, `403` everywhere else.
-**Named keys** (`ttk_<id>_<secret>`, [API keys](#named-api-keys-and-roles)): a Bearer with a role; each route needs one
+**Named keys** (`ttk_<id>_<secret>`, [API keys](#permissions-groups-and-members)): a Bearer with a role; each route needs one
 scope, and a key outside its role's scopes gets `403 { error: "forbidden", need }`.
 **open** = no credentials.
 
@@ -787,8 +836,12 @@ scope, and a key outside its role's scopes gets `403 { error: "forbidden", need 
 | `GET /v1/roblox/servers/<job>/logs` | admin, web | Roblox's [server logs](#roblox-server-logs) for one JobId (Open Cloud) |
 | `GET /v1/roblox/demographics?from&to&dev&players` | admin, web | Creator Hub's Demographics from Roblox: daily active users per age group, gender, locale, country, platform and OS over the range's full UTC days; device / players as Roblox's Platform / IsNewUser (matched on the values Roblox reports; `applied`, `notApplied` say what happened) |
 | `GET /v1/roblox/analytics/acquisition?days=7` | admin, web | Roblox's own play-through rate, impressions and qualified plays ([Roblox acquisition numbers](#roblox-acquisition-numbers), Open Cloud) |
-| `GET /v1/players/by-uid/<uid>/events`, `GET /v1/players/by-uid/<uid>/summary` | admin, `players:read` key | one player's support rows / summary ([API keys](#named-api-keys-and-roles)); audited |
-| `GET /v1/admin/keys`, `POST /v1/admin/keys`, `DELETE /v1/admin/keys/<id>` | admin | [named API keys](#named-api-keys-and-roles): list (built-ins too, `?all=1` with revoked), create (the key once), revoke |
+| `GET /v1/players/by-uid/<uid>/events`, `GET /v1/players/by-uid/<uid>/summary` | admin, `players:read` key | one player's support rows / summary ([API keys](#permissions-groups-and-members)); audited |
+| `GET /v1/admin/keys`, `POST /v1/admin/keys`, `PATCH /v1/admin/keys/<id>`, `DELETE /v1/admin/keys/<id>` | admin (`access:manage`) | [keys](#permissions-groups-and-members): list (built-ins too, `?all=1` with revoked), create in groups (the key once), change groups, revoke |
+| `GET /v1/admin/groups`, `POST /v1/admin/groups`, `PATCH /v1/admin/groups/<name>`, `DELETE /v1/admin/groups/<name>` | admin (`access:manage`) | groups: built-in (fixed) and custom, with the permission list |
+| `GET /v1/admin/members`, `POST /v1/admin/members`, `PATCH /v1/admin/members/<userId>`, `DELETE /v1/admin/members/<userId>` | admin (`access:manage`) | members: Roblox users in groups (owners and viewers read-only, from their sources) |
+| `GET /v1/admin/permissions` | admin (`access:manage`) | the permission list with descriptions, the groups, the route table |
+| `GET /v1/auth/me` | open | the same as `GET /v1/auth/check`: who the caller is, its `permissions` and `groups` |
 | `GET /v1/identity/resolve` | admin, lookup | `?pid=a,b&uid=1,2` (<= 100): `{ byPid: [{ pid, uid \| null }], byUid: [{ uid, pids }] }`; the [lookup token](#the-lookup-token-for-scripts-and-llm-agents)'s only route |
 | `GET /v1/identity/<pid>/profile` | admin, web | the pid's UserId and its Roblox username, display name and headshot, looked up by the server (see [Player profiles](#player-profiles)) |
 | `GET /v1/errors`, `GET /v1/errors/<fp>`, `GET /v1/errors/<fp>/players` | admin, web | error kinds with counts; one kind; the players who hit it |
