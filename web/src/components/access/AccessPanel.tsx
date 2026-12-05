@@ -24,7 +24,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, ApiError } from "@/lib/api";
 import { allows, useAuth } from "@/lib/auth";
 import { fmtAgo, fmtTime } from "@/lib/format";
-import type { AccessGroup, AccessKey, AccessMember, CentralLoginInfo, CreatedKey, GroupList, Permission, PermissionInfo } from "@/lib/types";
+import type { AccessGroup, AccessKey, AccessMember, AuditEntry, CentralLoginInfo, CreatedKey, GroupList, Permission, PermissionInfo } from "@/lib/types";
 
 export const KEYS_KEY = ["access-keys"] as const;
 export const GROUPS_KEY = ["access-groups"] as const;
@@ -46,6 +46,15 @@ export function holdsAll(held: readonly Permission[] | undefined, wanted: readon
 export function permissionsOfGroups(groups: readonly AccessGroup[], names: readonly string[], order: readonly PermissionInfo[]): Permission[] {
 	const held = new Set(groups.filter((g) => names.includes(g.name)).flatMap((g) => g.permissions));
 	return order.map((p) => p.name).filter((p) => held.has(p));
+}
+
+/** What an access change did, in a few words. */
+export function accessWhatFor(e: Pick<AuditEntry, "action" | "details">): string {
+	const d = (e.details ?? {}) as Record<string, unknown>;
+	const list = (v: unknown) => (Array.isArray(v) ? v.join(", ") : "");
+	const subject = typeof d.name === "string" ? d.name : typeof d.userId === "number" ? String(d.userId) : typeof d.id === "string" ? d.id : "";
+	const change = d.before !== undefined || d.after !== undefined ? `${list(d.before) || "none"} -> ${list(d.after) || "none"}` : list(d.groups) || list(d.permissions);
+	return [subject, change, typeof d.error === "string" ? `(${d.error})` : ""].filter(Boolean).join(" ");
 }
 
 const message = (error: unknown) => (error instanceof ApiError || error instanceof Error ? error.message : String(error));
@@ -510,11 +519,11 @@ function GroupsTab({ groupList, error }: { groupList: GroupList | undefined; err
 
 // Members -------------------------------------------------------------------------------------------------------------
 
-function MemberAvatar({ userId }: { userId: number }) {
+/** A plain avatar: the backend has no avatar lookup by UserId yet, so the UserId links to the Roblox profile instead. */
+function MemberAvatar() {
 	return (
 		<span aria-hidden className="flex size-7 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
 			<Users className="size-3.5" />
-			<span className="sr-only">{userId}</span>
 		</span>
 	);
 }
@@ -593,7 +602,7 @@ function MembersTab({ groupList }: { groupList: GroupList | undefined }) {
 			accessor: (m) => String(m.userId),
 			cell: (m) => (
 				<span className="flex items-center gap-2">
-					<MemberAvatar userId={m.userId} />
+					<MemberAvatar />
 					<span className="min-w-0">
 						<a className="font-mono text-xs underline underline-offset-2" href={`https://www.roblox.com/users/${m.userId}/profile`} target="_blank" rel="noreferrer noopener">
 							{m.userId}

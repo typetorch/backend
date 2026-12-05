@@ -12,7 +12,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, RotateCcw, Save, Send, Undo2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router";
-import { AccessPanel } from "@/components/access/AccessPanel";
+import { AccessPanel, accessWhatFor } from "@/components/access/AccessPanel";
 import { alertRulesChange, BackendAlertRules, type AlertRulesDraft } from "@/components/BackendAlertRules";
 import { BackupCard } from "@/components/BackupCard";
 import { MigrationCard } from "@/components/MigrationCard";
@@ -287,21 +287,12 @@ function AuditList({ entries }: { entries: SettingsAuditEntry[] }) {
 /** The access changes (keys, groups, members, the owner list) from the audit log, newest first. */
 const ACCESS_ACTIONS = ["keys.*", "groups.*", "members.*", "access.*"] as const;
 
-/** What an access change did, in a few words. */
-export function accessWhat(e: Pick<AuditEntry, "action" | "details">): string {
-	const d = (e.details ?? {}) as Record<string, unknown>;
-	const list = (v: unknown) => (Array.isArray(v) ? v.join(", ") : "");
-	const subject = typeof d.name === "string" ? d.name : typeof d.userId === "number" ? String(d.userId) : typeof d.id === "string" ? d.id : "";
-	const change = d.before !== undefined || d.after !== undefined ? `${list(d.before) || "none"} -> ${list(d.after) || "none"}` : list(d.groups) || list(d.permissions);
-	return [subject, change, typeof d.error === "string" ? `(${d.error})` : ""].filter(Boolean).join(" ");
-}
-
 const ACCESS_AUDIT_COLUMNS: DataColumn<AuditEntry>[] = [
 	{ id: "at", header: "When", type: "date", accessor: (e) => e.at, cell: (e) => <span title={fmtTime(e.at)}>{fmtAgo(e.at)}</span>, format: (_v, e) => fmtAgo(e.at), className: "text-xs" },
 	{ id: "who", header: "Who", accessor: (e) => e.actor, className: "text-xs" },
 	{ id: "action", header: "Action", type: "enum", accessor: (e) => e.action, cell: (e) => <span className="font-mono text-xs">{e.action}</span> },
 	{ id: "outcome", header: "Outcome", type: "enum", accessor: (e) => e.outcome, cell: (e) => <Badge variant={e.outcome === "ok" ? "secondary" : "outline"}>{e.outcome}</Badge> },
-	{ id: "what", header: "What", accessor: accessWhat, className: "text-xs whitespace-normal" },
+	{ id: "what", header: "What", accessor: accessWhatFor, className: "text-xs whitespace-normal" },
 ];
 
 function AccessAudit() {
