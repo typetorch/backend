@@ -48,6 +48,7 @@ import type {
 	DropPreview,
 	RobloxProductInfo,
 	RobloxServerLogs,
+	PlayerBans,
 	PlayerProfile,
 	QueryInfo,
 	SavedQuery,
@@ -244,6 +245,8 @@ export function createApi(options: ApiOptions = {}) {
 		backfillIdentities: (pageToken?: string, signal?: AbortSignal) => post<BackfillResult>("/v1/identity/backfill", pageToken ? { pageToken } : {}, signal),
 		/** A pid's UserId and its Roblox name, display name and headshot (the backend asks Roblox and caches the answer). */
 		playerProfile: (pid: string, signal?: AbortSignal) => get<PlayerProfile>(`/v1/identity/${encodeURIComponent(pid)}/profile`, signal),
+		/** The player's Roblox bans: the current one and the history (owners also get private reasons and who banned). */
+		playerBans: (pid: string, fresh = false, signal?: AbortSignal) => get<PlayerBans>(`/v1/players/${encodeURIComponent(pid)}/bans${fresh ? "?fresh=1" : ""}`, signal),
 		/** The game's name, live players and icon for the sidebar card. */
 		place: (signal?: AbortSignal) => get<PlaceCardInfo>("/v1/place", signal),
 		/** Game pass and developer product names, prices and icons (at most 50 ids in all; the backend asks Roblox). */

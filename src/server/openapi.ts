@@ -636,6 +636,15 @@ const ROUTES: Route[] = [
 	{ method: "get", path: "/v1/errors/{fp}", tag: "errors", roles: ["admin", "web"], summary: "One error kind", params: [p("fp", "the fingerprint"), ...WINDOW, q("bucket", "seconds, 60 to 86400", int())] },
 	{ method: "get", path: "/v1/errors/{fp}/players", tag: "errors", roles: ["admin", "web"], summary: "The players who hit an error kind", params: [p("fp", "the fingerprint"), ...WINDOW, q("limit", "at most 200", int())] },
 	{ method: "get", path: "/v1/players/{pid}/errors", tag: "errors", roles: ["admin", "web"], summary: "The error kinds one player hit", params: [p("pid", "a pid"), ...WINDOW, q("limit", "at most 200", int())] },
+	{
+		method: "get",
+		path: "/v1/players/{pid}/bans",
+		tag: "players",
+		roles: ["admin", "web"],
+		summary: "The player's Roblox bans: the current experience-wide one and the history (bans and unbans, per place too)",
+		description: "Open Cloud user restrictions, read with OPENCLOUD_API_KEY (scope universe.user-restriction:read), cached a minute. Owners get `privateReason` and `by` (a moderator's UserId, or a game server script); viewers get `by: { kind: \"hidden\" }` and no private reasons. `linked: false` without a UserId; `configured: false` without the key.",
+		params: [p("pid", "a pid"), q("fresh", "1 skips the minute cache")],
+	},
 	{ method: "get", path: "/v1/servers/{jobId}/errors", tag: "errors", roles: ["admin", "web"], summary: "The error kinds one game server reported", params: [JOB, ...WINDOW, q("limit", "at most 200", int())] },
 
 	// Fleet -----------------------------------------------------------------------------------------------------------------

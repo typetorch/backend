@@ -98,6 +98,7 @@ beforeEach(() => {
 	vi.spyOn(api, "robloxProducts").mockImplementation(async (ids) =>
 		(ids.product ?? []).map((id) => ({ type: "product" as const, id, status: "ok" as const, name: `Coins pack ${id}`, price: 99, forSale: true, icon: null })),
 	);
+	vi.spyOn(api, "playerBans").mockImplementation(async (pid: string) => ({ pid, linked: false }));
 	vi.spyOn(api, "playerProfile").mockImplementation(async (pid: string) => {
 		const p = profiles[pid];
 		if (p instanceof Error) throw p;
@@ -459,5 +460,52 @@ describe("the player detail's Feedback view (plans/32)", () => {
 		mount(`?pid=${ALPHA}&view=feedback`);
 		const region = await detail();
 		expect(await within(region).findByText("No feedback from this player in this range.")).toBeTruthy();
+	});
+});
+
+describe("the player detail's Bans view", () => {
+	const DAY = 86_400_000;
+	const banned = (owner: boolean) => ({
+		pid: ALPHA,
+		linked: true,
+		configured: true,
+		owner,
+		uid: 4242,
+		more: false,
+		readAt: new Date().toISOString(),
+		current: { active: true, start: new Date(Date.now() - DAY).toISOString(), durationSeconds: 3 * 86_400, ends: new Date(Date.now() + 2 * DAY).toISOString(), displayReason: "Cheating", excludeAltAccounts: false, inherited: false, updated: null, ...(owner ? { privateReason: "speed hack" } : {}) },
+		history: [
+			{ time: new Date(Date.now() - DAY).toISOString(), active: true, placeId: null, start: null, durationSeconds: 3 * 86_400, displayReason: "Cheating", excludeAltAccounts: false, by: owner ? { kind: "script" as const } : { kind: "hidden" as const }, ...(owner ? { privateReason: "speed hack" } : {}) },
+			{ time: new Date(Date.now() - 9 * DAY).toISOString(), active: false, placeId: 777, start: null, durationSeconds: null, displayReason: null, excludeAltAccounts: false, by: owner ? { kind: "user" as const, uid: 9191 } : { kind: "hidden" as const } },
+		],
+	});
+
+	it("shows a Banned badge on the card, the current ban and the history with private reasons for owners", async () => {
+		vi.spyOn(api, "playerBans").mockResolvedValue(banned(true));
+		mount(`?pid=${ALPHA}`);
+		const region = await detail();
+		expect(await within(region).findByText(/Banned until/)).toBeTruthy();
+		fireEvent.click(viewButton(region, "Bans"));
+		const history = await within(region).findByRole("list", { name: "Ban history" });
+		expect(within(history).getAllByRole("listitem")).toHaveLength(2);
+		expect(within(history).getByText("a game server script")).toBeTruthy();
+		expect(within(history).getByText("place 777")).toBeTruthy();
+		expect(within(region).getAllByText("speed hack").length).toBeGreaterThan(0);
+		await waitFor(() => expect(location).toContain("view=bans"));
+	});
+
+	it("viewers: no private reason, no moderator", async () => {
+		vi.spyOn(api, "playerBans").mockResolvedValue(banned(false));
+		mount(`?pid=${ALPHA}&view=bans`);
+		const region = await detail();
+		await within(region).findByRole("list", { name: "Ban history" });
+		expect(within(region).queryByText("speed hack")).toBeNull();
+		expect(within(region).getByText("Private reasons and who banned are for owners only.")).toBeTruthy();
+	});
+
+	it("unlinked and unconfigured players say why", async () => {
+		mount(`?pid=${ALPHA}&view=bans`);
+		const region = await detail();
+		expect(await within(region).findByText(/no known UserId/)).toBeTruthy();
 	});
 });

@@ -37,6 +37,7 @@
  *   GET  /v1/errors?window=..       error kinds with counts, players, sparkline;  GET /v1/errors/<fp>: one kind;
  *        GET /v1/errors/<fp>/players: the players who hit it (at most 200)
  *   GET  /v1/players/<pid>/errors?window=..  the error kinds one player hit (at most 200), most occurrences first
+ *   GET  /v1/players/<pid>/bans[?fresh=1]   the player's Roblox bans (Open Cloud user restrictions): current + history
  *   GET  /v1/servers/<job>/errors?window=..  the error kinds one game server reported (at most 200)
  *   GET  /v1/saved-queries[/<id>]   the Query page's saved queries; POST, PATCH /<id>, DELETE /<id> for admins (saved-queries.ts)
  *   GET  /v1/experiments/<key>/players?variant=&from=&to=|window=&limit=..  the players in one experiment (at most 200):
@@ -167,6 +168,7 @@ import { BlessKeys, DEVICE_COOKIE, DEVICE_LIFE_MS, DeviceStore, agentLabel } fro
 import { InstanceKey } from "./instance-key.ts";
 import { RobloxPlace } from "./roblox-place.ts";
 import { MAX_PRODUCT_IDS, parseIdList, RobloxProducts } from "./roblox-products.ts";
+import { forViewer, PlayerBansError, PlayerBansReader } from "./player-bans.ts";
 import { RobloxServers, RobloxServersError, SEARCH_MAX, SEVERITY_PATTERN } from "./roblox-servers.ts";
 import { ACQUISITION_DAYS, OFF_MESSAGE as ANALYTICS_OFF, RobloxAnalytics, RobloxAnalyticsError } from "./roblox-analytics.ts";
 import { RobloxProfiles, USERNAME_SEARCH } from "./roblox-profiles.ts";
@@ -899,6 +901,14 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		...(options.fetch ? { fetch: options.fetch } : {}),
 	});
 	const serversLimiter = new RateLimiter(PROFILE_PER_MINUTE, clock);
+	// One player's Roblox bans (server/player-bans.ts: Open Cloud user restrictions, read only, cached a minute).
+	const playerBans = new PlayerBansReader({
+		...(config.openCloudKey ? { apiKey: config.openCloudKey } : {}),
+		...(config.universeId ? { universeId: config.universeId } : {}),
+		clock,
+		...(options.fetch ? { fetch: options.fetch } : {}),
+	});
+	const bansLimiter = new RateLimiter(PROFILE_PER_MINUTE, clock);
 	// Creator Hub's acquisition numbers (server/roblox-analytics.ts: Open Cloud's Analytics Query API with
 	// OPENCLOUD_API_KEY, a 1 h cache, a cap under Roblox's 30 queries a minute), and a per-IP cap on the requests.
 	const robloxAnalytics = new RobloxAnalytics({
@@ -1493,6 +1503,26 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		if (!found) return json(200, { pid, linked: false });
 		const { profile, status, cached } = await robloxProfiles.get(found.uid);
 		return json(200, { pid, linked: true, uid: found.uid, roblox: status, cached, name: profile.name, displayName: profile.displayName, avatar: profile.avatar });
+	}
+
+	/**
+	 * GET /v1/players/<pid>/bans[?fresh=1] (every signed-in role): the player's Roblox bans, current and history
+	 * (server/player-bans.ts). Owners get private reasons and who banned; viewers don't. `linked: false` without a UserId.
+	 */
+	async function playerBansRoute(pid: string, url: URL, ip: string, owner: boolean): Promise<Response> {
+		if (!PID_PATTERN.test(pid)) return json(400, { error: "bad pid" });
+		if (warehouse?.isErased(pid)) return json(404, { error: "no such player" });
+		if (!bansLimiter.take(ip)) return tooMany(bansLimiter.retryAfter(ip));
+		const found = await identities.byPid(pid);
+		if (!found) return json(200, { pid, linked: false, configured: playerBans.configured });
+		if (!playerBans.configured) return json(200, { pid, linked: true, uid: found.uid, configured: false });
+		try {
+			const bans = await playerBans.get(found.uid, url.searchParams.get("fresh") === "1");
+			return json(200, { pid, linked: true, configured: true, owner, ...(owner ? bans : forViewer(bans)) });
+		} catch (error) {
+			if (error instanceof PlayerBansError) return json(error.status, { error: error.message });
+			throw error;
+		}
 	}
 
 	/**
@@ -4053,6 +4083,8 @@ ${goesTo}
 				if (warehouse?.isErased(pid)) return json(404, { error: "no such player" });
 				return handlePlayerErrors(errors, pid, url, { now: clock(), keepDays: runtime.get("errorKeepDays") });
 			}
+			const bans = /^\/v1\/players\/([^/]+)\/bans$/.exec(path);
+			if (bans) return method === "GET" ? playerBansRoute(bans[1] as string, url, ip, gate.principal.role === "admin") : json(405, { error: "GET only" });
 			const serverErrors = /^\/v1\/servers\/([^/]+)\/errors$/.exec(path);
 			if (serverErrors) return method === "GET" ? handleServerErrors(errors, serverErrors[1] as string, url, { now: clock(), keepDays: runtime.get("errorKeepDays") }) : json(405, { error: "GET only" });
 			// Saved queries: every signed-in role lists them (and runs them through /v1/sql); admins change them.
