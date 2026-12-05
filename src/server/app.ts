@@ -139,7 +139,7 @@ import { PACKAGE } from "../version.ts";
 import { AccessError, AccessStore } from "./access.ts";
 import { KeyError, KeyStore, type CallerKey } from "./keys.ts";
 import { GroupError, GroupStore, MemberStore, parseUserId } from "./groups.ts";
-import { can, isPermission, PERMISSION_INFO, PERMISSIONS, pathRules, ruleFor, type Permission, type RouteRule } from "./permissions.ts";
+import { can, isPermission, legacyRole, PERMISSION_INFO, PERMISSIONS, pathRules, ROUTES, ruleFor, type Permission, type RouteRule } from "./permissions.ts";
 import { NAMES_MAX } from "../queries/player-support.ts";
 import { ANONYMOUS, AUDIT_PAGE_MAX, AuditLog, actorOfUser, routeAction, settingChanges, type AuditActor, type AuditOutcome, type AuditRole, type AuditVia } from "./audit.ts";
 import { BackupError, Backups } from "./backup.ts";
@@ -2305,6 +2305,18 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		} catch {
 			return json(400, { error: "body is not JSON" });
 		}
+		// Plans/38: a named key that reads the explorer may be pasted too; its session follows the key (revoked = ended).
+		const named = typeof token === "string" && KeyStore.looksLikeKey(token) ? keys.resolve(token) : undefined;
+		if (named) {
+			const grants = auth.grants(named.groups);
+			if (!grants.permissions.has("explorer:read")) return json(403, { error: "this key can't read the explorer (its groups don't give explorer:read): sign in with Roblox or use a key that reads" });
+			authFailures.reset(ip);
+			const user: SessionUser = { kind: "key", id: named.id, name: named.name };
+			const role = legacyRole(grants.permissions) === "admin" ? "admin" : "web";
+			const id = sessions.create(user, "admin");
+			noteSignIn(req, user, role, "token");
+			return json(200, { ok: true, role, via: "cookie", user, permissions: PERMISSIONS.filter((p) => grants.permissions.has(p)), groups: grants.groups }, { "set-cookie": sessionCookie(req, id) });
+		}
 		if (typeof token !== "string" || !tokenIn(token, [config.adminToken])) {
 			failedAuth(ip, "admin login", "token");
 			return json(401, { error: "wrong token" });
@@ -2312,7 +2324,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		authFailures.reset(ip);
 		const id = sessions.create({ kind: "token" });
 		noteSignIn(req, { kind: "token" }, "admin", "token");
-		return json(200, { ok: true, role: "admin", via: "cookie", user: { kind: "token" } }, { "set-cookie": sessionCookie(req, id) });
+		return json(200, { ok: true, role: "admin", via: "cookie", user: { kind: "token" }, permissions: [...PERMISSIONS], groups: ["admin"] }, { "set-cookie": sessionCookie(req, id) });
 	}
 
 	function logout(req: Request): Response {
@@ -4317,6 +4329,20 @@ ${goesTo}
 			if (path === "/v1/admin/keys" || path.startsWith("/v1/admin/keys/")) {
 				const admin = manage("access:manage");
 				return admin instanceof Response ? admin : keysRoute(req, path, url, admin);
+			}
+			// Plans/38: groups, members, and the permission list (with their descriptions) for the Access tab and the CLI.
+			if (path === "/v1/admin/groups" || path.startsWith("/v1/admin/groups/")) {
+				const admin = manage("access:manage");
+				return admin instanceof Response ? admin : groupsRoute(req, path, admin);
+			}
+			if (path === "/v1/admin/members" || path.startsWith("/v1/admin/members/")) {
+				const admin = manage("access:manage");
+				return admin instanceof Response ? admin : membersRoute(req, path, admin);
+			}
+			if (path === "/v1/admin/permissions") {
+				if (method !== "GET") return json(405, { error: "GET only" });
+				const admin = manage("access:manage");
+				return admin instanceof Response ? admin : json(200, { permissions: PERMISSIONS.map((name) => ({ name, description: PERMISSION_INFO[name] })), groups: groups.list(), routes: ROUTES.map((r) => ({ method: r.method, path: r.path, permission: r.permission, ...(r.only ? { only: r.only } : {}) })) });
 			}
 			if (path === "/v1/admin/settings") {
 				if (method !== "GET" && method !== "PATCH") return json(405, { error: "GET or PATCH only" });

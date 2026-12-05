@@ -2,7 +2,7 @@
  * Backend settings from the environment and an optional env file (`--env-file <path>` or TYPETORCH_ENV_FILE; real
  * environment variables win). Values stay in this object and are never printed; only names are.
  *
- * Required: TYPETORCH_API_KEY (game servers write with it) and TYPETORCH_ADMIN_TOKEN (the CLI and the explorer read and
+ * Required: TYPETORCH_API_KEY (or its newer name TYPETORCH_FLEET_KEY: game servers write with it) and TYPETORCH_ADMIN_TOKEN (the CLI and the explorer read and
  * manage with it), 32+ characters each and different. Everything else is optional; the tuning knobs keep their defaults.
  * TYPETORCH_WEB_VIEWERS lists Roblox UserIds who get the read-only `web` role when they sign in with Roblox.
  * The names from before the rename (TT_ANALYTICS_*, TT_FLEET_*, TT_SERVER_PARTS, TYPETORCH_FLEET_*) are still read for
@@ -467,6 +467,16 @@ export function loadConfig(argv: string[] = process.argv.slice(2), realEnv: Reco
 	const merged = { ...fromFile.env, ...first.env };
 	const warnings = [...first.warnings, ...fromFile.warnings.map((w) => `${w} (in the env file)`)];
 
+	// Plans/38: TYPETORCH_FLEET_KEY (+ _PREVIOUS) is the fleet key's newer name; TYPETORCH_API_KEY (+ _PREVIOUS) keeps working.
+	for (const [alias, name] of [
+		["TYPETORCH_FLEET_KEY", "TYPETORCH_API_KEY"],
+		["TYPETORCH_FLEET_KEY_PREVIOUS", "TYPETORCH_API_KEY_PREVIOUS"],
+	] as const) {
+		const value = merged[alias];
+		if (!value) continue;
+		if (merged[name] && merged[name] !== value) throw new Error(`${alias} and ${name} are two names of one setting (the fleet key) and are set to different values: keep one`);
+		merged[name] = value;
+	}
 	// TT_ANALYTICS_INGEST_TOKENS was a comma-separated list: every entry stays accepted.
 	const legacyList = (nonEmpty.TT_ANALYTICS_INGEST_TOKENS ?? fileEnv.TT_ANALYTICS_INGEST_TOKENS ?? "")
 		.split(",")
