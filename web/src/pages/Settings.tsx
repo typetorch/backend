@@ -1,17 +1,21 @@
 /**
- * Runtime settings (the backend README's "Runtime settings"): what an owner may change without a redeploy. A value saved
- * here wins over the environment and applies at once; "Reset to env" goes back to the environment's value. The alert
- * webhook is a secret: the page only knows whether one is set. A new one goes into a password field that empties after
- * the save, and the backend never sends it back.
+ * Settings, in tabs (plans/38; URL `?tab=`):
+ *   General - the runtime settings (the backend README's "Runtime settings"): what an owner may change without a
+ *             redeploy, grouped and explained. A value saved here wins over the environment and applies at once; "Reset
+ *             to env" goes back to the environment's value. The alert webhook is a secret: the page only knows whether
+ *             one is set. A new one goes into a password field that empties after the save, and the backend never sends
+ *             it back. Backups and the migration are here too.
+ *   Access  - keys, groups, members, devices (components/access/AccessPanel.tsx), with access:manage.
+ *   Audit   - who changed which settings, and the access changes (keys, groups, members, the owner list).
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, RotateCcw, Save, Send, Undo2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
+import { Link, useSearchParams } from "react-router";
+import { AccessPanel, accessWhatFor } from "@/components/access/AccessPanel";
 import { alertRulesChange, BackendAlertRules, type AlertRulesDraft } from "@/components/BackendAlertRules";
 import { BackupCard } from "@/components/BackupCard";
-import { CentralLoginSection } from "@/components/CentralLoginSection";
 import { MigrationCard } from "@/components/MigrationCard";
-import { MobileSessionsCard } from "@/components/MobileSessionsCard";
 import { EmptyState, PageHeader, QueryState, Section } from "@/components/common";
 import { DataTable, type DataColumn } from "@/components/data-table";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -20,20 +24,22 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api, ApiError } from "@/lib/api";
+import { allows, useAuth } from "@/lib/auth";
 import { fmtAgo, fmtBytes, fmtInt, fmtTime, plural } from "@/lib/format";
-import type { RuntimeSetting, SecretSetting, SettingSource, SettingsAuditEntry, SettingsView, ValueSetting } from "@/lib/types";
+import type { AuditEntry, RuntimeSetting, SecretSetting, SettingSource, SettingsAuditEntry, SettingsView, ValueSetting } from "@/lib/types";
 
 export const SETTINGS_KEY = ["admin-settings"] as const;
 
 const GROUPS: { id: RuntimeSetting["group"]; title: string; description: string }[] = [
 	{ id: "alerts", title: "Alerts", description: "Where fleet alerts go, and which ones." },
 	{ id: "backendAlerts", title: "Backend alerts", description: "Alerts the backend raises from its own data, checked once a minute. They show on the Fleet page and go to the webhook like the game's." },
-	{ id: "access", title: "Access", description: "Who may reach the explorer, and how owners sign in." },
+	{ id: "access", title: "Sign-in and viewers", description: "Who may reach the explorer and how people sign in. Keys, groups and members are on the Access tab." },
 	{ id: "limits", title: "Rate limits", description: "Per minute, and when ingest counts as busy. Game servers past a limit get 429 (503 when busy), keep the batch and retry." },
 	{ id: "retention", title: "Retention and error budgets", description: "How long data is kept, and how much error data is stored." },
-	{ id: "keys", title: "API keys", description: "Named API keys (typetorch keys): the requests a minute per key, and the events a support key may read per player." },
+	{ id: "keys", title: "API keys", description: "Named keys (Access tab, or typetorch apikeys): the requests a minute per key, and the events a support key may read per player." },
 	{ id: "notify", title: "Notifications", description: "Experience notifications: pause, dry run, the send rate ceiling and the day clock. The Notifications page has the per-kind switches." },
 ];
 
@@ -278,7 +284,59 @@ function AuditList({ entries }: { entries: SettingsAuditEntry[] }) {
 	);
 }
 
+/** The access changes (keys, groups, members, the owner list) from the audit log, newest first. */
+const ACCESS_ACTIONS = ["keys.*", "groups.*", "members.*", "access.*"] as const;
+
+const ACCESS_AUDIT_COLUMNS: DataColumn<AuditEntry>[] = [
+	{ id: "at", header: "When", type: "date", accessor: (e) => e.at, cell: (e) => <span title={fmtTime(e.at)}>{fmtAgo(e.at)}</span>, format: (_v, e) => fmtAgo(e.at), className: "text-xs" },
+	{ id: "who", header: "Who", accessor: (e) => e.actor, className: "text-xs" },
+	{ id: "action", header: "Action", type: "enum", accessor: (e) => e.action, cell: (e) => <span className="font-mono text-xs">{e.action}</span> },
+	{ id: "outcome", header: "Outcome", type: "enum", accessor: (e) => e.outcome, cell: (e) => <Badge variant={e.outcome === "ok" ? "secondary" : "outline"}>{e.outcome}</Badge> },
+	{ id: "what", header: "What", accessor: accessWhatFor, className: "text-xs whitespace-normal" },
+];
+
+function AccessAudit() {
+	const query = useQuery({
+		queryKey: ["access-audit"],
+		queryFn: async ({ signal }) => {
+			const pages = await Promise.all(ACCESS_ACTIONS.map((action) => api.audit({ action, limit: 50 }, signal)));
+			return pages.flatMap((p) => p.entries).sort((a, b) => b.id - a.id);
+		},
+	});
+	return (
+		<QueryState query={query}>
+			{(entries) =>
+				entries.length ? (
+					<DataTable id="access-audit" label="Access changes" columns={ACCESS_AUDIT_COLUMNS} data={entries} defaultSort={[{ id: "at", desc: true }]} urlSync={false} />
+				) : (
+					<EmptyState>No access changes yet. Each key, group and member change is listed here (never a key).</EmptyState>
+				)
+			}
+		</QueryState>
+	);
+}
+
+const SETTINGS_TABS = ["general", "access", "audit"] as const;
+type SettingsTab = (typeof SETTINGS_TABS)[number];
+const SETTINGS_TAB_TITLES: Record<SettingsTab, string> = { general: "General", access: "Access", audit: "Audit" };
+
 function SettingsForm({ data }: { data: SettingsView }) {
+	const auth = useAuth();
+	const [params, setParams] = useSearchParams();
+	const access = allows(auth, "access:manage");
+	const raw = params.get("tab") as SettingsTab | null;
+	const tab: SettingsTab = raw && SETTINGS_TABS.includes(raw) && (raw !== "access" || access) ? raw : "general";
+	const goTab = (next: string) =>
+		setParams(
+			(p) => {
+				const copy = new URLSearchParams(p);
+				copy.delete("access");
+				if (next === "general") copy.delete("tab");
+				else copy.set("tab", next);
+				return copy;
+			},
+			{ replace: true },
+		);
 	const client = useQueryClient();
 	const [draft, setDraft] = useState<Draft>({});
 	const [secret, setSecret] = useState("");
@@ -480,8 +538,9 @@ function SettingsForm({ data }: { data: SettingsView }) {
 		<div className="space-y-4">
 			<PageHeader
 				title="Settings"
-				description="Changes apply at once, no redeploy. A value saved here wins over the environment."
+				description={tab === "general" ? "Changes apply at once, no redeploy. A value saved here wins over the environment." : tab === "access" ? "Who gets in: keys for machines, members for people, groups for what they may do." : "Who changed what, and when. Values and keys are never recorded."}
 				actions={
+					tab !== "general" ? null : (
 					<>
 						{dirty ? (
 							<Button
@@ -506,8 +565,21 @@ function SettingsForm({ data }: { data: SettingsView }) {
 							{save.isPending ? "Saving" : "Save"}
 						</Button>
 					</>
+					)
 				}
 			/>
+			<Tabs value={tab} onValueChange={goTab}>
+				<div className="overflow-x-auto">
+					<TabsList aria-label="Settings sections">
+						{SETTINGS_TABS.filter((t) => t !== "access" || access).map((t) => (
+							<TabsTrigger key={t} value={t} className="flex-none px-2.5">
+								{SETTINGS_TAB_TITLES[t]}
+								{t === "general" && dirty ? <span className="ml-1 text-xs text-muted-foreground">(unsaved)</span> : null}
+							</TabsTrigger>
+						))}
+					</TabsList>
+				</div>
+				<TabsContent value="general" className="mt-2 space-y-4">
 			{disabled ? (
 				<Alert>
 					<CircleAlert />
@@ -542,22 +614,51 @@ function SettingsForm({ data }: { data: SettingsView }) {
 					</Section>
 				);
 			})}
-			{data.centralLogin ? <CentralLoginSection info={data.centralLogin} /> : null}
-			<MobileSessionsCard />
 			<BackupCard />
 			<MigrationCard />
 			<p className="text-xs text-muted-foreground">
 				Environment only (change these on Coolify and redeploy): <span className="font-mono">{data.envOnly.join(", ")}</span>.
 			</p>
-			<Section title="Recent changes" description="Who changed which settings, and test alerts. Values are never recorded.">
-				<AuditList entries={data.audit} />
-			</Section>
+				</TabsContent>
+				{access ? (
+					<TabsContent value="access" className="mt-2 space-y-4">
+						<AccessPanel centralLogin={data.centralLogin} />
+					</TabsContent>
+				) : null}
+				<TabsContent value="audit" className="mt-2 space-y-4">
+					<Section title="Recent changes" description="Who changed which settings, and test alerts. Values are never recorded.">
+						<AuditList entries={data.audit} />
+					</Section>
+					{access ? (
+						<Section title="Access changes" description="Keys made, edited and revoked; groups; members; the owner list. Never a key.">
+							<AccessAudit />
+						</Section>
+					) : null}
+					<p className="text-xs text-muted-foreground">
+						Everything else (sign-ins, erasures, backups, alerts) is in the{" "}
+						<Link to="/audit" className="underline underline-offset-2">
+							audit log
+						</Link>
+						.
+					</p>
+				</TabsContent>
+			</Tabs>
 		</div>
 	);
 }
 
 export default function Settings() {
-	const query = useQuery({ queryKey: SETTINGS_KEY, queryFn: ({ signal }) => api.settings(signal), staleTime: 0 });
+	const auth = useAuth();
+	// Plans/38: a session that manages access but can't read the server's settings gets the Access panel alone.
+	const accessOnly = auth !== null && !allows(auth, "sensitive:read") && allows(auth, "access:manage");
+	const query = useQuery({ queryKey: SETTINGS_KEY, queryFn: ({ signal }) => api.settings(signal), staleTime: 0, enabled: !accessOnly });
+	if (accessOnly)
+		return (
+			<div className="space-y-4">
+				<PageHeader title="Settings" description="Who gets in: keys for machines, members for people, groups for what they may do." />
+				<AccessPanel />
+			</div>
+		);
 	if (query.data) return <SettingsForm data={query.data} />;
 	return (
 		<div className="space-y-4">

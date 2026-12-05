@@ -68,7 +68,11 @@ interface Row {
 	token_id: string;
 	push_token: string;
 	milestones: number;
+	alerts: number;
 }
+
+/** What a registration asked for: CCU milestones, and backend alerts that go to phones (the UI regression rule). */
+export type PushTopic = "milestones" | "alerts";
 
 export interface MobilePushOptions {
 	/** Whether a mobile app token id is still live (MobileTokens.get): a dead token's registration never gets a push. */
@@ -104,6 +108,9 @@ export class MobilePush {
 
 	static async open(db: FleetDb, options: MobilePushOptions): Promise<MobilePush> {
 		await db.exec(SCHEMA);
+		// `alerts` came later (opt-in, 0 for every registration made before it)
+		const have = new Set((await db.all<{ name: string }>("PRAGMA table_info(mobile_push)")).map((c) => c.name));
+		if (!have.has("alerts")) await db.exec("ALTER TABLE mobile_push ADD COLUMN alerts INTEGER NOT NULL DEFAULT 0");
 		return new MobilePush(db, options);
 	}
 
@@ -111,7 +118,7 @@ export class MobilePush {
 	 * Registers (or replaces) the registration of one mobile app token. The same push token under another mobile token
 	 * (the same phone signed in again) is dropped, so a phone never gets a milestone twice.
 	 */
-	async set(tokenId: string, pushToken: string, milestones: boolean): Promise<void> {
+	async set(tokenId: string, pushToken: string, milestones: boolean, alerts = false): Promise<void> {
 		if (!EXPO_TOKEN_PATTERN.test(pushToken)) throw new MobilePushError("token must be an Expo push token: ExponentPushToken[...]", 400, "bad_push_token");
 		const have = await this.db.first<{ n: number }>("SELECT COUNT(*) AS n FROM mobile_push WHERE token_id <> ?", [tokenId]);
 		if (Number(have?.n ?? 0) >= MOBILE_PUSH_MAX) {
@@ -123,8 +130,8 @@ export class MobilePush {
 		await this.db.transaction((tx) => {
 			tx.run("DELETE FROM mobile_push WHERE push_token = ? AND token_id <> ?", [pushToken, tokenId]);
 			tx.run(
-				"INSERT INTO mobile_push (token_id, push_token, milestones, created_at, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(token_id) DO UPDATE SET push_token = excluded.push_token, milestones = excluded.milestones, updated_at = excluded.updated_at",
-				[tokenId, pushToken, milestones ? 1 : 0, now, now],
+				"INSERT INTO mobile_push (token_id, push_token, milestones, alerts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(token_id) DO UPDATE SET push_token = excluded.push_token, milestones = excluded.milestones, alerts = excluded.alerts, updated_at = excluded.updated_at",
+				[tokenId, pushToken, milestones ? 1 : 0, alerts ? 1 : 0, now, now],
 			);
 		});
 	}
@@ -135,9 +142,9 @@ export class MobilePush {
 	}
 
 	/** The registration of one mobile app token (for the server only: never answered to a client). */
-	async get(tokenId: string): Promise<{ pushToken: string; milestones: boolean } | undefined> {
-		const row = await this.db.first<Row>("SELECT token_id, push_token, milestones FROM mobile_push WHERE token_id = ?", [tokenId]);
-		return row ? { pushToken: row.push_token, milestones: row.milestones === 1 } : undefined;
+	async get(tokenId: string): Promise<{ pushToken: string; milestones: boolean; alerts: boolean } | undefined> {
+		const row = await this.db.first<Row>("SELECT token_id, push_token, milestones, alerts FROM mobile_push WHERE token_id = ?", [tokenId]);
+		return row ? { pushToken: row.push_token, milestones: row.milestones === 1, alerts: row.alerts === 1 } : undefined;
 	}
 
 	/** The token is gone (MobileTokens' onGone): its registration goes, in the background. A refresh moves it instead. */
@@ -158,9 +165,9 @@ export class MobilePush {
 	}
 
 	/** How many registrations there are, and how many want milestones. */
-	async counts(): Promise<{ registrations: number; milestones: number }> {
-		const r = await this.db.first<{ n: number; m: number | null }>("SELECT COUNT(*) AS n, SUM(milestones) AS m FROM mobile_push");
-		return { registrations: Number(r?.n ?? 0), milestones: Number(r?.m ?? 0) };
+	async counts(): Promise<{ registrations: number; milestones: number; alerts: number }> {
+		const r = await this.db.first<{ n: number; m: number | null; a: number | null }>("SELECT COUNT(*) AS n, SUM(milestones) AS m, SUM(alerts) AS a FROM mobile_push");
+		return { registrations: Number(r?.n ?? 0), milestones: Number(r?.m ?? 0), alerts: Number(r?.a ?? 0) };
 	}
 
 	/**
@@ -168,8 +175,18 @@ export class MobilePush {
 	 * Never throws: failures are logged and counted.
 	 */
 	async sendMilestones(build: (pushToken: string) => ExpoMessage): Promise<SendResult> {
+		return this.sendTopic("milestones", build);
+	}
+
+	/** The same for the registrations with alerts on (backend alerts meant for phones). Never throws. */
+	async sendAlerts(build: (pushToken: string) => ExpoMessage): Promise<SendResult> {
+		return this.sendTopic("alerts", build);
+	}
+
+	private async sendTopic(topic: PushTopic, build: (pushToken: string) => ExpoMessage): Promise<SendResult> {
 		try {
-			const rows = await this.db.all<Row>("SELECT token_id, push_token, milestones FROM mobile_push WHERE milestones = 1 ORDER BY token_id LIMIT ?", [MOBILE_PUSH_MAX]);
+			const column = topic === "alerts" ? "alerts" : "milestones";
+			const rows = await this.db.all<Row>(`SELECT token_id, push_token, milestones, alerts FROM mobile_push WHERE ${column} = 1 ORDER BY token_id LIMIT ?`, [MOBILE_PUSH_MAX]);
 			const live = rows.filter((r) => this.options.isLive(r.token_id));
 			const dead = rows.filter((r) => !this.options.isLive(r.token_id));
 			for (const r of dead) this.forget(r.token_id);
@@ -179,7 +196,7 @@ export class MobilePush {
 			const result = await this.send(targets.map((r) => ({ tokenId: r.token_id, message: build(r.push_token) })));
 			return { ...result, removed: result.removed + dead.length };
 		} catch (error) {
-			this.log(`mobile push: the milestone send failed (${(error as Error).message.slice(0, 160)})`);
+			this.log(`mobile push: the ${topic} send failed (${(error as Error).message.slice(0, 160)})`);
 			return { sent: 0, ok: 0, failed: 0, removed: 0 };
 		}
 	}

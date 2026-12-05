@@ -40,7 +40,8 @@ import {
 	Workflow,
 	type LucideIcon,
 } from "lucide-react";
-import type { AuthInfo } from "./types";
+import { can } from "./permissions";
+import type { AuthInfo, Permission } from "./types";
 
 export interface NavItem {
 	/** One or two words. Also the page title in the header. */
@@ -58,6 +59,10 @@ export interface NavItem {
 	 * viewer). Only a convenience: the backend enforces access either way.
 	 */
 	ownerOnly?: boolean;
+	/** Plans/38: only for a session holding this permission (the page's data needs it). Wins over `ownerOnly`. */
+	permission?: Permission;
+	/** Or this one (Settings: its Access tab is for access:manage alone). */
+	orPermission?: Permission;
 }
 
 export interface NavGroup {
@@ -117,9 +122,9 @@ export const NAV_GROUPS: NavGroup[] = [
 		id: "admin",
 		label: "Admin",
 		items: [
-			{ label: "Settings", path: "/settings", icon: Settings, noFilters: true, ownerOnly: true },
-			{ label: "Backend stats", path: "/backend", icon: Cpu, noFilters: true, ownerOnly: true },
-			{ label: "Audit log", path: "/audit", icon: ScrollText, noFilters: true, ownerOnly: true },
+			{ label: "Settings", path: "/settings", icon: Settings, noFilters: true, ownerOnly: true, permission: "sensitive:read", orPermission: "access:manage" },
+			{ label: "Backend stats", path: "/backend", icon: Cpu, noFilters: true, ownerOnly: true, permission: "data:manage" },
+			{ label: "Audit log", path: "/audit", icon: ScrollText, noFilters: true, ownerOnly: true, permission: "sensitive:read" },
 		],
 	},
 ];
@@ -149,12 +154,13 @@ export function findNavItem(pathname: string, items: readonly NavItem[] = NAV): 
 	return best;
 }
 
-/** May this session see the item? (See `ownerOnly`.) */
-export function canSee(item: NavItem, auth: Pick<AuthInfo, "role"> | null | undefined): boolean {
+/** May this session see the item? Its permission when it names one (an older backend: the role), else `ownerOnly`. */
+export function canSee(item: NavItem, auth: Pick<AuthInfo, "role" | "permissions"> | null | undefined): boolean {
+	if (item.permission) return can(auth, item.permission) || (item.orPermission !== undefined && can(auth, item.orPermission));
 	return !item.ownerOnly || auth?.role === "admin";
 }
 
 /** The groups this session may see; a group with nothing left to show goes away. */
-export function visibleGroups(auth: Pick<AuthInfo, "role"> | null | undefined, groups: readonly NavGroup[] = NAV_GROUPS): NavGroup[] {
+export function visibleGroups(auth: Pick<AuthInfo, "role" | "permissions"> | null | undefined, groups: readonly NavGroup[] = NAV_GROUPS): NavGroup[] {
 	return groups.map((g) => ({ ...g, items: g.items.filter((i) => canSee(i, auth)) })).filter((g) => g.items.length > 0);
 }

@@ -5,6 +5,12 @@
  * server's own message.
  */
 import type {
+	AccessGroup,
+	AccessKey,
+	AccessMember,
+	CreatedKey,
+	GroupList,
+	Permission,
 	AlertRulesStatus,
 	AuditFilters,
 	AuditPage,
@@ -48,6 +54,7 @@ import type {
 	DropPreview,
 	RobloxProductInfo,
 	RobloxServerLogs,
+	PlayerBans,
 	PlayerProfile,
 	QueryInfo,
 	SavedQuery,
@@ -244,6 +251,8 @@ export function createApi(options: ApiOptions = {}) {
 		backfillIdentities: (pageToken?: string, signal?: AbortSignal) => post<BackfillResult>("/v1/identity/backfill", pageToken ? { pageToken } : {}, signal),
 		/** A pid's UserId and its Roblox name, display name and headshot (the backend asks Roblox and caches the answer). */
 		playerProfile: (pid: string, signal?: AbortSignal) => get<PlayerProfile>(`/v1/identity/${encodeURIComponent(pid)}/profile`, signal),
+		/** The player's Roblox bans: the current one and the history (owners also get private reasons and who banned). */
+		playerBans: (pid: string, fresh = false, signal?: AbortSignal) => get<PlayerBans>(`/v1/players/${encodeURIComponent(pid)}/bans${fresh ? "?fresh=1" : ""}`, signal),
 		/** The game's name, live players and icon for the sidebar card. */
 		place: (signal?: AbortSignal) => get<PlaceCardInfo>("/v1/place", signal),
 		/** Game pass and developer product names, prices and icons (at most 50 ids in all; the backend asks Roblox). */
@@ -346,6 +355,25 @@ export function createApi(options: ApiOptions = {}) {
 		revokeMobileToken: (id: string, signal?: AbortSignal) => request<MobileTokenList & { ok: boolean }>(`/v1/auth/mobile/tokens/${encodeURIComponent(id)}`, { method: "DELETE", ...(signal ? { signal } : {}) }),
 		/** Every mobile app token revoked at once (owners): every phone signs out. Audited. */
 		revokeAllMobileTokens: (signal?: AbortSignal) => request<MobileTokenList & { ok: boolean; revoked: number }>("/v1/auth/mobile/tokens/revoke-all", { method: "POST", ...(signal ? { signal } : {}) }),
+		/** Keys (plans/38): the built-in env keys first, then named keys; never a secret. */
+		accessKeys: (all = false, signal?: AbortSignal) => get<{ keys: AccessKey[] }>(`/v1/admin/keys${qs({ all: all ? 1 : undefined })}`, signal).then((r) => r.keys),
+		/** A new key in groups: the answer carries the key once. */
+		createKey: (body: { name: string; groups: string[]; expiresDays?: number }, signal?: AbortSignal) => post<CreatedKey>("/v1/admin/keys", body, signal),
+		updateKey: (id: string, groups: string[], signal?: AbortSignal) =>
+			request<{ ok: boolean; key: AccessKey }>(`/v1/admin/keys/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ groups }), ...(signal ? { signal } : {}) }).then((r) => r.key),
+		revokeKey: (id: string, signal?: AbortSignal) => request<{ ok: boolean; id: string; revokedAt: string }>(`/v1/admin/keys/${encodeURIComponent(id)}`, { method: "DELETE", ...(signal ? { signal } : {}) }),
+		/** Groups (built-in and custom) and the permission list with descriptions. */
+		accessGroups: (signal?: AbortSignal) => get<GroupList>("/v1/admin/groups", signal),
+		createGroup: (body: { name: string; description: string; permissions: Permission[] }, signal?: AbortSignal) => post<{ group: AccessGroup }>("/v1/admin/groups", body, signal).then((r) => r.group),
+		updateGroup: (name: string, body: { description?: string; permissions?: Permission[] }, signal?: AbortSignal) =>
+			request<{ ok: boolean; group: AccessGroup }>(`/v1/admin/groups/${encodeURIComponent(name)}`, { method: "PATCH", body: JSON.stringify(body), ...(signal ? { signal } : {}) }).then((r) => r.group),
+		deleteGroup: (name: string, signal?: AbortSignal) => request<{ ok: boolean }>(`/v1/admin/groups/${encodeURIComponent(name)}`, { method: "DELETE", ...(signal ? { signal } : {}) }),
+		/** Members: Roblox users in groups (owners and viewers come from the CLI and the Viewers setting: read-only here). */
+		accessMembers: (signal?: AbortSignal) => get<{ members: AccessMember[] }>("/v1/admin/members", signal).then((r) => r.members),
+		addMember: (body: { userId: number; groups: string[]; note?: string }, signal?: AbortSignal) => post<{ member: AccessMember }>("/v1/admin/members", body, signal).then((r) => r.member),
+		updateMember: (userId: number, body: { groups?: string[]; note?: string }, signal?: AbortSignal) =>
+			request<{ ok: boolean; member: AccessMember }>(`/v1/admin/members/${userId}`, { method: "PATCH", body: JSON.stringify(body), ...(signal ? { signal } : {}) }).then((r) => r.member),
+		removeMember: (userId: number, signal?: AbortSignal) => request<{ ok: boolean }>(`/v1/admin/members/${userId}`, { method: "DELETE", ...(signal ? { signal } : {}) }),
 		/** Sign in with typetorch.dev: the browsers trusted for full admin (owners only). */
 		devices: (signal?: AbortSignal) => get<{ devices: BlessedDevice[] }>("/v1/admin/devices", signal).then((r) => r.devices),
 		revokeDevice: (id: string, signal?: AbortSignal) =>

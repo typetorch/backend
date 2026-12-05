@@ -8,7 +8,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { ErrorState, LoadingBlock } from "@/components/common";
 import { LoginPage, takeLoginError } from "@/components/LoginPage";
 import { api, ApiError } from "@/lib/api";
-import { AuthProvider, BlessedProvider, loginOptionsOf, takeBlessed } from "@/lib/auth";
+import { AuthProvider, BlessedProvider, can, loginOptionsOf, takeBlessed } from "@/lib/auth";
 
 export const AUTH_KEY = ["auth"] as const;
 
@@ -53,11 +53,12 @@ export function AuthGate({ children }: { children: ReactNode }) {
 			</div>
 		);
 	}
-	// The admin role and the read-only web role: a game API key has no business here.
-	if (check.data.role !== "admin" && check.data.role !== "web")
+	// Plans/38: anyone who reads the explorer (explorer:read; an older backend: the admin or the web role). A fleet key has
+	// no business here.
+	if (!can(check.data, "explorer:read"))
 		return (
 			<div className="mx-auto max-w-xl p-6">
-				<ErrorState error={new Error("This session is not an admin or a viewer.")} title="No access" />
+				<ErrorState error={new Error("This session can't read the explorer (it needs a group with explorer:read).")} title="No access" />
 			</div>
 		);
 	return (

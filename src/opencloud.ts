@@ -371,3 +371,33 @@ export async function latestPlaceVersion(options: OpenCloudOptions & { placeId: 
 	if (!Number.isSafeInteger(version) || version <= 0) throw new OpenCloudError(`GET ${path} -> no version in the answer`, 502);
 	return version;
 }
+
+/** The scope the ban (user restriction) reads need. */
+export const RESTRICTION_READ_SCOPE = "universe.user-restriction:read";
+
+/**
+ * One player's experience-wide ban (`GET /cloud/v2/universes/{u}/user-restrictions/{userId}`): the raw resource, or
+ * null when Roblox has none for them (404).
+ */
+export async function getUserRestriction(options: OpenCloudOptions & { universeId: number; userId: number }): Promise<Record<string, unknown> | null> {
+	const path = `/cloud/v2/universes/${options.universeId}/user-restrictions/${options.userId}`;
+	const response = await call(options, "GET", path);
+	if (response.status === 404) return null;
+	if (response.status < 200 || response.status >= 300) fail("GET", path, response.status, response.text, RESTRICTION_READ_SCOPE);
+	return record(response.body);
+}
+
+/**
+ * One player's ban history (`:listLogs` filtered to the user; every place and the whole experience), newest first as
+ * Roblox returns it. One page (at most `maxPageSize`, 100).
+ */
+export async function listUserRestrictionLogs(options: OpenCloudOptions & { universeId: number; userId: number; pageToken?: string; maxPageSize?: number }): Promise<{ logs: Record<string, unknown>[]; nextPageToken?: string }> {
+	const params = new URLSearchParams({ maxPageSize: String(Math.min(100, Math.max(1, options.maxPageSize ?? 100))), filter: `user == 'users/${options.userId}'` });
+	if (options.pageToken) params.set("pageToken", options.pageToken);
+	const base = `/cloud/v2/universes/${options.universeId}/user-restrictions:listLogs`;
+	const response = await call(options, "GET", `${base}?${params.toString()}`);
+	if (response.status < 200 || response.status >= 300) fail("GET", base, response.status, response.text, RESTRICTION_READ_SCOPE);
+	const body = record(response.body);
+	const logs = Array.isArray(body.logs) ? (body.logs as unknown[]).map(record) : [];
+	return { logs, ...(typeof body.nextPageToken === "string" && body.nextPageToken ? { nextPageToken: body.nextPageToken } : {}) };
+}

@@ -121,7 +121,7 @@ export function uiStateAt(ui: readonly ExtUiNode[], t: number): UiNodeState[] {
 	});
 }
 
-/** A readable path: nodes have no names on the wire, so the class and the index among same-class siblings (1-based). */
+/** A readable path: each node's Name when recorded (framework 0.7.6), else its class and index among same-class siblings (1-based). */
 export function uiPath(ui: readonly ExtUiNode[], i: number): string {
 	const { byI } = fold(ui);
 	const parts: string[] = [];
@@ -130,8 +130,13 @@ export function uiPath(ui: readonly ExtUiNode[], i: number): string {
 	while (node && !seen.has(node.i)) {
 		seen.add(node.i);
 		const current = node;
-		const siblings = ui.filter((n) => n.parent === current.parent && n.cls === current.cls).sort((a, b) => a.i - b.i);
-		parts.unshift(`${uiClassName(current.cls)}[${siblings.findIndex((n) => n.i === current.i) + 1}]`);
+		let name = current.f.name;
+		for (const [, change] of current.ch ?? []) if (change.name) name = change.name;
+		if (name) parts.unshift(name.replace(/\//g, "∕"));
+		else {
+			const siblings = ui.filter((n) => n.parent === current.parent && n.cls === current.cls).sort((a, b) => a.i - b.i);
+			parts.unshift(`${uiClassName(current.cls)}[${siblings.findIndex((n) => n.i === current.i) + 1}]`);
+		}
 		node = current.parent === null ? undefined : byI.get(current.parent);
 	}
 	return parts.join("/");

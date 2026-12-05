@@ -23,7 +23,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api } from "@/lib/api";
-import { isReadOnly, useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import { describeRange } from "@/lib/filters";
 import { fmtAgo, fmtInt, fmtNum, fmtPct, fmtTime, plural, shortId } from "@/lib/format";
 import { useAnalytics, useFilters, useParam } from "@/lib/hooks";
@@ -489,7 +489,7 @@ function PlayerScope() {
 	// The intended split for the sample ratio check: the override's weights while it runs on them.
 	const weights = override && override.active !== false && !override.variant && override.weights?.length ? override.weights : undefined;
 	const results = useAnalytics("experiment", { experiment: name, scope: "player", ...(weights ? { weights } : {}) }, { enabled: Boolean(name) });
-	const owner = !isReadOnly(useAuth());
+	const owner = allows(useAuth(), "experiments:write");
 	const rows = useMemo(() => (list.data && list.data.experiment === null ? experimentRows(list.data.experiments, overrides.data) : []), [list.data, overrides.data]);
 	const range = describeRange(state);
 	return (

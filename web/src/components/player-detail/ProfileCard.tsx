@@ -10,9 +10,10 @@ import { Link } from "react-router";
 import { UserIdLink } from "@/components/Identity";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
-import { isReadOnly, useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import { fmtInt, fmtMinutes, fmtTime } from "@/lib/format";
-import type { PlayerProfile, PlayerStatsResult } from "@/lib/types";
+import type { PlayerBans, PlayerProfile, PlayerStatsResult } from "@/lib/types";
+import { BanBadge } from "./BansView";
 
 function Avatar({ url, name }: { url: string | null | undefined; name: string }) {
 	if (url) return <img src={url} alt={`${name}, Roblox avatar`} className="size-16 shrink-0 rounded-full border bg-muted object-cover" referrerPolicy="no-referrer" loading="lazy" />;
@@ -46,12 +47,15 @@ function lookupNote(profile: UseQueryResult<PlayerProfile, Error>): ReactNode {
 export function ProfileCard({
 	pid,
 	profile,
+	bans,
 	stats,
 	statsLoading,
 	range,
 }: {
 	pid: string;
 	profile: UseQueryResult<PlayerProfile, Error>;
+	/** The player's Roblox bans (a "Banned" badge when one holds now). */
+	bans?: PlayerBans | undefined;
 	stats: PlayerStatsResult | undefined;
 	statsLoading: boolean;
 	/** The page's date range in words ("last 30 days (UTC)"). */
@@ -62,7 +66,7 @@ export function ProfileCard({
 	const title = p?.displayName ?? p?.name ?? (uid !== undefined ? `UserId ${uid}` : "Player");
 	const t = stats?.totals;
 	// The player's notifications (consent, sends, intents) are an owner route: the read-only role doesn't get the link.
-	const owner = !isReadOnly(useAuth());
+	const owner = allows(useAuth(), "sensitive:read");
 	const value = (v: ReactNode) => (statsLoading ? <Skeleton className="mt-1 h-4 w-16" /> : v);
 	return (
 		<div className="space-y-4">
@@ -72,6 +76,7 @@ export function ProfileCard({
 					<div className="flex flex-wrap items-center gap-2">
 						{profile.isPending ? <Skeleton className="h-6 w-40" /> : <h2 className="text-lg leading-tight font-semibold tracking-tight break-words">{title}</h2>}
 						{lookupNote(profile)}
+						<BanBadge bans={bans} />
 					</div>
 					{p?.name ? <p className="text-sm text-muted-foreground">@{p.name}</p> : null}
 					{owner ? (

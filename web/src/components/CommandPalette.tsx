@@ -76,6 +76,7 @@ function usePaletteContext(): CommandContext {
 		pathname,
 		search,
 		role: auth?.role,
+		...(auth?.permissions ? { permissions: auth.permissions } : {}),
 		cookieSession: auth?.via === "cookie",
 		filtersOn: !findNavItem(pathname)?.noFilters,
 		navigate: (to) => navigate(to),

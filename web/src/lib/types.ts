@@ -650,6 +650,8 @@ export interface ExtUiFields {
 	group?: { transparency: number; color: string };
 	/** A text node's UIScale product (framework 0.7.3; 1 when missing). textStyle.size already includes it. */
 	textScale?: number;
+	/** The instance's Name (framework 0.7.6); none when it is the class name. */
+	name?: string;
 }
 
 /** UI classes (tt-ext-1): 0 ScreenGui, 1 Frame, 2 TextLabel, 3 TextButton, 4 TextBox, 5 ImageLabel, 6 ImageButton, 7 ScrollingFrame, 8 ViewportFrame, 9 CanvasGroup, 10 VideoFrame. */
@@ -884,6 +886,49 @@ export interface PlayerProfile {
 	name?: string | null;
 	displayName?: string | null;
 	avatar?: string | null;
+}
+
+/** One player's Roblox ban (Open Cloud user restriction), GET /v1/players/<pid>/bans. */
+export interface BanState {
+	active: boolean;
+	start: string | null;
+	/** Seconds; null = permanent while active. */
+	durationSeconds: number | null;
+	ends: string | null;
+	displayReason: string | null;
+	/** Owners only. */
+	privateReason?: string | null;
+	excludeAltAccounts: boolean;
+	inherited: boolean;
+	updated: string | null;
+}
+
+export interface BanLog {
+	time: string | null;
+	/** true = banned, false = unbanned. */
+	active: boolean;
+	/** One place, or null for the whole experience. */
+	placeId: number | null;
+	start: string | null;
+	durationSeconds: number | null;
+	displayReason: string | null;
+	excludeAltAccounts: boolean;
+	/** Viewers get "hidden". */
+	by: { kind: "user"; uid: number } | { kind: "script" } | { kind: "unknown" } | { kind: "hidden" };
+	privateReason?: string | null;
+}
+
+export interface PlayerBans {
+	pid: string;
+	linked: boolean;
+	configured?: boolean;
+	owner?: boolean;
+	uid?: number;
+	current?: BanState | null;
+	history?: BanLog[];
+	more?: boolean;
+	readAt?: string;
+	stale?: boolean;
 }
 
 export interface ValueCount {
@@ -2317,15 +2362,36 @@ export interface DiskStatus {
 
 // Sign-in (GET /v1/auth/check) -----------------------------------------------------------------------------------------
 
-/** Who is signed in: the admin token, or a Roblox owner or viewer. */
-export type AuthUser = { kind: "token" } | { kind: "roblox"; userId: number; name: string; displayName?: string; avatar?: string; login?: "typetorch.dev" };
+/** Who is signed in: the admin token, a Roblox member, or a pasted key (plans/38). */
+export type AuthUser = { kind: "token" } | { kind: "roblox"; userId: number; name: string; displayName?: string; avatar?: string; login?: "typetorch.dev" } | { kind: "key"; id: string; name: string };
 
-/** "admin" reads and manages; "web" is read-only (a Roblox viewer); "game" is the API key (no explorer). */
-export type AuthRole = "admin" | "web" | "game";
+/** "admin" holds every permission; "web" reads (and maybe more, see permissions); "game" is the fleet key (no explorer). */
+export type AuthRole = "admin" | "web" | "game" | "lookup";
+
+/** A permission (backend src/server/permissions.ts): `area:action`. */
+export type Permission =
+	| "ingest:write"
+	| "identity:resolve"
+	| "players:read"
+	| "explorer:read"
+	| "analytics:sql"
+	| "sensitive:read"
+	| "settings:write"
+	| "experiments:write"
+	| "notify:manage"
+	| "maps:manage"
+	| "queries:write"
+	| "fleet:debug"
+	| "data:manage"
+	| "access:manage";
 
 export interface AuthInfo {
 	ok: true;
 	role: AuthRole;
+	/** What this caller may do (plans/38). Absent from a backend before groups: the role decides then. */
+	permissions?: Permission[];
+	/** The caller's groups (plans/38). */
+	groups?: string[];
 	/** "cookie" = an explorer session; "bearer" = a token in the request (the dev proxy adds one). */
 	via: "bearer" | "cookie";
 	user?: AuthUser;
@@ -3061,4 +3127,70 @@ export interface ExplainResult {
 	change: number;
 	relative: number | null;
 	dimensions: { dimension: ExplainDimension; segments: ExplainSegment[]; total: number }[];
+}
+
+// Access: keys, groups, members (plans/38) -----------------------------------------------------------------------------
+
+/** A key (GET /v1/admin/keys): never its secret or hash. Built-in keys are the environment's tokens. */
+export interface AccessKey {
+	id: string;
+	name: string;
+	groups: string[];
+	permissions: Permission[];
+	/** The old role (plans/31), kept for older clients; "none" when no old role fits. */
+	role: string;
+	createdAt: string;
+	createdBy: string;
+	expiresAt: string | null;
+	lastUsedAt: string | null;
+	revokedAt: string | null;
+	builtIn: boolean;
+	/** A built-in key: what it is, in plain words. */
+	about?: string;
+}
+
+/** POST /v1/admin/keys: the key itself, shown once. */
+export interface CreatedKey {
+	id: string;
+	key: string;
+	name: string;
+	groups: string[];
+	permissions: Permission[];
+	createdAt: string;
+	expiresAt: string | null;
+}
+
+export interface AccessGroup {
+	name: string;
+	description: string;
+	permissions: Permission[];
+	builtIn: boolean;
+	/** Active keys and explorer members in it. */
+	keys: number;
+	members: number;
+	createdAt: string | null;
+	createdBy: string | null;
+	updatedAt: string | null;
+}
+
+export interface PermissionInfo {
+	name: Permission;
+	description: string;
+}
+
+export interface GroupList {
+	groups: AccessGroup[];
+	permissions: PermissionInfo[];
+}
+
+export interface AccessMember {
+	userId: number;
+	groups: string[];
+	permissions: Permission[];
+	/** explorer: added on this page; settings: the CLI's owner list; env: the Viewers setting. */
+	source: "explorer" | "settings" | "env";
+	note: string;
+	addedAt: string | null;
+	addedBy: string | null;
+	readOnly: boolean;
 }

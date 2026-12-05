@@ -10,7 +10,7 @@ import { SavedQueryTile } from "@/components/SavedQueryView";
 import { StorageCard } from "@/components/StorageCard";
 import { Metric, PageHeader, QueryState, Section } from "@/components/common";
 import { api } from "@/lib/api";
-import { isReadOnly, useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import { change } from "@/lib/benchmarks";
 import { previousPeriod, useCompare } from "@/lib/compare";
 import { describeRange } from "@/lib/filters";
@@ -120,7 +120,7 @@ export default function Overview() {
 	const prev = useAnalytics("overview", {}, { enabled: compare && period !== undefined, ...(period ? { filters: period.filters } : {}) });
 	const branch = typeof apiFilters.branch === "string" ? apiFilters.branch : undefined;
 	// The storage card and the busy note are the server's own state: owners only (the backend refuses them to a viewer).
-	const readOnly = isReadOnly(useAuth());
+	const readOnly = !allows(useAuth(), "sensitive:read");
 	return (
 		<>
 			<PageHeader

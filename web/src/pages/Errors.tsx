@@ -31,7 +31,7 @@ import { previousWindow, useCompare } from "@/lib/compare";
 import { fmtAgo, fmtInt, fmtTime, plural, shortId } from "@/lib/format";
 import { bucketIndex, groupMarks, markDeploySeq } from "@/lib/deploys";
 import { useParam } from "@/lib/hooks";
-import { isReadOnly, useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import type { DeployMark } from "@/lib/perf";
 import type { ErrorDetail, ErrorKind, ErrorList, ErrorPlayer, ErrorPlayers } from "@/lib/types";
 import { JobLink } from "./server/shared";
@@ -424,7 +424,7 @@ export default function Errors() {
 	const [dropParam] = useParam("drop");
 	const [dropOpen, setDropOpen] = useState(dropParam === "1");
 	const [dropDraft, setDropDraft] = useState<string | undefined>();
-	const canEdit = !isReadOnly(useAuth());
+	const canEdit = allows(useAuth(), "settings:write");
 	const dropRules = useQuery({ queryKey: ["errors", "drop-rules"], queryFn: ({ signal }) => api.errorDropRules(signal), refetchInterval: 30_000 });
 	const activeRules = dropRules.data?.rules.filter((r) => r.on).length ?? 0;
 	const params: ErrorParams = { window, ...(realm ? { realm } : {}), ...(branch ? { branch } : {}), ...(build ? { build } : {}), ...(q ? { q } : {}) };
