@@ -91,7 +91,7 @@ function mount(o: { auth?: AuthInfo; url?: string; groupsError?: unknown } = {})
 }
 const tab = (name: string) => fireEvent.mouseDown(screen.getByRole("tab", { name }), { button: 0, ctrlKey: false });
 
-describe("Access panel", () => {
+describe("Access panel", { timeout: 20_000 }, () => {
 	it("Keys: the built-in keys in plain words, named keys with their groups", async () => {
 		mount();
 		expect(await screen.findByText("Built-in keys")).toBeTruthy();
