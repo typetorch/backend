@@ -6,11 +6,11 @@
 import { History } from "lucide-react";
 import { useMigrateStatus } from "@/components/MigrationCard";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { isReadOnly, useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import { historyBannerText } from "@/lib/migrate";
 
 export function HistoryImportingBanner() {
-	const readOnly = isReadOnly(useAuth());
+	const readOnly = !allows(useAuth(), "data:manage");
 	const q = useMigrateStatus({ enabled: !readOnly });
 	const text = readOnly || q.isError ? null : historyBannerText(q.data);
 	if (!text) return null;

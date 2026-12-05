@@ -23,7 +23,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { isReadOnly, useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import { useAnalytics, usePageParams } from "@/lib/hooks";
 import { fmtAgo, fmtBytes, fmtInt, fmtPct } from "@/lib/format";
 import { bandFits, mapViewPatch, readMapView, resolveBand, type MapViewState } from "@/lib/map-view";
@@ -65,7 +65,7 @@ export default function Maps() {
 		refetchInterval: (q) => (q.state.data?.export.state === "running" ? 1500 : false),
 	});
 	// Owners only (the server says so too; a viewer's session never gets the Export button or the override form).
-	const view = list.data && isReadOnly(auth) ? { ...list.data, canExport: false } : list.data;
+	const view = list.data && !allows(auth, "maps:manage") ? { ...list.data, canExport: false } : list.data;
 	const [params, setParams] = usePageParams();
 	const picked = params.get("map");
 	const maps = view?.maps ?? [];

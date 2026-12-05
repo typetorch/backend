@@ -8,6 +8,7 @@
  * sections.test.ts fails when a page path, a title or an anchor is not in the code any more.
  */
 import { NAV } from "./nav";
+import type { Permission } from "./types";
 
 export interface PageSection {
 	/** The page (a nav item's path). */
@@ -22,6 +23,8 @@ export interface PageSection {
 	keywords?: string[];
 	/** Only owner / admin sessions see it (a tab the viewer role doesn't get). */
 	ownerOnly?: boolean;
+	/** Plans/38: only sessions holding this permission see it (wins over `ownerOnly`). */
+	permission?: Permission;
 }
 
 /** "Planned, by why" -> "planned-by-why". */
@@ -49,7 +52,7 @@ export const SECTIONS: PageSection[] = [
 		{ title: "New players", keywords: ["chart", "daily", "new users"] },
 		{ title: "Sessions", keywords: ["chart", "daily"] },
 		{ title: "Playtime (hours)", keywords: ["chart", "daily"] },
-		{ title: "Storage", keywords: ["disk", "duckdb", "space"], ownerOnly: true },
+		{ title: "Storage", keywords: ["disk", "duckdb", "space"], ownerOnly: true, permission: "sensitive:read" },
 	]),
 	...page("/players", [{ title: "Churn risk", keywords: ["leaving", "at risk", "churn"] }]),
 	...page("/flow", [
@@ -80,18 +83,18 @@ export const SECTIONS: PageSection[] = [
 		{ title: "From prompt to back in game", params: NOTIFY("funnel"), keywords: ["funnel", "open rate"] },
 		{ title: "Sends and opens", params: NOTIFY("funnel") },
 		{ title: "Opt-in prompt by spot", params: NOTIFY("funnel"), keywords: ["optin", "consent"] },
-		tab("Notifications: Inbox", NOTIFY("inbox"), { ownerOnly: true }),
-		tab("Notifications: Subscribers", NOTIFY("subscribers"), { ownerOnly: true }),
-		{ title: "Who can get notifications", params: NOTIFY("subscribers"), ownerOnly: true, keywords: ["subscribers", "opted in"] },
+		tab("Notifications: Inbox", NOTIFY("inbox"), { ownerOnly: true, permission: "sensitive:read" }),
+		tab("Notifications: Subscribers", NOTIFY("subscribers"), { ownerOnly: true, permission: "sensitive:read" }),
+		{ title: "Who can get notifications", params: NOTIFY("subscribers"), ownerOnly: true, permission: "sensitive:read", keywords: ["subscribers", "opted in"] },
 		tab("Notifications: Kinds", NOTIFY("kinds")),
 		tab("Notifications: Queue & errors", NOTIFY("queue")),
 		{ title: "Failures", params: NOTIFY("queue"), keywords: ["notification errors"] },
 		{ title: "Planned, by why", params: NOTIFY("queue") },
 		{ title: "Skipped, by why", params: NOTIFY("queue") },
 		{ title: "Queue history", params: NOTIFY("queue") },
-		tab("Notifications: Settings", NOTIFY("settings"), { ownerOnly: true }),
-		{ title: "Sending", params: NOTIFY("settings"), ownerOnly: true, keywords: ["pause", "dry run"] },
-		{ title: "Send a test", params: NOTIFY("settings"), ownerOnly: true, keywords: ["test notification"] },
+		tab("Notifications: Settings", NOTIFY("settings"), { ownerOnly: true, permission: "notify:manage" }),
+		{ title: "Sending", params: NOTIFY("settings"), ownerOnly: true, permission: "notify:manage", keywords: ["pause", "dry run"] },
+		{ title: "Send a test", params: NOTIFY("settings"), ownerOnly: true, permission: "notify:manage", keywords: ["test notification"] },
 	]),
 	...page("/feedback", [{ title: "Trend", keywords: ["feedback trend", "rating"] }]),
 	...page("/first-session", [

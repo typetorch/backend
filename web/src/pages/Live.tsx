@@ -10,7 +10,7 @@
 import { useMemo } from "react";
 import { PageHeader } from "@/components/common";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { isReadOnly, useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import { colorFor, isPlaced, LIVE_DELAY_MS, type LiveDot, playersAt, renderTime } from "@/lib/live-map";
 import { type LiveServer, useLiveMap, useTicker } from "@/lib/live-streams";
 import { LiveMap, type LiveGroup } from "./live/LiveMap";
@@ -33,7 +33,7 @@ export function liveDots(servers: readonly LiveServer[], now: number): LiveDot[]
 }
 
 export default function LivePage() {
-	const readOnly = isReadOnly(useAuth());
+	const readOnly = !allows(useAuth(), "fleet:debug");
 	const live = useLiveMap(!readOnly);
 	const now = useTicker(live.servers.length > 0);
 	const dots = useMemo(() => liveDots(live.servers, now), [live.servers, now]);

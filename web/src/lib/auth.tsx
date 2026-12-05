@@ -58,7 +58,7 @@ export function dashboardUrl(value: unknown): string | undefined {
 
 /** The plain sentences for the `login_error` the backend puts in the address after a failed Roblox or typetorch.dev sign-in. */
 export const LOGIN_ERRORS: Record<string, string> = {
-	not_owner: "That Roblox account is not an owner or a viewer of this game.",
+	not_owner: "That Roblox account is not a member of this game's backend (an owner, a viewer, or a member added in Settings, Access).",
 	denied: "Sign-in was cancelled.",
 	state: "That sign-in link expired or was already used. Try again.",
 	failed: "Sign-in did not work. Try again in a moment.",
@@ -74,14 +74,12 @@ export function loginErrorText(code: string | null | undefined): string | null {
 /** A short label for the header: "OwnerName", "admin token". */
 export function userLabel(user: AuthUser | undefined, via?: string): string {
 	if (user?.kind === "roblox") return user.displayName ?? user.name;
+	if (user?.kind === "key") return `key ${user.name}`;
 	if (via === "bearer") return "admin token (proxy)";
 	return "admin token";
 }
 
-/** The session can only read (the web role): the pages that change something stay out, the rest is the same. */
-export function isReadOnly(auth: Pick<AuthInfo, "role"> | null | undefined): boolean {
-	return auth?.role === "web";
-}
+export { allows, can, isReadOnly } from "./permissions";
 
 /** Ends the cookie session, forgets every cached answer and reloads at the top (the login page). */
 export async function signOut(client: QueryClient): Promise<void> {

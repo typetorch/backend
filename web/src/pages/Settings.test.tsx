@@ -61,7 +61,10 @@ describe("Settings page", () => {
 	it("groups the settings with their source, shows the webhook only as set, the env-only line and the audit list", async () => {
 		mount();
 		expect(await screen.findByText("Alerts")).toBeTruthy();
-		for (const title of ["Access", "Rate limits", "Retention and error budgets", "Recent changes"]) expect(screen.getByText(title)).toBeTruthy();
+		for (const title of ["Sign-in and viewers", "Rate limits", "Retention and error budgets"]) expect(screen.getByText(title)).toBeTruthy();
+		// The tabs: General (open), Access, Audit.
+		expect(screen.getByRole("tab", { name: /General/ }).getAttribute("aria-selected")).toBe("true");
+		expect(screen.getByRole("tab", { name: "Access" })).toBeTruthy();
 		expect(within(row("ipPerMinute")).getByText("Dashboard")).toBeTruthy();
 		expect(within(row("jobPerMinute")).getByText("Env")).toBeTruthy();
 		expect(within(row("keepDays")).getByText("Default")).toBeTruthy();
@@ -75,11 +78,16 @@ describe("Settings page", () => {
 		expect(input.value).toBe("");
 		expect(screen.getByText(/Environment only \(change these on Coolify and redeploy\)/)).toBeTruthy();
 		expect(screen.getByText("TYPETORCH_API_KEY, TYPETORCH_ADMIN_TOKEN, TYPETORCH_PUBLIC_URL")).toBeTruthy();
+		expect(within(row("adminAllowIps")).getByText("203.0.113.7", { selector: "span" })).toBeTruthy();
+		expect(saveButton().disabled).toBe(true);
+		// The settings' history is on the Audit tab.
+		vi.spyOn(api, "audit").mockResolvedValue({ entries: [], next: null } as never);
+		fireEvent.mouseDown(screen.getByRole("tab", { name: "Audit" }), { button: 0, ctrlKey: false });
+		expect(await screen.findByText("Recent changes")).toBeTruthy();
 		expect(screen.getByText("Set ipPerMinute")).toBeTruthy();
 		expect(screen.getByText("Reset keepDays")).toBeTruthy();
 		expect(screen.getByText(/Test alert: sent \(HTTP 204\)/)).toBeTruthy();
-		expect(within(row("adminAllowIps")).getByText("203.0.113.7", { selector: "span" })).toBeTruthy();
-		expect(saveButton().disabled).toBe(true);
+		expect(await screen.findByText(/No access changes yet/)).toBeTruthy();
 	});
 
 	it("checks numbers against the bounds and saves only what changed", async () => {

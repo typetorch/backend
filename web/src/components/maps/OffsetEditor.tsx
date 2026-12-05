@@ -8,14 +8,14 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { isReadOnly, useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import { MAPS_KEY, mapsApi, type MapInfo, type Vec3 } from "@/lib/maps";
 
 /** Whether this session may set overrides: an owner (the maps list's canExport), not a read-only session. */
 export function useCanEditMaps(): boolean {
 	const auth = useAuth();
 	const list = useQuery({ queryKey: MAPS_KEY, queryFn: ({ signal }) => mapsApi.list(signal), retry: false, staleTime: 60_000 });
-	return Boolean(list.data?.canExport) && !isReadOnly(auth);
+	return Boolean(list.data?.canExport) && allows(auth, "maps:manage");
 }
 
 const AXES = ["x", "y", "z"] as const;
