@@ -3774,7 +3774,7 @@ ${goesTo}
 			action: "players.read",
 			outcome: response.status < 400 ? "ok" : response.status === 403 || response.status === 429 ? "refused" : "failed",
 			status: response.status,
-			details: { route: `/v1/players/by-uid/:uid/${which}`, ...(caller.key ? { key: caller.key.id, keyName: caller.key.name, keyGroups: [...caller.key.groups] } : {}), pids: pidCount },
+			details: { route: `/v1/players/by-uid/:uid/${which}`, ...(caller.key ? { key: caller.key.id, keyName: caller.key.name, keyGroups: [...caller.key.groups], keyRole: keys.get(caller.key.id)?.role ?? "none" } : {}), pids: pidCount },
 		});
 		return response;
 	}
@@ -3952,7 +3952,8 @@ ${goesTo}
 	/**
 	 * The gate (plans/38): one check before any handler, from the route table (permissions.ts ROUTES). Open routes pass
 	 * (their handlers check a sign-in, a code or a secret). Every other route needs its permission:
-	 *   - game routes (`only: key`): a Bearer key with ingest:write, from any address; a wrong key is counted per address;
+	 *   - game routes (`only: key`): a Bearer key with ingest:write (never the env admin token), from any address; a wrong
+	 *     key is counted per address;
 	 *   - the rest: the allow list (404 outside it), the failure lockout, a caller (401, a wrong token counted), the
 	 *     cookie's extra checks, the route's `only`, then the permission (403 { error, need }), then the per-key rate.
 	 * The principal is kept for the handler (`gated`). A path no rule names (a wrong method, a sub-route the docs don't
@@ -3984,7 +3985,8 @@ ${goesTo}
 			return badGameKey(req, ip, what);
 		}
 		const principal = auth.keyPrincipal(key);
-		if (!can(principal, "ingest:write")) return key.builtIn ? json(401, { error: "API key required" }) : json(403, { error: "forbidden", need: "ingest:write" });
+		// The env admin token is never a game key (it must not live in game servers), though its group holds ingest:write.
+		if (key.id === "env:admin" || !can(principal, "ingest:write")) return key.builtIn ? json(401, { error: "API key required" }) : json(403, { error: "forbidden", need: "ingest:write" });
 		return principal;
 	}
 
@@ -4098,9 +4100,21 @@ ${goesTo}
 		if (method === "OPTIONS") return json(405, { error: "no CORS here: use the same origin or a Bearer token" });
 		// The gate (plans/38): the route's permission before any handler.
 		const rule = ruleFor(method, path);
-		if (rule || (path.startsWith("/v1/") && !pathRules(path).some((r) => r.permission === null))) {
+		if (rule) {
 			const refused = authorize(req, ip, path, rule);
 			if (refused) return refused;
+		} else if (path.startsWith("/v1/")) {
+			// A method the route doesn't take: the gate of one of the path's rules (the handler answers 405), else a path no
+			// rule names (explorer:read to read, every permission to change anything).
+			const named = pathRules(path);
+			if (!named.some((r) => r.permission === null)) {
+				let refused: Response | undefined;
+				for (const r of named.length ? named : [undefined]) {
+					refused = authorize(req, ip, path, r);
+					if (!refused) break;
+				}
+				if (refused) return refused;
+			}
 		}
 		if (path === "/healthz" && method === "GET") return health(req, ip);
 		// The machine-readable docs (openapi.ts), for the allow list's addresses like the explorer.

@@ -971,7 +971,7 @@ function security(roles: Role[]): Record<string, string[]>[] {
 	return out;
 }
 
-const ONLY_TEXT = { key: "a Bearer key: the env fleet key or a key in a group with it", envAdmin: "the env admin token as a Bearer only", noNamedKey: "not a named key", mobile: "a mobile app token only" } as const;
+const ONLY_TEXT = { key: "a Bearer key: the env fleet key or a named key in a group with it, never the env admin token", envAdmin: "the env admin token as a Bearer only", noNamedKey: "not a named key", mobile: "a mobile app token only" } as const;
 
 function operation(r: Route): Schema {
 	const ok = r.ok ?? { status: 200, description: "OK" };

@@ -33,16 +33,32 @@ function changed(key: string, p: PrincipalName, row: Matrix[string]): Klass | un
 	if (roles.includes("open") && NAMED_KEYS.includes(p) && was(p) === "deny") return was("key-admin");
 	// 2. The analyst group holds explorer:read: an analyst key reads what a viewer reads (the plan's one widening).
 	if (p === "key-analyst" && !roles.includes("open") && was("session-viewer") === "allow" && !roles.includes("mobile")) return "allow";
-	// 3. The admin group holds every permission, ingest:write too: the env admin token may write game data like an admin
-	//    named key already could. And POST /v1/fleet/streams (a game route) now takes a fleet named key, as it takes the
-	//    env fleet key (plans/31's scope list missed it).
-	if (roles.length === 1 && roles[0] === "game" && p === "env-admin") return "allow";
+	// 3. POST /v1/fleet/streams (a game route) now takes a fleet named key, as it takes the env fleet key (plans/31's scope
+	//    list missed it).
 	if (key === "POST /v1/fleet/streams" && p === "key-game") return "allow";
 	// 4. PUT /v1/access/keys takes the env admin token only: the gate says so before the handler's "Sign in with
 	//    typetorch.dev is off" 404 (the recording ran with it off, so the old code never reached its own check).
 	if (key === "PUT /v1/access/keys" && p !== "env-admin") return "deny";
 	return undefined;
 }
+
+/**
+ * Routes added with groups (plans/38), not in the recording: each must answer every legacy principal like an old route
+ * with the same permission does.
+ */
+const NEW_ROUTES: Record<string, string> = {
+	"GET /v1/auth/me": "GET /v1/auth/check",
+	"GET /v1/admin/groups": "GET /v1/admin/keys",
+	"POST /v1/admin/groups": "POST /v1/admin/keys",
+	"PATCH /v1/admin/groups/{name}": "DELETE /v1/admin/keys/{id}",
+	"DELETE /v1/admin/groups/{name}": "DELETE /v1/admin/keys/{id}",
+	"GET /v1/admin/members": "GET /v1/admin/keys",
+	"POST /v1/admin/members": "POST /v1/admin/keys",
+	"PATCH /v1/admin/members/{userId}": "DELETE /v1/admin/keys/{id}",
+	"DELETE /v1/admin/members/{userId}": "DELETE /v1/admin/keys/{id}",
+	"PATCH /v1/admin/keys/{id}": "DELETE /v1/admin/keys/{id}",
+	"GET /v1/admin/permissions": "GET /v1/admin/keys",
+};
 
 /** Refusals whose status changes on purpose: a named key on a mobile-app route hears "a mobile app token is required" (401). */
 function statusChangeOk(key: string, p: PrincipalName, before: Cell, after: Cell): boolean {
@@ -66,7 +82,7 @@ describe("permissions equivalence", () => {
 		expect(denies).toBeGreaterThan(cells.length / 4);
 		// No per-key rate limit and no lockout (each call has its own address); a route's own limit after the gate is fine.
 		expect(cells.some((c) => c?.error === "rate_limited" || /too many|blocked/i.test(c?.error ?? ""))).toBe(false);
-		for (const route of specRoutes()) if (!(route.key in recorded)) throw new Error(`${route.key} is not in the fixture: record it (see the header)`);
+		for (const route of specRoutes()) if (!(route.key in recorded) && !(route.key in NEW_ROUTES)) throw new Error(`${route.key} is not in the fixture: record it (see the header)`);
 	});
 
 	test("every route × every legacy principal: the same allow / deny as before (the listed changes aside)", () => {
@@ -87,6 +103,19 @@ describe("permissions equivalence", () => {
 				if (classOf(after) !== expected) diffs.push(`${key} as ${p}: was ${before.status} ${before.error ?? ""}, now ${after.status} ${after.error ?? ""}`);
 				// A refusal keeps its kind: 401 (who are you) stays 401, 403 (not allowed) stays 403.
 				else if (expected === "deny" && change === undefined && before.status !== after.status && !statusChangeOk(key, p, before, after)) diffs.push(`${key} as ${p}: refused with ${before.status}, now ${after.status} ${after.error ?? ""}`);
+			}
+		}
+		// The new routes answer like the old route with the same permission.
+		for (const [key, like] of Object.entries(NEW_ROUTES)) {
+			const now = run.matrix[key];
+			const old = recorded[like];
+			if (!now || !old) {
+				diffs.push(`${key}: not called, or ${like} not recorded`);
+				continue;
+			}
+			for (const p of PRINCIPALS) {
+				const want = changed(like, p, old) ?? classOf(old[p] as Cell);
+				if (classOf(now[p] as Cell) !== want) diffs.push(`${key} as ${p}: ${now[p]?.status} ${now[p]?.error ?? ""}, but ${like} ${want}s`);
 			}
 		}
 		expect(diffs).toEqual([]);

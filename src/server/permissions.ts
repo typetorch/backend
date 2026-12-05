@@ -109,7 +109,8 @@ export function can(caller: { permissions: ReadonlySet<Permission> } | undefined
 
 /**
  * Who may call a route, beyond the permission:
- *   key      - a Bearer key only (an env token or a `ttk_` key): the game routes; sessions and app tokens don't send data.
+ *   key      - a Bearer key only (the env fleet key or a `ttk_` key, never the env admin token, which must not live in
+ *              game servers): the game routes; sessions and app tokens don't send data.
  *   envAdmin - the env admin token itself as a Bearer (the CLI): the owner list, the signing keys, the export API.
  *   noNamedKey - not a `ttk_` key: starting a migration (the CLI with the env admin token, or an owner).
  *   mobile   - a mobile app token (`ttm_`): the app's own routes.

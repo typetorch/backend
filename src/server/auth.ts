@@ -412,10 +412,13 @@ export class Auth {
 		return this.envKey(token) ?? this.key(req);
 	}
 
-	/** A Bearer key that may write game data (the fleet key, the previous one, a key with ingest:write). */
+	/**
+	 * A Bearer key that may write game data (the fleet key, the previous one, a named key with ingest:write). Never the env
+	 * admin token: it must not live in game servers, so it is not a game key even though its group holds every permission.
+	 */
 	hasGameKey(req: Request): boolean {
 		const key = this.bearerKey(req);
-		return key !== undefined && this.o.permissionsOf(key.groups).has("ingest:write");
+		return key !== undefined && key.id !== ENV_KEYS.admin.id && this.o.permissionsOf(key.groups).has("ingest:write");
 	}
 
 	/** The active named key behind the Bearer header, or undefined. */
