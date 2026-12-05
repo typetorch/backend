@@ -3625,7 +3625,8 @@ ${goesTo}
 		const action = method === "PATCH" ? "groups.update" : "groups.delete";
 		try {
 			const current = groups.get(name);
-			if (current && !current.builtIn) grantable(admin, current.permissions);
+			if (current?.builtIn) throw new GroupError(`${name} is a built-in group: its permissions are fixed and it can't be deleted`, 400);
+			if (current) grantable(admin, current.permissions);
 			if (method === "PATCH") {
 				const body = await accessBody(req, "{ description?, permissions? }");
 				if (body instanceof Response) return body;
@@ -3642,7 +3643,7 @@ ${goesTo}
 				return json(200, { ok: true, group: { ...after, ...groupUse(name) } });
 			}
 			const use = groupUse(name);
-			if (current && !current.builtIn && (use.keys || use.members)) throw new GroupError(`group ${name} is in use (${use.keys} key(s), ${use.members} member(s)): move them to other groups first`, 409);
+			if (current && (use.keys || use.members)) throw new GroupError(`group ${name} is in use (${use.keys} key(s), ${use.members} member(s)): move them to other groups first`, 409);
 			const gone = await groups.delete(name);
 			noteAudit(req, { action, details: { name, permissions: gone.permissions } });
 			log(`group ${name} deleted by ${actorOf(admin).who}`);

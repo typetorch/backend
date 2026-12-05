@@ -11,7 +11,7 @@
  * read-only. A user's groups are the union over the sources.
  */
 import type { FleetDb } from "../fleet/db.ts";
-import { BUILTIN_GROUPS, BUILTIN_NAMES, isPermission, type GroupDef, type Permission } from "./permissions.ts";
+import { BUILTIN_GROUPS, BUILTIN_NAMES, isPermission, PERMISSIONS, type GroupDef, type Permission } from "./permissions.ts";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS groups (name TEXT PRIMARY KEY, description TEXT NOT NULL, permissions TEXT NOT NULL, created_at INTEGER NOT NULL, created_by TEXT NOT NULL, updated_at INTEGER NOT NULL);
@@ -113,9 +113,10 @@ export class GroupStore {
 
 	/** The union of the permissions of these groups (unknown names give nothing). */
 	permissionsOf(groups: readonly string[]): Set<Permission> {
-		const out = new Set<Permission>();
-		for (const name of groups) for (const p of this.get(name)?.permissions ?? []) out.add(p);
-		return out;
+		const held = new Set<Permission>();
+		for (const name of groups) for (const p of this.get(name)?.permissions ?? []) held.add(p);
+		// In the list's order, so answers and audit entries read the same way every time.
+		return new Set(PERMISSIONS.filter((p) => held.has(p)));
 	}
 
 	/** Checks a groups array from a request body: known names, no duplicates, at most GROUPS_PER_ENTRY. */
