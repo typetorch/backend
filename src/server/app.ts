@@ -589,7 +589,8 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 				// The latest deploy's UI lint against the build before it (agent-replays.ts), for the uiRegression rule.
 				uiRegression: async () => {
 					const r = await agentReplays.uiRegression();
-					if (!r) return null;
+					// no sessions of the base build: every issue would look new
+					if (!r || (r.base && !r.diff.baseSessions)) return null;
 					return {
 						deploy: { seq: r.deploy.seq, branch: r.deploy.branch, artifact: r.deploy.artifact, at: r.deploy.at },
 						base: r.base,

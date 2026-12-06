@@ -228,13 +228,12 @@ describe("routes and MCP: limits, bodies, audit", () => {
 	const post = (body: string, headers: Record<string, string> = {}) => new Request("http://x/v1/mcp", { method: "POST", body, headers });
 	const call = (id: number, name: string, args: Record<string, unknown>) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
 
-	test("a batch of 20 render_frame calls costs 20 tokens: refused whole when short, audited as refused", async () => {
+	test("a batch of 20 render_frame calls costs 20 tokens: refused whole when short, not audited", async () => {
 		const { ar, audits } = make(10);
 		const res = await ar.mcp(post(JSON.stringify(Array.from({ length: 20 }, (_, i) => call(i, "render_frame", { sid: "s1", t: 0 })))), "1.2.3.4", "key:k1");
 		expect(res.status).toBe(429);
 		expect(res.headers.get("retry-after")).toBeTruthy();
-		expect(audits.length).toBe(20);
-		expect(audits.every((a) => !a.ok && a.status === 429)).toBe(true);
+		expect(audits).toEqual([]);
 	});
 	test("a batch within budget runs in order; each call audited with its tool and time, never its arguments", async () => {
 		const { ar, audits, imageReads } = make(60);
