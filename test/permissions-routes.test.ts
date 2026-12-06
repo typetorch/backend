@@ -40,7 +40,7 @@ describe("the route table", () => {
 		expect([...READ_ONLY_PERMISSIONS].sort()).toEqual(["analytics:sql", "explorer:read"]);
 	});
 
-	test("the old role kept for a rollback never reaches more than the key holds", () => {
+	test("the deprecated role old clients see never reaches more than the key holds", () => {
 		expect(legacyRoleFor(new Set(PERMISSIONS))).toEqual({ role: "admin", faithful: true });
 		expect(legacyRoleFor(new Set(["ingest:write"]))).toEqual({ role: "game", faithful: true });
 		expect(legacyRoleFor(new Set(["identity:resolve", "players:read"]))).toEqual({ role: "support", faithful: true });

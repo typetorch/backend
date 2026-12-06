@@ -540,21 +540,8 @@ the key (revoked = signed out at once; it ends while API key login is off). A fl
 **A deploy's handover.** The server that takes over from the previous one (a rolling deploy) reads roles, users and API
 keys again once the previous one lets go, so a key made or a user removed on the old server meanwhile applies at once.
 
-**Rollback to a backend before roles (before plans/38).** It reads `api_keys.role`, `expires_at` and `access.json`'s
-`owners` only; this version keeps those for it, never granting more than it gives:
-- `api_keys.role` is the widest plans/31 role whose whole reach the key holds now (analyst also needs `explorer:read`),
-  recomputed whenever a key or a role changes and at every start, so a key cut down can't come back as admin. A key no
-  old role fits (e.g. viewer only) gets `role = lookup` (a value the old build knows: any other answers 500 there) and
-  `expires_at = 1`: the old build refuses it with a 401. This version reads the real expiry from `access_expires_at`.
-- `access.json`'s `owners` is the users who hold every permission now (`cliOwners` keeps the CLI's own list), updated
-  at once when a user's roles change. The old build's Settings viewers list is empty (fail closed: viewers can't sign
-  in there until it is set again), but it still reads `TYPETORCH_WEB_VIEWERS`: while that variable is set, everyone in
-  it (even a user removed here since) gets read-only access on the old build. Remove it on Coolify when deploying this
-  version.
-- The new columns are nullable, so the old build still makes keys; their rows get roles from `role` at this version's
-  next start. Users and custom roles stay in `fleet.sqlite` for the roll-forward.
-- The old build reads its keys from the environment again, so it needs `TYPETORCH_API_KEY` and `TYPETORCH_ADMIN_TOKEN` set,
-  and a value you revoked here works there: change revoked values before rolling back. Explorer sessions sign in again.
+**Rollback.** One release back works. A backend from before roles (before plans/38) refuses every key in `fleet.sqlite`; it
+reads its keys from the environment and its owners from an `access.json` that is no longer updated, so check that file first.
 
 ### Named keys: details
 

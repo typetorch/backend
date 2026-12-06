@@ -87,8 +87,7 @@ export const LEGACY_ROLE = { game: "fleet", lookup: "lookup", support: "support"
 export type KeyRole = keyof typeof LEGACY_ROLE;
 /**
  * What each plans/31 role reached in the backend before roles (4a41086 keys.ts ROLE_SCOPES + scopeOf): analyst's
- * `analytics:query` covered POST /v1/query and GET /v1/queries, which are explorer:read here. Writing a legacy role for a
- * rollback never grants more than the key holds now.
+ * `analytics:query` covered POST /v1/query and GET /v1/queries, which are explorer:read here.
  */
 const ROLE_REACH: Record<KeyRole, readonly Permission[]> = {
 	game: ["ingest:write"],
@@ -99,10 +98,8 @@ const ROLE_REACH: Record<KeyRole, readonly Permission[]> = {
 };
 
 /**
- * The plans/31 role to keep in `api_keys.role` for a set of permissions, so a backend from before roles still reads the
- * row after a rollback: the widest old role whose whole reach the key holds now (never more than it holds). `faithful`
- * is false when no old role fits; the row then gets `lookup` (a valid value: older builds answer 500 on anything else)
- * and is made unusable there (keys.ts writes a past `expires_at`), so it fails closed with a 401.
+ * The deprecated `role` a key shows old clients: the widest plans/31 role whose whole reach it holds. `faithful` is false
+ * when none fits.
  */
 export function legacyRoleFor(permissions: ReadonlySet<Permission>): { role: KeyRole; faithful: boolean } {
 	for (const role of ["admin", "support", "analyst", "game", "lookup"] as const) if (ROLE_REACH[role].every((p) => permissions.has(p))) return { role, faithful: true };

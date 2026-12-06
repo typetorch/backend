@@ -12,14 +12,8 @@
  *
  * A key has one or more roles (`roles`, a JSON array; permissions.ts / roles.ts) and expires at `access_expires_at`.
  *
- * Rollback safety (an older build reading this table after a rollback): `role` and `expires_at` are kept for it only,
- * recomputed from the key's permissions now whenever a key or a role changes and at every start (`syncLegacy`):
- *   - `role` is the widest plans/31 role whose whole reach the key holds now, so an older build never grants more than
- *     this one does (a key whose role was cut down can't come back as admin);
- *   - when no old role fits (e.g. a key with only the viewer role), `role` is `lookup` (a value older builds know: any
- *     other answers 500 there) and `expires_at` is 1 (1970), so an older build refuses the key with a 401 (fail closed);
- *   - the new columns are nullable, so an older build can still create keys; its rows (`roles` NULL) get their roles
- *     from `role` and their expiry from `expires_at` at the next start of this build.
+ * `role` and `expires_at` are plans/31's columns, no longer read once `roles` is set. Every row holds `lookup` and 1 (1970)
+ * there (`RETIRED`), so a backend from before roles refuses every key with a 401 (fail closed).
  * A request may still send `role` (one name) instead of `roles`: a role name, or a plans/31 name (game = fleet).
  *
  * Keys from the environment (`origin`): at every start each env token that is set is saved here as an ordinary key
@@ -67,8 +61,8 @@ export const NAME_PATTERN = /^[a-z0-9._-]{1,48}$/;
 export const KEYS_MAX = 1000;
 const LAST_USED_EVERY_MS = 60_000;
 const DAY_MS = 86_400_000;
-/** The `expires_at` an older build sees for a key it must refuse (no plans/31 role fits it). */
-export const LEGACY_OFF = 1;
+/** The plans/31 columns of every key: a role that build knows, expired in 1970 (see the header). */
+const RETIRED = { role: "lookup", expires_at: 1 } as const;
 
 export interface KeyInfo {
 	id: string;
@@ -105,12 +99,12 @@ export interface CallerKey {
 interface Row {
 	id: string;
 	name: string;
-	/** Legacy (rollback): see the header. */
+	/** Retired: see the header. */
 	role: string;
 	hash: string;
 	created_at: number;
 	created_by: string;
-	/** Legacy (rollback): see the header. */
+	/** Retired: see the header. */
 	expires_at: number | null;
 	last_used_at: number | null;
 	revoked_at: number | null;
@@ -153,7 +147,7 @@ function parseRoleList(text: string | null): string[] | undefined {
 }
 
 function rolesOfRow(r: Row): string[] {
-	return parseRoleList(r.roles) ?? (isLegacyRole(r.role) ? [LEGACY_ROLE[r.role]] : []);
+	return parseRoleList(r.roles) ?? [];
 }
 
 /** Checks the roles a create or an edit asks for; throws (403) when the caller may not give them. */
@@ -161,8 +155,6 @@ export type GrantCheck = (roles: string[]) => void;
 
 export class KeyStore {
 	private readonly rows = new Map<string, Row>();
-	/** Rows whose roles were filled in memory and are not written yet (syncLegacy writes them). */
-	private readonly unsaved = new Set<string>();
 
 	private constructor(
 		private readonly db: FleetDb,
@@ -185,31 +177,25 @@ export class KeyStore {
 		} catch {
 			await db.exec("CREATE INDEX IF NOT EXISTS api_keys_hash_plain ON api_keys (hash)");
 		}
-		// Rows an older build wrote (or an unreleased build of this branch, which named roles "groups"): their roles from
-		// that column or the plans/31 role, their expiry from expires_at. Idempotent: only rows with no roles yet.
-		const fromGroups = columns.includes("groups") ? "groups" : "NULL";
-		await db.exec(`UPDATE api_keys SET roles = ${fromGroups}, access_expires_at = expires_at WHERE roles IS NULL`);
 		const store = new KeyStore(db, roles, clock);
 		await store.reload();
 		return store;
 	}
 
-	/** Reads the table again (a deploy's previous server may have changed it while both ran), then the legacy columns. */
+	/** Reads the table again (a deploy's previous server may have changed it while both ran), filling rows from before roles. */
 	async reload(): Promise<void> {
 		// Every row (create is bound by KEYS_MAX): a limit here could drop a recovery env key saved past it.
+		// Rows from before roles (no `roles` yet): their roles from the plans/31 role, their expiry from expires_at. Then the
+		// plans/31 columns are retired.
+		const cases = LEGACY_ROLES.map((role) => `WHEN '${role}' THEN '${JSON.stringify([LEGACY_ROLE[role]])}'`).join(" ");
+		await this.db.run(`UPDATE api_keys SET roles = CASE role ${cases} ELSE '[]' END, access_expires_at = expires_at WHERE roles IS NULL`);
+		await this.db.run("UPDATE api_keys SET role = ?, expires_at = ? WHERE role <> ? OR expires_at IS NOT ?", [RETIRED.role, RETIRED.expires_at, RETIRED.role, RETIRED.expires_at]);
 		const rows = await this.db.all<Row>("SELECT * FROM api_keys ORDER BY created_at");
 		this.rows.clear();
 		for (const r of rows) {
 			const row = this.normal(r);
-			if (row.roles === null) {
-				// Written by an older build since this one started: the same fill as at open.
-				row.roles = JSON.stringify(isLegacyRole(row.role) ? [LEGACY_ROLE[row.role]] : []);
-				row.access_expires_at = row.expires_at;
-				this.unsaved.add(row.id);
-			}
 			this.rows.set(row.id, row);
 		}
-		await this.syncLegacy();
 	}
 
 	private normal(r: Row): Row {
@@ -228,30 +214,6 @@ export class KeyStore {
 			access_expires_at: n(r.access_expires_at),
 			origin: r.origin ?? null,
 		};
-	}
-
-	/** The legacy `role` and `expires_at` for a row from its permissions now (see the header). */
-	private legacyOf(r: Row): { role: KeyRole; expires_at: number | null } {
-		const { role, faithful } = legacyRoleFor(this.roles.permissionsOf(rolesOfRow(r)));
-		return { role, expires_at: faithful ? r.access_expires_at : LEGACY_OFF };
-	}
-
-	/**
-	 * Recomputes the legacy columns of every key (after a role's permissions change or it is deleted, and at start), so an
-	 * older build after a rollback never grants a key more than it holds here. Returns how many rows changed.
-	 */
-	async syncLegacy(): Promise<number> {
-		let changed = 0;
-		for (const r of this.rows.values()) {
-			const want = this.legacyOf(r);
-			if (r.role === want.role && r.expires_at === want.expires_at && !this.unsaved.has(r.id)) continue;
-			r.role = want.role;
-			r.expires_at = want.expires_at;
-			await this.db.run("UPDATE api_keys SET role = ?, expires_at = ?, roles = ?, access_expires_at = ? WHERE id = ?", [r.role, r.expires_at, r.roles, r.access_expires_at, r.id]);
-			this.unsaved.delete(r.id);
-			changed++;
-		}
-		return changed;
 	}
 
 	private active(r: Row, now: number): boolean {
@@ -289,18 +251,16 @@ export class KeyStore {
 		const row: Row = {
 			id,
 			name: b.name,
-			role: "lookup",
+			...RETIRED,
 			hash: sha256(key),
 			created_at: now,
 			created_by: createdBy.slice(0, 120),
-			expires_at: null,
 			last_used_at: null,
 			revoked_at: null,
 			roles: JSON.stringify(roles),
 			access_expires_at: expiresDays !== undefined ? now + expiresDays * DAY_MS : null,
 			origin: null,
 		};
-		Object.assign(row, this.legacyOf(row));
 		await this.db.run("INSERT INTO api_keys (id, name, role, hash, created_at, created_by, expires_at, last_used_at, revoked_at, roles, access_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)", [
 			row.id,
 			row.name,
@@ -335,8 +295,7 @@ export class KeyStore {
 			const now = this.clock();
 			let id = newId();
 			while (this.rows.has(id) || (await this.db.first("SELECT id FROM api_keys WHERE id = ?", [id]))) id = newId();
-			const row: Row = { id, name: def.name, role: "lookup", hash, created_at: now, created_by: `environment (${def.env})`, expires_at: null, last_used_at: null, revoked_at: null, roles: JSON.stringify(def.roles), access_expires_at: null, origin };
-			Object.assign(row, this.legacyOf(row));
+			const row: Row = { id, name: def.name, ...RETIRED, hash, created_at: now, created_by: `environment (${def.env})`, last_used_at: null, revoked_at: null, roles: JSON.stringify(def.roles), access_expires_at: null, origin };
 			// OR IGNORE: the other process of a rolling deploy may save the same value at the same moment (unique hash).
 			const r = await this.db.run(
 				"INSERT OR IGNORE INTO api_keys (id, name, role, hash, created_at, created_by, expires_at, last_used_at, revoked_at, roles, access_expires_at, origin) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?)",
@@ -381,8 +340,7 @@ export class KeyStore {
 		check(roles);
 		const before = this.info(row);
 		const next: Row = { ...row, roles: JSON.stringify(roles) };
-		Object.assign(next, this.legacyOf(next));
-		await this.db.run("UPDATE api_keys SET roles = ?, role = ?, expires_at = ? WHERE id = ?", [next.roles, next.role, next.expires_at, id]);
+		await this.db.run("UPDATE api_keys SET roles = ? WHERE id = ?", [next.roles, id]);
 		this.rows.set(id, next);
 		return { before, after: this.info(next) };
 	}
