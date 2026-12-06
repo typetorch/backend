@@ -20,7 +20,7 @@ export type HealthLevel = "ok" | "warn" | "error";
 /** The status line: stopped / paused / dry run / normal, then today's sends, the open rate and the next-day return. */
 export function healthSentence(status: NotifyStatus | undefined, funnel: NotifyFunnelResult | undefined, now = Date.now()): { level: HealthLevel; lead: string; rest: string } {
 	const lead = !status
-		? "Sending status is for owners."
+		? "Sending status needs notify:manage."
 		: status.haltedAll
 			? "Every send stopped: Roblox refused the Open Cloud key."
 			: !status.enabled
@@ -102,7 +102,7 @@ export function HealthTab({
 				<Card className="gap-2 py-4">
 					<CardContent className="space-y-2">
 						<div className="text-xs font-medium text-muted-foreground">Who can get notifications</div>
-						{counts ? <SubscriberBar counts={counts} /> : <p className="text-sm text-muted-foreground">The opt-in list is for owners.</p>}
+						{counts ? <SubscriberBar counts={counts} /> : <p className="text-sm text-muted-foreground">The opt-in list needs notify:manage.</p>}
 						{countsNote ? <p className="text-xs text-muted-foreground">{countsNote}</p> : null}
 						{ownerOnly ? (
 							<Button type="button" variant="outline" size="sm" onClick={() => goTab("subscribers")}>

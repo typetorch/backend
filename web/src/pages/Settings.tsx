@@ -1,6 +1,6 @@
 /**
  * Settings, in tabs (plans/38; URL `?tab=`):
- *   General - the runtime settings (the backend README's "Runtime settings"): what an owner may change without a
+ *   General - the runtime settings (the backend README's "Runtime settings"): what an admin may change without a
  *             redeploy, grouped and explained. A value saved here wins over the environment and applies at once; "Reset
  *             to env" goes back to the environment's value. The alert webhook is a secret: the page only knows whether
  *             one is set. A new one goes into a password field that empties after the save, and the backend never sends
@@ -362,7 +362,8 @@ function SettingsForm({ data }: { data: SettingsView }) {
 	const [notice, setNotice] = useState<string | null>(null);
 	const disabled = !data.enabled;
 	/** Whether this session may change a setting (the backend refuses the rest with 403 and the permission it needs). */
-	const mayChange = (setting: Pick<RuntimeSetting, "key" | "group">) => allows(auth, settingPermission(setting));
+	// PATCH /v1/admin/settings itself needs settings:write; then each setting its own permission.
+	const mayChange = (setting: Pick<RuntimeSetting, "key" | "group">) => allows(auth, "settings:write") && allows(auth, settingPermission(setting));
 
 	const { changes, problems } = buildChanges(data.settings, draft, secret);
 	const dirty = Object.keys(changes).length > 0 || Object.keys(problems).length > 0;
@@ -630,7 +631,7 @@ function SettingsForm({ data }: { data: SettingsView }) {
 				return (
 					<Section key={group.id} title={group.title} description={group.description} contentClassName="py-0">
 						{items.map((setting) => (
-							<Field key={setting.key} setting={setting} draft={draft} disabled={disabled || !mayChange(setting)} needs={mayChange(setting) ? undefined : settingPermission(setting)} problem={problems[setting.key]} onReset={() => set(setting.key, null)} onUndo={() => undo(setting.key)} note={noteFor(setting)} typed={setting.kind === "secret" && Boolean(secret.trim())}>
+							<Field key={setting.key} setting={setting} draft={draft} disabled={disabled || !mayChange(setting)} needs={mayChange(setting) ? undefined : allows(auth, "settings:write") ? settingPermission(setting) : "settings:write"} problem={problems[setting.key]} onReset={() => set(setting.key, null)} onUndo={() => undo(setting.key)} note={noteFor(setting)} typed={setting.kind === "secret" && Boolean(secret.trim())}>
 								{control(setting)}
 							</Field>
 						))}

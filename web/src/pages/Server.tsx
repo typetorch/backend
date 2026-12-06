@@ -66,7 +66,7 @@ export const CONNECTING_TEXT = "Connecting: the server picks this up at its next
 /** Plans/25 "Instant wake": the backend sent the server a wake message (the watch reply's `wake`). */
 export const WAKING_TEXT = "Waking server...";
 /** The read-only web role: no debug session (the backend refuses its watches and commands). */
-export const READ_ONLY_TEXT = "Read-only session: remote debug needs an owner.";
+export const READ_ONLY_TEXT = "Read-only session: remote debug needs fleet:debug.";
 
 /** How the session looks from here: the backend's view, the last watch reply, and whether an answer came lately. */
 export function sessionState(

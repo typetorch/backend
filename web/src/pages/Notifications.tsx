@@ -244,12 +244,12 @@ export default function Notifications() {
 						status={live}
 						funnel={funnel.data}
 						counts={optinCounts ?? (optin.data ? { subscribed: optin.data.totals.subscribed, notSubscribed: optin.data.totals.notSubscribed, unknown: 0 } : undefined)}
-						{...(optinCounts ? {} : { countsNote: "Answers learned in this range; the full list is for owners." })}
+						{...(optinCounts ? {} : { countsNote: "Answers learned in this range; the full list needs notify:manage." })}
 						items={items}
 						goTab={goTab}
 						ownerOnly={owner}
 					/>
-					{owner ? null : <p className="text-sm text-muted-foreground">The live queue and the controls are for owners.</p>}
+					{owner ? null : <p className="text-sm text-muted-foreground">The live queue and the controls need notify:manage.</p>}
 				</TabsContent>
 				<TabsContent value="funnel" className="mt-2">
 					<QueryState query={funnel} loadingRows={6} isEmpty={(d) => d.kinds.length === 0} empty="No notification rows in this range. The game asks for notifications with TypeTorch.notifications().want(...).">

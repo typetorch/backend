@@ -500,7 +500,7 @@ describe("the player detail's Bans view", () => {
 		const region = await detail();
 		await within(region).findByRole("list", { name: "Ban history" });
 		expect(within(region).queryByText("speed hack")).toBeNull();
-		expect(within(region).getByText("Private reasons and who banned are for owners only.")).toBeTruthy();
+		expect(within(region).getByText("Private reasons and who banned need a role with sensitive:read.")).toBeTruthy();
 	});
 
 	it("unlinked and unconfigured players say why", async () => {

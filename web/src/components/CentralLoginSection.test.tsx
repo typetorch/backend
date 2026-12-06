@@ -51,7 +51,7 @@ describe("the Settings section", () => {
 	it("on: the fingerprint, the trusted browsers with revoke, and this browser marked", async () => {
 		vi.spyOn(api, "devices").mockResolvedValue([device({ current: true }), device({ id: "fedcba9876543210", via: "signing key", agent: "Firefox/131 on Linux" })]);
 		const revoke = vi.spyOn(api, "revokeDevice").mockResolvedValue([device({ current: true })]);
-		render(withClient(<CentralLoginSection info={{ on: true, issuer: "https://dash.typetorch.dev", fingerprint: FP, unblessed: "web" }} />));
+		render(withClient(<CentralLoginSection info={{ on: true, issuer: "https://dash.typetorch.dev", fingerprint: FP, unblessed: "viewer" }} />));
 		expect(screen.getByText(FP)).toBeTruthy();
 		expect(screen.getByText(/read-only access/)).toBeTruthy();
 		expect(await screen.findByText("This browser")).toBeTruthy();
@@ -63,13 +63,13 @@ describe("the Settings section", () => {
 		await waitFor(() => expect(screen.queryByText(/Firefox/)).toBeNull());
 	});
 
-	it("admin (the default): owners get admin on any browser, and the page says what that means", async () => {
+	it("admin: owners get admin on any browser, and the page says what that means", async () => {
 		vi.spyOn(api, "devices").mockResolvedValue([]);
 		render(withClient(<CentralLoginSection info={{ on: true, fingerprint: FP, unblessed: "admin" }} />));
 		expect(screen.getByText(/full admin on any browser/)).toBeTruthy();
 		expect(screen.getByText(/controls an owner's Roblox account/)).toBeTruthy();
 		expect(screen.queryByText(/read-only access/)).toBeNull();
-		// Trusting browsers still works (it matters again once the mode is web or refuse).
+		// Trusting browsers still works (it matters again once the mode is viewer or refuse).
 		expect(await screen.findByText(/No browser is trusted yet/)).toBeTruthy();
 	});
 

@@ -108,7 +108,7 @@ export default function Maps() {
 					{map ? <MapPanel key={`${map.name}:${map.hash}`} map={map} view={view} /> : null}
 				</>
 			) : view && !list.isLoading ? (
-				<EmptyState>{view.latest ? "The last export found no maps." : "No maps yet: export them from the place (owners)."}</EmptyState>
+				<EmptyState>{view.latest ? "The last export found no maps." : "No maps yet: export them from the place (maps:manage)."}</EmptyState>
 			) : null}
 		</div>
 	);
@@ -175,7 +175,7 @@ function ExportCard({ view, onExport, exportError, starting }: { view: MapsView;
 				{latest?.truncated ? <p className="text-[var(--status-warn)]">The place has more parts than one export takes: some are missing.</p> : null}
 				{latest?.unmatched.length ? (
 					<p className="text-muted-foreground">
-						No model found for: {latest.unmatched.join(", ")}. Owners can set a model path below (Alignment), then export again.
+						No model found for: {latest.unmatched.join(", ")}. A session with maps:manage can set a model path below (Alignment), then export again.
 					</p>
 				) : null}
 				{latest?.notes.map((n) => (
@@ -397,7 +397,7 @@ function AlignmentCard({ map, view, canEdit }: { map: MapInfo; view: MapsView; c
 							save.mutate({ ...(!lobby && path.trim() ? { path: path.trim() } : {}), ...(offsetOk && parsed.some((v) => v !== 0) ? { offset: parsed as Vec3 } : {}) });
 						}}
 					>
-						<div className="text-xs font-medium text-muted-foreground">Override (owners)</div>
+						<div className="text-xs font-medium text-muted-foreground">Override (maps:manage)</div>
 						{lobby ? null : <Input value={path} onChange={(e) => setPath(e.target.value)} placeholder="Model path, e.g. ReplicatedStorage.assets.maps.Mall" aria-label="Model path" className="h-8 text-xs" />}
 						<div className="grid grid-cols-3 gap-1">
 							{["x", "y", "z"].map((axis, i) => (

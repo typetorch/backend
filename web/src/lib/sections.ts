@@ -190,7 +190,8 @@ export const SECTIONS: PageSection[] = [
 	...page("/settings", [
 		{ title: "Alerts", keywords: ["webhook", "settings"] },
 		{ title: "Backend alerts" },
-		{ title: "Access", keywords: ["owners", "sign in"] },
+		{ title: "Access", keywords: ["users", "roles", "api keys", "permissions"] },
+		{ title: "Sign-in", keywords: ["token login", "allow list"] },
 		{ title: "Rate limits" },
 		{ title: "Retention and error budgets", keywords: ["keep days"] },
 		{ title: "API keys", keywords: ["tokens"] },

@@ -16,7 +16,7 @@ import { type LiveServer, useLiveMap, useTicker } from "@/lib/live-streams";
 import { LiveMap, type LiveGroup } from "./live/LiveMap";
 import { JobLink } from "./server/shared";
 
-export const LIVE_READ_ONLY_TEXT = "The live map shows players' names and positions: owners only.";
+export const LIVE_READ_ONLY_TEXT = "The live map shows players' names and positions: it needs a role with fleet:debug.";
 
 /** Every server's dots at the page's clock `now`, coloured per server (exported for the tests). */
 export function liveDots(servers: readonly LiveServer[], now: number): LiveDot[] {
@@ -62,7 +62,7 @@ export default function LivePage() {
 			/>
 			{readOnly ? (
 				<Alert>
-					<AlertTitle>Owners only</AlertTitle>
+					<AlertTitle>Needs fleet:debug</AlertTitle>
 					<AlertDescription>{LIVE_READ_ONLY_TEXT}</AlertDescription>
 				</Alert>
 			) : (

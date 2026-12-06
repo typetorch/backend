@@ -89,7 +89,7 @@ function churnColumns(withOptin: boolean): DataColumn<ChurnPlayer>[] {
 					{
 						id: "optin",
 						header: "Notifications",
-						title: "The notification opt-in the backend learned from Roblox's replies to sends (owners only)",
+						title: "The notification opt-in the backend learned from Roblox's replies to sends (not shown to read-only sessions)",
 						accessor: (p: ChurnPlayer) => (p.optin ? (OPTIN[p.optin] ?? p.optin) : "Unknown"),
 						cell: (p: ChurnPlayer) => (p.optin === "subscribed" ? <Badge variant="secondary">Subscribed</Badge> : <span className="text-muted-foreground">{p.optin ? (OPTIN[p.optin] ?? p.optin) : "Unknown"}</span>),
 					} satisfies DataColumn<ChurnPlayer>,

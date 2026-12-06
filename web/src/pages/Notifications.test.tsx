@@ -468,7 +468,7 @@ describe("Notifications page", () => {
 
 	it("the read-only role sees the analytics, not the owner routes or tabs", async () => {
 		const { statusSpy, users, recent } = mount({ ok: true, role: "web", via: "cookie" }, { url: "/notifications?tab=settings" });
-		expect(await screen.findByText("The live queue and the controls are for owners.")).toBeTruthy();
+		expect(await screen.findByText("The live queue and the controls need notify:manage.")).toBeTruthy();
 		expect(screen.queryByRole("tab", { name: "Inbox" })).toBeNull();
 		expect(screen.queryByRole("tab", { name: "Subscribers" })).toBeNull();
 		expect(screen.queryByRole("tab", { name: "Settings" })).toBeNull();
@@ -532,7 +532,7 @@ describe("notification helpers", () => {
 	it("health sentence and send labels", () => {
 		expect(healthSentence({ ...status, halted: [] }, funnel).lead).toBe("Sending normally.");
 		expect(healthSentence({ ...status, enabled: false, halted: [] }, funnel)).toMatchObject({ level: "warn", lead: "Sending is paused." });
-		expect(healthSentence(undefined, undefined).lead).toBe("Sending status is for owners.");
+		expect(healthSentence(undefined, undefined).lead).toBe("Sending status needs notify:manage.");
 		expect(sendLabel({ status: "sent", openedAt: 1 }).text).toBe("opened");
 		expect(sendLabel({ status: "planned", openedAt: null }).text).toBe("queued");
 		expect(sendMatches({ status: "sent", openedAt: null, test: false }, "unopened")).toBe(true);

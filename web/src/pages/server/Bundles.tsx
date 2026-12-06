@@ -23,7 +23,7 @@ import { asList, asRecord, bundlePlayers, field, logEntries, plain, playerLogOwn
 import { LogTable, MEMORY_ONLY, Tone } from "./shared";
 
 /** Owners only: the backend sends no playerLogs to the read-only role, and the tab isn't offered. */
-export const PLAYER_LOGS_OWNERS_TEXT = "Player logs are for owners: this session is read-only.";
+export const PLAYER_LOGS_OWNERS_TEXT = "Player logs need sensitive:read: this session is read-only.";
 
 const LEVEL_TONE: Record<string, string> = {
 	critical: "bg-[var(--status-critical)]",
