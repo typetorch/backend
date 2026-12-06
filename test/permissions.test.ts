@@ -5,7 +5,7 @@
  * request (a pasted-key session too), the api_keys migration and the TYPETORCH_FLEET_KEY alias. Every token, key and id is made up.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSqlite } from "../src/fleet/db.ts";
@@ -139,7 +139,12 @@ describe("permissions: users, roles, API keys, escalation", () => {
 		expect((await h.call("/v1/access", { ...call("PUT", ADMIN, { seq: 2, owners: [OWNER, NEW] }), ip: ip() })).status).toBe(200);
 		expect((await asJson(await as(ADMIN, "/v1/admin/users"))).users.find((u: { userId: number }) => u.userId === NEW)).toMatchObject({ roles: ["admin"], source: "cli" });
 		// Cut down in the explorer: the next sync with the same list leaves it alone.
+		// Rollback (SC10): access.json's owners (what a build before roles makes admin) are the users holding every
+		// permission, so a cut-down user is out of it at once.
+		const mirrored = () => (JSON.parse(readFileSync(join(h.dir, "access.json"), "utf8")) as { owners: number[] }).owners;
+		expect(mirrored()).toContain(NEW);
 		expect((await h.call(`/v1/admin/users/${NEW}`, { ...call("PATCH", ADMIN, { roles: ["viewer"] }), ip: ip() })).status).toBe(200);
+		expect(mirrored()).not.toContain(NEW);
 		expect((await h.call("/v1/access", { ...call("PUT", ADMIN, { seq: 3, owners: [OWNER, NEW] }), ip: ip() })).status).toBe(200);
 		expect((await asJson(await as(ADMIN, "/v1/admin/users"))).users.find((u: { userId: number }) => u.userId === NEW).roles).toEqual(["viewer"]);
 		// Dropped from the list: the admin role goes (here it was gone already); a user left with no role is removed.

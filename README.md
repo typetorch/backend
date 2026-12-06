@@ -535,8 +535,11 @@ keys again once the previous one lets go, so a key made or a user removed on the
   recomputed whenever a key or a role changes and at every start, so a key cut down can't come back as admin. A key no
   old role fits (e.g. viewer only) gets `role = lookup` (a value the old build knows: any other answers 500 there) and
   `expires_at = 1`: the old build refuses it with a 401. This version reads the real expiry from `access_expires_at`.
-- `access.json`'s `owners` is the users who hold every permission now (`cliOwners` keeps the CLI's own list). The old
-  build's viewers list is empty (fail closed: viewers can't sign in there until it is set again).
+- `access.json`'s `owners` is the users who hold every permission now (`cliOwners` keeps the CLI's own list), updated
+  at once when a user's roles change. The old build's Settings viewers list is empty (fail closed: viewers can't sign
+  in there until it is set again), but it still reads `TYPETORCH_WEB_VIEWERS`: while that variable is set, everyone in
+  it (even a user removed here since) gets read-only access on the old build. Remove it on Coolify when deploying this
+  version.
 - The new columns are nullable, so the old build still makes keys; their rows get roles from `role` at this version's
   next start. Users and custom roles stay in `fleet.sqlite` for the roll-forward. `TYPETORCH_FLEET_KEY` alone is unknown
   to the old build: set `TYPETORCH_API_KEY` too before rolling back.
@@ -579,7 +582,7 @@ curl -H "Authorization: Bearer $TYPETORCH_LOOKUP_TOKEN" "https://backend.example
   `role: "lookup"` for it.
 - Anyone whose roles give `identity:resolve` can call the route too (the admin token, a user in the admin role); the viewer role can't.
 - `TYPETORCH_ADMIN_ALLOW_IPS` and the 5-failure lockout apply as on admin routes; 60 requests a minute per address.
-- Each call is logged as `identity resolve: <n> pid(s), <m> UserId(s) by <lookup token | admin token | owner <UserId>> from <address>`,
+- Each call is logged as `identity resolve: <n> pid(s), <m> UserId(s) by <lookup token | admin token | user <UserId>> from <address>`,
   with counts only, never the ids.
 - To rotate or revoke it, change or remove the variable and restart.
 
@@ -895,8 +898,8 @@ scope, and a key outside its role's scopes gets `403 { error: "forbidden", need 
 | `GET /v1/fleet/servers`, `servers/<jobId>/metrics`, `reports`, `alerts`, `marks`, `stream` | admin, web | fleet reads (a server's TPS / memory history too; `marks`: releases, kernel publishes and backup refreshes for the charts) |
 | `GET /v1/fleet/deploys`, `GET /v1/fleet/deploys/<seq>` | admin, web | the [deploy history](#deploy-history): releases newest first, paged; one release with its report, alerts and neighbors |
 | `POST /v1/fleet/alerts/<id>/ack` | admin | alert acknowledgement |
-| `GET /v1/fleet/servers/<jobId>` | admin, web | one server's view (its heartbeats, its debug state, its [offline history](#debug-bundles-and-offline-history)); the web role gets its location but not its [addresses](#game-server-addresses-and-locations) |
-| `GET /v1/fleet/servers/<jobId>/bundles`, `GET /v1/fleet/bundles/<id>` | admin, web | [debug bundles](#debug-bundles-and-offline-history); the web role gets a bundle's body without `playerLogs` |
+| `GET /v1/fleet/servers/<jobId>` | admin, web | one server's view (its heartbeats, its debug state, its [offline history](#debug-bundles-and-offline-history)); a read-only caller (no `sensitive:read`) gets its location but not its [addresses](#game-server-addresses-and-locations) |
+| `GET /v1/fleet/servers/<jobId>/bundles`, `GET /v1/fleet/bundles/<id>` | admin, web | [debug bundles](#debug-bundles-and-offline-history); a read-only caller gets a bundle's body without `playerLogs` |
 | `POST .../watch`, `POST .../commands`, `GET .../commands/<id>`, `GET /v1/fleet/debug/audit` | admin | [remote debug](#remote-debug) of one server: read-only ops only, each command audited, answers in memory only |
 | `GET /v1/fleet/servers/<jobId>/streams`, `POST /v1/fleet/live-map/watch`, `GET /v1/fleet/live-map` | admin | [streams and the live map](#game-defined-debug-streams-and-the-live-map) (player names and positions, memory only) |
 | `GET /v1/fleet/columns` | admin, web | the game's [custom fleet columns](#game-defined-debug-streams-and-the-live-map) (the live servers' declarations) |
@@ -910,7 +913,7 @@ scope, and a key outside its role's scopes gets `403 { error: "forbidden", need 
 | `GET /v1/admin/backups`, `POST /v1/admin/backups` | admin | [backups](#backups-and-restore): the schedule, the local backups and the [disk](#disk-space); `POST` makes one now (2 a minute with the download) |
 | `POST /v1/admin/backups/download` | admin | a tar of a fresh backup, streamed (without the webhook URL and `instance.key`) |
 | `GET /v1/admin/stats?window=1m\|5m\|15m\|1h` | admin | the server's own metrics for the explorer's **Backend stats** page: requests, DuckDB statements, rows in and loaded, SQLite reads and writes per second (the last 10 s), request latency p50 / p90 / p99, memory, CPU and event loop lag, per second for 2 minutes and per minute for an hour, and per route group over `window` (default `5m`); `ingest: { busy, inflight, lastBusyAt }` (busy 503s since the start, ingest requests in flight) |
-| `GET /v1/admin/export/manifest`, `rows`, `hash` (`GET` or `POST`), `fleet`, `erased` | admin token only (a Bearer: not a session, not the web role) | the [export API](#the-export-api-every-backend): what a new server pulls when it [moves](#move-to-another-server); read-only, one at a time, 120 a minute |
+| `GET /v1/admin/export/manifest`, `rows`, `hash` (`GET` or `POST`), `fleet`, `erased` | admin token only (a Bearer: not a session, not a named key) | the [export API](#the-export-api-every-backend): what a new server pulls when it [moves](#move-to-another-server); read-only, one at a time, 120 a minute |
 | `GET /v1/admin/migrate`, `POST /v1/admin/migrate` | admin | the [migration job](#the-migration-job-the-new-server): its status and per-day report; `start` (from a server, from Basin, to Basin) / `pause` / `resume` / `cancel` / `resolve` (audited as `migrate.<action>`, never with a token) |
 | `GET` / `PUT /v1/notify/config`, `GET /v1/notify/status`, `PUT /v1/notify/keys`, `POST /v1/notify/test`, `POST /v1/notify/send` | admin | [experience notifications](#experience-notifications): the pushed config, the queue and switches (never a key), the signing keys, a test send (bypasses the caps), a one-off send |
 | `GET /v1/notify/user?uid=\|pid=\|name=` | admin | one player's notifications: consent (prompt checks / shown / closed, inferred state and when, mute), every send with its open and play, the intents |
@@ -1043,7 +1046,7 @@ Roblox webhook too), the identity backfill, backups (`backup.create`, `backup.do
 experiment, the change and the CLI command; a refused body as `failed`), named API keys (`keys.create`, `keys.revoke`:
 the id, name and role, never the secret), per-player support reads (`players.read`: the key, the route template, the
 status and a pid count, never the UserId), the opt-in list's CSV export (`notify.users.export`, counts only), and any other write by a
-signed-in caller under `<METHOD> <route>` (a write the web role tried is recorded as `refused`).
+signed-in caller under `<METHOD> <route>` (a write a read-only caller tried is recorded as `refused`).
 
 Each entry has the time, the actor (`admin token`, `roblox user <id> (<name>)`, `typetorch.dev user <id> (<name>)`,
 `api key` (the game key), `key <name> (<id>)` (a named API key), `anonymous`, `server (scheduled)`), the role, how (`bearer` = the CLI, `cookie` = the explorer), the client
@@ -1055,7 +1058,7 @@ OAuth or webhook secret, the Open Cloud key or the alert webhook URL becomes `[r
 token, secret, password, cookie or signature; strings are cut to 200 characters and an entry to 4 KB. **Bounded:** kept
 `TYPETORCH_AUDIT_KEEP_DAYS` days (the `auditKeepDays` runtime setting), 200,000 rows at most, and entries nobody signed
 in caused (failed sign-ins, the erasure webhook) are capped at 120 a minute, the rest counted in one `audit.suppressed`
-entry. The explorer's **Audit log** page (owners only, under Admin) filters by actor, action and outcome. The short
+entry. The explorer's **Audit log** page (`sensitive:read`, under Admin) filters by actor, action and outcome. The short
 "Recent changes" list on the Settings page stays as it was.
 
 ## Backups and restore
@@ -1080,7 +1083,7 @@ SQLite and the files. During a deploy handover a backup answers `503` (the other
 (`<data dir>/backups`) as `typetorch-backup-<UTC time>/`, built under a `.partial-` name and renamed when complete; the
 newest `TYPETORCH_BACKUP_KEEP` (3) are kept. The default folder is on the same volume (cheap, thanks to the links, but it
 does not survive losing the volume): mount another volume there, or download backups. **Back up now** and **Download
-backup** are on the Settings page (owners only).
+backup** are on the Settings page (`data:manage`).
 
 **The download** (`POST /v1/admin/backups/download`, admin; the cookie needs `X-TypeTorch: 1`) streams a tar of a fresh
 backup built in `<data dir>/backup-tmp` and deleted once sent. It leaves out the secrets of the folder: the alert
@@ -1157,7 +1160,7 @@ them again on purpose), the named API keys (`typetorch keys create` again), noti
 
 Read-only: it reads the day files and the live tables through the warehouse's read connections (never the writer, never
 `live.duckdb` for writing), and SQLite through plain SELECTs. **The admin token as a Bearer only**: a browser session (even
-an owner's), the web role, any named API key (even an admin one) and the game key are refused. One export request at a time (`429` +
+a user's), a read-only session, any named API key (even an admin one) and the game key are refused. One export request at a time (`429` +
 `Retry-After` otherwise) and 120 a minute. Rows of erased players are left out of every answer. Its working files (a
 sorted copy of a day's live rows, a page on its way out) are in `<data dir>/export/` and deleted after use.
 
@@ -1233,7 +1236,7 @@ to be started again.
 
 **Visible.** The Settings page's **Migration** card (progress per step, the days still to go, the per-day report, pause /
 resume / cancel, a start form), a banner on the analytics pages ("History before <day> still importing", so a half-empty
-chart doesn't read as a traffic drop; owners only), and `typetorch backend migrate status`.
+chart doesn't read as a traffic drop; `data:manage`), and `typetorch backend migrate status`.
 
 ## Move analytics to Basin and back
 
@@ -1587,7 +1590,7 @@ runtime settings: grouped fields with their source, Reset to env, Send test aler
 [Runtime settings](#runtime-settings-the-settings-page)) and **Backend stats** (the server process itself, below). The sidebar groups them (Overview; Players & gameplay: Players,
 Events, Funnels, Flow, Retention, Demographics, Notifications, Feedback, First session, Recordings, Maps, Economy, Monetization, Live events,
 Experiments, Session time, Roblox; Observe & troubleshoot: Fleet, Live map, Deploys, Errors, Performance; Data: Query; Admin: Settings, Backend stats and
-Audit log, owners only), with a place card on top (the game's name, live players and icon: `GET /v1/place`, also the tab title), the
+Audit log, for the permissions they need), with a place card on top (the game's name, live players and icon: `GET /v1/place`, also the tab title), the
 TypeTorch Dashboard link at the bottom while Sign in with typetorch.dev is on, and at its foot who is signed in (Roblox
 name and avatar, or "admin token") with a Sign out button. A light / dark / system theme toggle sits in the header. **Ctrl+K**
 (Cmd+K on a Mac, also from inside a text field) or the header's **Search...** button opens the command palette: fuzzy search
@@ -1682,7 +1685,7 @@ card; clicking a release opens its deploy page (Performance keeps its own filter
 the bar it falls in; several on one bar share a line. The **Deploys (n)** chip next to the charts hides them on every chart
 (remembered in the browser).
 
-**Backend stats** (`/backend`, owners only): what the backend process itself is doing, like Roblox's Performance tab for a game
+**Backend stats** (`/backend`, `data:manage`): what the backend process itself is doing, like Roblox's Performance tab for a game
 server. Tiles with the last 10 seconds: requests / s (and 5xx / s), queries / s (DuckDB statements; SQLite reads next to it),
 inserts / s (rows accepted by ingest; rows the loader put into DuckDB and SQLite writes next to it), request latency p50 / p90 /
 p99, memory (RSS, heap, native), CPU share and event loop lag, uptime. Charts over the last 2 minutes per second or the last 60
@@ -1709,7 +1712,7 @@ How to add a table or a column: `web/README.md`, "Tables".
 **Saved queries.** On the Query page's SQL tab, a saved-query picker: pick one to load and run it (`?saved=<id>`, a shareable
 link), and owners name, save ("Save", "Save as new"), pick how it is shown (table, bar or line chart: the first column is the
 axis, the number columns after it the series, at most four), **Pin to Overview** and delete it (a second click confirms, since
-it is deleted for everyone). The read-only web role lists and runs saved queries; its edits stay on the page. Pinned queries show
+it is deleted for everyone). A read-only caller (the viewer role) lists and runs saved queries; its edits stay on the page. Pinned queries show
 on the Overview as tiles under the charts (their own range, not the filter bar's; an "Open" link back to the Query page).
 Backend side: [Saved queries](#saved-queries).
 
@@ -2176,7 +2179,7 @@ phones for days and only a person watching a recording noticed.
   - **Access.** Every signed-in role (admin, web, a mobile app token) may call it; the lookup and game keys can't. It
     only reads: the tools that wrap other routes (errors, servers, deploys, alerts, experiments, and the errors and
     alerts in `build_report`) send a GET through the router with the caller's own `Authorization` / cookie and
-    address, so the same role rules apply as for a direct call (the web role gets no server addresses, admin-only
+    address, so the same role rules apply as for a direct call (a read-only caller gets no server addresses, admin-only
     routes stay admin-only, the allow list holds). Only a fixed list of paths can be reached (a path parameter can't
     climb out of it); settings, keys, access, audit, storage and every write are out of reach. A cookie call needs the
     explorer's origin like any other POST. Answers are cut at 30,000 characters by default.
@@ -2376,7 +2379,7 @@ in memory only (never on disk, never logged): 6 h for a good one, 60 s for a fai
 older answer or `unavailable`. While Roblox is down the last good answer is served; without one the card shows the UserId.
 Nothing to set: no key is needed.
 
-**Ad-hoc SQL** (`POST /v1/sql`, admin or web role; `TYPETORCH_SQL=0` turns it off). One SELECT or WITH statement over two
+**Ad-hoc SQL** (`POST /v1/sql`, `analytics:sql`: the admin and viewer roles, among others; `TYPETORCH_SQL=0` turns it off). One SELECT or WITH statement over two
 views, `events` and `recordings` (every day file plus a Parquet snapshot of today's live rows, taken again only when
 the live tables changed). Answers `{ columns: [{ name, type }], rows: [[...]], truncated, ms }`: at most `limit` rows
 (default 1,000, at most 10,000), within the query timeout. It runs in a separate DuckDB instance
@@ -2398,10 +2401,10 @@ name, `GET /v1/saved-queries/<id>` one query; `POST /v1/saved-queries { name, sq
 { query }`, `PATCH /v1/saved-queries/<id>` takes any of the four fields, `DELETE /v1/saved-queries/<id>` answers `{ ok: true }`.
 `chart` is `null` (a table), `"table"`, `"bar"` or `"line"`; `pinned` puts it on the Overview as a tile. Saving never runs the
 query: the text goes through the sandbox's first layer (one SELECT or WITH, no denied words) and is kept as text; running one is
-`POST /v1/sql` like any other query, so every layer applies on every run and the web role runs a saved query exactly as it
+`POST /v1/sql` like any other query, so every layer applies on every run and a read-only caller runs a saved query exactly as it
 runs its own. Bounds: 200 queries, 12 pinned, names of 1 to 100 characters (unique, ignoring case), 64 KB bodies, 60 writes
 per minute per address; a bad body is a 400, a duplicate name or a full list a 409, an unknown id a 404, a write from the web
-role a 403. `created_by` / `updated_by` is the owner's Roblox name or "admin token", never a token.
+role a 403. `created_by` / `updated_by` is the user's Roblox name or "admin token", never a token.
 
 Settings: see [Settings](#settings) and `server/backend.env.example`.
 
@@ -2583,7 +2586,7 @@ A Roblox server can't be called into, so it **pulls**:
 Unknown argument keys are refused; args are at most 16 KB.
 
 **Security.**
-- Explorer side: the admin role only (the owner's Roblox session or the admin token; cookie writes need `X-TypeTorch: 1`
+- Explorer side: the admin role only (a user's Roblox session or the admin token; cookie writes need `X-TypeTorch: 1`
   and the Origin check like every other write). The game side: the API key; the kernel takes commands only from the
   backend URL and key in the signed settings record, runs only its own allow-listed ops, at most 30 a minute, each on a
   kernel thread with a 10 s deadline, and only for **owners** by its own rule (a `token` caller counts as the owner via
@@ -2685,7 +2688,7 @@ own entry, 6 a minute, and the same [new-JobId gate](#the-fleet-api-sqlite)):
 | Endpoint | Role | Answer |
 |---|---|---|
 | `GET /v1/fleet/servers/<jobId>/bundles` | admin, web | `{ bundles: [{ id, job, code, level, message, closing, at (ms), time (ISO), kernel, branch, artifact, seq, generation, players (count), size (bytes), stage, error }] }`, newest first |
-| `GET /v1/fleet/bundles/<id>` | admin, web | `{ bundle: { ...summary, body } }` (the posted JSON); the read-only web role gets the body **without `playerLogs`** (what each player's client logged is for owners) and `playerLogsHidden: true`; `404` when gone |
+| `GET /v1/fleet/bundles/<id>` | admin, web | `{ bundle: { ...summary, body } }` (the posted JSON); a read-only caller gets the body **without `playerLogs`** (what each player's client logged needs `sensitive:read`) and `playerLogsHidden: true`; `404` when gone |
 
 **Offline history.** Closed and lost servers keep their `servers` row 30 days (was one day), at most 50,000 of them
 (the oldest gone first; live rows never count). `GET /v1/fleet/servers/<jobId>` carries a `history` block for every
@@ -2786,7 +2789,7 @@ the backend reads them for the Roblox page's **Acquisition, from Roblox** sectio
   leave the backend (an older answer is served past that), and each address may ask 120 times a minute. A refused key
   is a 502 naming the scope; a query Roblox refuses is a 400; a query that doesn't finish is a 504. The route answers
   409 while the key or the universe isn't set. OAuth 2.0 apps can't ask for this scope yet (Roblox, August 2026), so
-  the signed-in owner's token isn't used; only the API key.
+  the signed-in user's token isn't used; only the API key.
 
 ## Experience notifications
 
@@ -3142,12 +3145,12 @@ username on the row: the explorer resolves pid -> user through `identities`.
 - **Backups** hold what the data folder held when they were made, including players erased later: after restoring an
   older backup, erase those players again (the erasure log in `erasure/` of the live volume lists when). Local ones rotate out after
   `TYPETORCH_BACKUP_KEEP` backups; a downloaded copy is the owner's to delete.
-- **Game server addresses** (Roblox's, not players') are stored on the fleet's server rows for owners only and looked
+- **Game server addresses** (Roblox's, not players') are stored on the fleet's server rows for callers with `sensitive:read` only and looked
   up in a local database; no address leaves the server.
 - **Remote debug answers** (player names, logs, state) stay in the backend's memory for at most 3 minutes and in the
-  owner's open page; they are never stored. The audit keeps who asked what, never a player's UserId or an answer.
+  user's open page; they are never stored. The audit keeps who asked what, never a player's UserId or an answer.
 - **Live positions** (the server page's live map and `/live`: player names, UserIds, where they stand) stay in the
-  backend's memory for at most 2 minutes per server and only while an owner's page looks; never stored or logged.
+  backend's memory for at most 2 minutes per server and only while a page that may show them looks; never stored or logged.
 - Turning it off: the framework option `identity: false` stops sending identity rows; deleting
   `data/fleet.sqlite`'s `identities` rows (or the file, which also holds fleet history) forgets the mapping.
 
