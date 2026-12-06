@@ -1161,14 +1161,14 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		const named = auth.key(req);
 		const keyId = named ? `key:${named.id}` : "env";
 		if (!fleetAuditLimiters.key.take(keyId)) return tooMany(fleetAuditLimiters.key.retryAfter(keyId));
-		const raw = await readCapped(req, FLEET_AUDIT_BODY_MAX);
-		if (!raw) return json(413, { error: `body too large (at most ${FLEET_AUDIT_BODY_MAX} bytes)` });
+		// Plain or gzip like the other game posts; 8 KB sent and 8 KB inflated.
+		const read = await readJsonBody(req, FLEET_AUDIT_BODY_MAX, FLEET_AUDIT_BODY_MAX);
+		if (read instanceof Response) return read;
 		let record;
 		try {
-			record = parseFleetAudit(JSON.parse(Buffer.from(raw).toString("utf8")));
+			record = parseFleetAudit(read.value);
 		} catch (error) {
 			if (error instanceof FleetAuditInputError) return json(400, { error: error.message });
-			if (error instanceof SyntaxError) return json(400, { error: "body is not JSON" });
 			throw error;
 		}
 		const jobKey = record.job || `ip:${ip}`;

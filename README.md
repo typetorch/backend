@@ -962,7 +962,7 @@ decision to `POST /v1/fleet/audit` with the game key: `{ v: 1, kind: "run_luau",
 branch, artifact, session?, request, conversation?, description (<= 500), sha256 (64 hex), outcome: "ok" | "error" |
 "denied" | "timeout", error? (<= 500), ms? }` -> `200 { ok: true }`. Never the code, only its SHA-256. Strict: unknown
 fields, wrong types, non-finite numbers and strings over their caps (name, job, branch 64; artifact, session, request,
-conversation 128) are `400`, a body over 8 KB `413`; 120 records a minute per key (taken before the body is read), then 60
+conversation 128) are `400`, a body over 8 KB (sent or inflated: plain or `Content-Encoding: gzip`) `413`; 120 records a minute per key (taken before the body is read), then 60
 per JobId (Studio's empty JobId: per address) = `429`. A refused record writes nothing. The entry's actor is the key
 (`api key` or `key <name> (<id>)`), never the claimed user; the record's fields are its details (500-character fields
 kept whole); its outcome is `ok`, `refused` (denied) or `failed` (error, timeout), the record's own in `details.outcome`.

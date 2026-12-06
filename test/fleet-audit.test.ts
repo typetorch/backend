@@ -181,6 +181,14 @@ describe("POST /v1/fleet/audit", () => {
 		const huge = JSON.stringify(record()).replace('"v":1', `"v":1${" ".repeat(FLEET_AUDIT_BODY_MAX)}`);
 		expect((await send(huge)).status).toBe(413);
 		expect((await entries()).length).toBe(before);
+		// Gzip like the other game posts (8 KB inflated at most).
+		const gz = (text: string) => h.call("/v1/fleet/audit", { method: "POST", body: Bun.gzipSync(new TextEncoder().encode(text)), headers: { "content-type": "application/json", "content-encoding": "gzip", ...bearer(API) } });
+		h.setNow(h.now() + 60_000);
+		expect((await gz(huge)).status).toBe(413);
+		expect((await entries()).length).toBe(before);
+		h.setNow(h.now() + 60_000);
+		expect((await gz(JSON.stringify(record({ request: "req-gzip" })))).status).toBe(200);
+		expect((await entries())[0]?.details?.request).toBe("req-gzip");
 		// The sha is kept lower case.
 		expect((await send(record({ sha256: SHA.toUpperCase(), request: "req-upper" }))).status).toBe(200);
 		expect((await entries())[0]?.details?.sha256).toBe(SHA);

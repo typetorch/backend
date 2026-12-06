@@ -383,7 +383,7 @@ const ROUTES: Route[] = [
 		roles: ["game"],
 		summary: "A run_luau decision from a game server, into the audit log as fleet.run_luau",
 		description:
-			"8 KB at most. Every field is checked (unknown fields, wrong types, non-finite numbers and overlong strings: 400); never the code, only its SHA-256. Limits: 120 a minute per key, 60 per JobId (429). The audit entry's actor is the key; the fields go in its details (GET /v1/admin/audit?action=fleet.run_luau). -> `{ ok: true }`",
+			"8 KB at most (gzip allowed, 8 KB inflated). Every field is checked (unknown fields, wrong types, non-finite numbers and overlong strings: 400); never the code, only its SHA-256. Limits: 120 a minute per key, 60 per JobId (429). The audit entry's actor is the key; the fields go in its details (GET /v1/admin/audit?action=fleet.run_luau). -> `{ ok: true }`",
 		body: {
 			...obj(
 				{
