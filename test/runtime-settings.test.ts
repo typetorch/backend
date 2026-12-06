@@ -267,12 +267,12 @@ describe("runtime settings: values, validation, secrets, audit", () => {
 		expect(settingOf(reset, "alertWebhookUrl")).toMatchObject({ set: false, source: "default" });
 	});
 
-	test("a webhook that can't be reached: the test alert says why with the error code, never the URL", async () => {
+	test("a webhook that can't be reached: one generic answer, never the URL", async () => {
 		expect((await a.patch({ alertWebhookUrl: "https://hooks.example.test/unreachable/fake-webhook-secret-path-AAAA" })).status).toBe(200);
 		const res = await a.testAlert();
 		expect(res.status).toBe(502);
 		const text = await res.text();
-		expect(JSON.parse(text)).toEqual({ ok: false, error: "the webhook could not be reached (ConnectionRefused)" });
+		expect(JSON.parse(text)).toEqual({ ok: false, error: "the webhook could not be reached (it must be a public https address that answers within 5 s)" });
 		for (const t of [text, h.logs.join("\n")]) for (const marker of [...SECRET_MARKERS, "unreachable"]) expect(t).not.toContain(marker);
 		await a.patch({ alertWebhookUrl: null });
 	});

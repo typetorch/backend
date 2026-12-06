@@ -6,6 +6,7 @@
  * The URL, the format and the levels may be functions (the backend's runtime settings): they are read for every alert,
  * so a change on the explorer's Settings page applies to the next one. No URL = alerts are skipped (counted).
  */
+import { safeFetch, UnsafeUrl, type SafeResponse } from "../server/safe-fetch.ts";
 import type { Alert, AlertLevel } from "./service.ts";
 
 export type WebhookFormat = "discord" | "slack" | "json";
@@ -17,6 +18,8 @@ export interface NotifierOptions {
 	dedupMs?: number;
 	perMinute?: number;
 	fetch?: typeof fetch;
+	/** Host name -> addresses for the public-address check (default: the system resolver). */
+	resolve?: (host: string) => Promise<string[]>;
 	clock?: () => number;
 	log?: (line: string) => void;
 }
@@ -84,13 +87,13 @@ export function createNotifier(options: NotifierOptions): Notifier {
 	let chain: Promise<void> = Promise.resolve();
 	const stats = { sent: 0, deduped: 0, throttled: 0, failed: 0, skipped: 0 };
 
-	const post = (url: string, alert: Alert): Promise<Response> =>
-		doFetch(url, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify(webhookBody(alert, currentFormat(url))),
-			signal: AbortSignal.timeout(5000),
-		});
+	// Public addresses only, every redirect hop checked again (at most 3), 5 s, the answer's body cut at 4 KB (unread).
+	const post = (url: string, alert: Alert): Promise<SafeResponse> =>
+		safeFetch(
+			url,
+			{ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(webhookBody(alert, currentFormat(url))) },
+			{ fetch: doFetch, maxRedirects: 3, timeoutMs: 5000, maxBytes: 4096, ...(options.resolve ? { resolve: options.resolve } : {}) },
+		);
 
 	return {
 		stats,
@@ -120,7 +123,6 @@ export function createNotifier(options: NotifierOptions): Notifier {
 			chain = chain.then(async () => {
 				try {
 					const response = await post(url, alert);
-					await response.body?.cancel().catch(() => {});
 					if (response.ok) stats.sent++;
 					else {
 						stats.failed++;
@@ -128,7 +130,7 @@ export function createNotifier(options: NotifierOptions): Notifier {
 					}
 				} catch (error) {
 					stats.failed++;
-					options.log?.(`fleet webhook failed for alert ${alert.id}: ${(error as Error).name}`);
+					options.log?.(`fleet webhook failed for alert ${alert.id}: ${error instanceof UnsafeUrl ? "not a public https address" : (error as Error).name}`);
 				}
 			});
 		},
@@ -137,13 +139,11 @@ export function createNotifier(options: NotifierOptions): Notifier {
 			if (!url) return { ok: false, error: "no alert webhook is set" };
 			try {
 				const response = await post(url, alert);
-				await response.body?.cancel().catch(() => {});
 				return response.ok ? { ok: true, status: response.status } : { ok: false, status: response.status, error: `the webhook answered HTTP ${response.status}` };
-			} catch (error) {
-				// The error's code (ConnectionRefused, ECONNREFUSED, a TLS code) or name: never its message, which may hold the URL.
-				const { code, name } = error as Error & { code?: unknown };
-				const why = typeof code === "string" && /^[A-Za-z0-9_]{1,40}$/.test(code) ? code : name;
-				return { ok: false, error: `the webhook could not be reached (${why})` };
+			} catch {
+				// One answer for every failure (refused, timed out, TLS, a private address, too many redirects): the test is
+				// not a probe of what answers where.
+				return { ok: false, error: "the webhook could not be reached (it must be a public https address that answers within 5 s)" };
 			}
 		},
 		flush: () => chain,

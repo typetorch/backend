@@ -446,6 +446,11 @@ export interface MigrationOptions {
 	/** Days of day files kept here (0 = forever): older days are not imported (the nightly prune would delete them). */
 	keepDays: () => number;
 	fetch?: typeof fetch;
+	/**
+	 * Checks an operator-supplied address before a job starts (the old server's from.url, Basin stream URLs): throws when
+	 * it may not be used (a private or loopback address in production). Absent = no check.
+	 */
+	checkUrl?: (url: string) => Promise<void>;
 	clock?: () => number;
 	log?: (line: string) => void;
 	/** Rows a page (events, recordings) and rows a SQLite page. */
@@ -630,6 +635,16 @@ export class Migration {
 
 	private async start(body: StartBody): Promise<void> {
 		const plan = this.parseStart(body);
+		if (this.o.checkUrl) {
+			const urls = plan.direction === "from-backend" && plan.source.kind === "backend" ? [plan.source.url] : plan.target ? [plan.target.events, plan.target.recordings] : [];
+			for (const url of urls) {
+				try {
+					await this.o.checkUrl(url);
+				} catch (error) {
+					throw new MigrateError(`${plan.direction === "from-backend" ? "from.url" : "the stream URL"} may not be used here: ${(error as Error).message} (set TYPETORCH_MIGRATE_ALLOW_PRIVATE=1 to migrate over a private network)`, 400);
+				}
+			}
+		}
 		let rate = this.o.defaultRowsPerSecond;
 		if (body.rowsPerSecond !== undefined) {
 			if (typeof body.rowsPerSecond !== "number" || !Number.isSafeInteger(body.rowsPerSecond) || body.rowsPerSecond < 1 || body.rowsPerSecond > 10_000_000) throw new MigrateError("rowsPerSecond is 1 to 10,000,000", 400);
@@ -742,6 +757,12 @@ export class Migration {
 		this.log("migrate: paused");
 	}
 
+	/** checkUrl on every request, not only at the start: a job resumed or restarted later, or a name that resolves elsewhere by then. */
+	private readonly fetcher = (async (url: string, init?: RequestInit) => {
+		await this.o.checkUrl?.(url);
+		return (this.o.fetch ?? fetch)(url, init);
+	}) as typeof fetch;
+
 	private async resume(): Promise<void> {
 		if (this.data?.state === "needs_decision") throw new MigrateError("a page waits for a decision: resolve it (resend or skip)", 409);
 		if (!this.data || !(this.data.state === "paused" || this.data.state === "failed")) throw new MigrateError(`nothing to resume (the migration is ${this.data?.state ?? "idle"})`, 409);
@@ -790,7 +811,7 @@ export class Migration {
 		const d = this.data!;
 		this.source = undefined;
 		this.flow = undefined;
-		if (d.source.kind === "backend") this.source = new BackendSource({ url: d.source.url, token: this.token!, ...(this.o.fetch ? { fetch: this.o.fetch } : {}), sleep: this.sleep, ...(this.o.tries ? { tries: this.o.tries } : {}) });
+		if (d.source.kind === "backend") this.source = new BackendSource({ url: d.source.url, token: this.token!, fetch: this.fetcher, sleep: this.sleep, ...(this.o.tries ? { tries: this.o.tries } : {}) });
 		else if (d.source.kind === "basin") this.flow = new FromBasinFlow(this.host(), { accountId: d.source.accountId, bucket: d.source.bucket, namespace: d.source.namespace, token: this.token! });
 		else if (d.target) this.flow = new ToBasinFlow(this.host(), { events: d.target.events, recordings: d.target.recordings });
 		this.loop = this.run(id).finally(() => {
@@ -1217,7 +1238,7 @@ export class Migration {
 			},
 			target: this.target,
 			dir: join(this.o.dataDir, "migrate"),
-			fetch: this.o.fetch ?? fetch,
+			fetch: this.fetcher,
 			knobs: {
 				endpoint: k.endpoint ?? BASIN_SQL_API,
 				pageRows: Math.max(1, Math.min(10_000, k.pageRows ?? 10_000)),

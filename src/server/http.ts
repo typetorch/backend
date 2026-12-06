@@ -67,9 +67,13 @@ export function clientIp(req: Request, peer: string, trust: boolean | number | P
 	return ip;
 }
 
+/** Keys one RateLimiter tracks at most (a flood of addresses or JobIds can't grow it without bound). */
+export const RATE_LIMITER_MAX_KEYS = 100_000;
+
 /**
  * Token buckets per key: `perMinute` requests, refilled continuously. Idle keys are dropped. `perMinute` may be a function
- * (a runtime setting): it is read on every request, so a change applies to the next one.
+ * (a runtime setting): it is read on every request, so a change applies to the next one. At most `maxKeys` keys: past
+ * it the least recently used goes.
  */
 export class RateLimiter {
 	private buckets = new Map<string, { tokens: number; at: number }>();
@@ -79,6 +83,7 @@ export class RateLimiter {
 	constructor(
 		perMinute: number | (() => number),
 		private readonly clock: () => number = Date.now,
+		private readonly maxKeys = RATE_LIMITER_MAX_KEYS,
 	) {
 		this.limit = typeof perMinute === "function" ? perMinute : () => perMinute;
 	}
@@ -93,10 +98,15 @@ export class RateLimiter {
 		const now = this.clock();
 		if (++this.sweeps % 10_000 === 0) this.sweep(now);
 		const perMinute = this.limit();
-		const bucket = this.buckets.get(key) ?? { tokens: perMinute, at: now };
+		const known = this.buckets.get(key);
+		const bucket = known ?? { tokens: perMinute, at: now };
 		bucket.tokens = Math.min(perMinute, bucket.tokens + (Math.max(0, now - bucket.at) / 60_000) * perMinute);
 		bucket.at = Math.max(bucket.at, now);
+		// re-inserted: the Map's order is the recency order
+		if (known) this.buckets.delete(key);
 		this.buckets.set(key, bucket);
+		// the least recently used goes (O(1); the periodic sweep drops the idle ones)
+		if (!known && this.buckets.size > this.maxKeys) this.buckets.delete(this.buckets.keys().next().value as string);
 		if (bucket.tokens < cost) return false;
 		bucket.tokens -= cost;
 		return true;

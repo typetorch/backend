@@ -54,6 +54,7 @@
  *        with the API key)
  *   GET  /v1/access, PUT /v1/access { seq, owners } (admin token only): the owners who may sign in with Roblox
  *   POST /v1/erasure                Roblox Right to Erasure webhook (signed), or { pid | pids } with the admin token
+ *   POST /v1/notify/user/reset-rev { uid }   (owners) clear one player's intent / prefs revs (security audit 2026-12-06)
  *   GET|PUT /v1/notify/config, GET /v1/notify/status | user | recent | users, PUT /v1/notify/keys, POST /v1/notify/test | send   (owners;
  *                                   experience notifications, plans/29: the pushed config, the queue, the signing keys, sends)
  *   GET|POST /v1/admin/keys, DELETE /v1/admin/keys/<id>   named API keys (plans/31, server/keys.ts; the secret only in the POST answer)
@@ -195,6 +196,7 @@ import { IngestBusy } from "./busy.ts";
 import { MainQueue, s3Bucket, type QueueBucket, type QueueStats } from "./queue.ts";
 import { ExportApi } from "./export.ts";
 import { MigrateError, Migration, type StartBody } from "./migrate.ts";
+import { checkPublicUrl } from "./safe-fetch.ts";
 
 export interface AppOptions {
 	clock?: () => number;
@@ -203,6 +205,8 @@ export interface AppOptions {
 	manualJobs?: boolean;
 	/** The fetch for outgoing calls: Open Cloud, the alert webhook, Roblox sign-in, Roblox profiles. */
 	fetch?: typeof fetch;
+	/** Host name -> addresses for the public-address checks of operator URLs (alert webhook, migrate); default: system DNS. */
+	resolve?: (host: string) => Promise<string[]>;
 	backend?: "bun" | "node";
 	/** The server can't go on (it gave up waiting for the data folder): main.ts shuts down and exits 1. */
 	onFatal?: (error: Error) => void;
@@ -215,7 +219,7 @@ export interface AppOptions {
 	/** The map export's waits (tests pass fast ones; maps/store.ts); the animation pass uses the same. */
 	mapExport?: { sleep?: (ms: number) => Promise<void>; pollMs?: number; retryDelayMs?: number };
 	/** The migration job's knobs (tests: small pages, no waits; server/migrate.ts). */
-	migrate?: Partial<Pick<import("./migrate.ts").MigrationOptions, "pageSize" | "mergeRows" | "quietMs" | "pollMs" | "queryWaitMs" | "sleep" | "onPage" | "tries" | "basin">>;
+	migrate?: Partial<Pick<import("./migrate.ts").MigrationOptions, "pageSize" | "mergeRows" | "quietMs" | "pollMs" | "queryWaitMs" | "sleep" | "onPage" | "tries" | "basin" | "checkUrl">>;
 	/** Seconds between the event streams' keep-alive pings, which also re-check the caller (default 15; tests pass a short one). */
 	ssePingSeconds?: number;
 	/** Plans/35 C (TYPETORCH_ROLE=main): the queue bucket (default: Bun's S3Client on TYPETORCH_QUEUE_*), and how long it must fail before the alert. */
@@ -430,10 +434,11 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		clock,
 		log,
 		...(options.fetch ? { fetch: options.fetch } : {}),
+		...(options.resolve ? { resolve: options.resolve } : {}),
 	});
 	// One SQLite file for the fleet tables, pid <-> UserId and the error logs.
 	const sqlite = meterSqlite(await openSqlite(config.fleetDb), metrics);
-	const identities = await IdentityStore.open(sqlite);
+	const identities = await IdentityStore.open(sqlite, { log });
 	const errors = await ErrorStore.open(sqlite, {
 		clock,
 		keepDays: () => runtime.get("errorKeepDays"),
@@ -778,6 +783,15 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		keepDays: () => runtime.get("keepDays"),
 		...(config.basinRead ? { basinRead: config.basinRead } : {}),
 		...(options.fetch ? { fetch: options.fetch } : {}),
+		// In production, only public addresses (TYPETORCH_MIGRATE_ALLOW_PRIVATE=1 lifts it): the job sends the old server's
+		// token there and reads whatever answers. http stays loopback-only (checkSourceUrl), so it is refused here too.
+		...(config.migrateAllowPrivate
+			? {}
+			: {
+					checkUrl: async (url: string) => {
+						await checkPublicUrl(url, { ...(options.resolve ? { resolve: options.resolve } : {}) });
+					},
+				}),
 		...(options.migrate ?? {}),
 		clock,
 		log,
@@ -799,6 +813,12 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	// Never-seen error senders (JobIds) per minute, like the fleet's gate (its own count, so one can't starve the other).
 	const newErrorJobs = new NewJobLimiter(() => runtime.get("fleetNewJobsPerMinute"), clock);
 	const errorSenders = new Map<string, number>();
+	// Ingest (security audit 2026-12-06 A2.1): JobIds that sent accepted batches lately, never-seen ones per minute, and
+	// one bucket for batches without a JobId (every server shares the game key, so that bucket is the key's).
+	let dropBudgetLogAt = -Infinity;
+	const ingestSenders = new Map<string, number>();
+	const newIngestJobs = new NewJobLimiter(() => runtime.get("fleetNewJobsPerMinute"), clock);
+	const noJobLimiter = new RateLimiter(() => runtime.get("ipPerMinute"), clock);
 	const fleetLimiters = Object.fromEntries(Object.entries(FLEET_LIMITS).map(([k, n]) => [k, new RateLimiter(n, clock)])) as Record<keyof typeof FLEET_LIMITS, RateLimiter>;
 	const newFleetJobs = new NewJobLimiter(() => runtime.get("fleetNewJobsPerMinute"), clock);
 	const testAlertLimiter = new RateLimiter(TEST_ALERTS_PER_MINUTE, clock);
@@ -1038,7 +1058,23 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			throw error;
 		}
 		const job = batch.events[0]?.job ?? batch.recordings[0]?.job;
-		if (job && !jobLimiter.take(`job:${job}`)) return tooMany(jobLimiter.retryAfter(`job:${job}`));
+		if (job) {
+			// A JobId never seen (here or by the fleet) counts against the new servers a minute, so random JobIds can't each
+			// get a fresh per-server bucket.
+			const seen = ingestSenders.get(job);
+			const known = (seen !== undefined && clock() - seen < ERROR_SENDER_TTL_MS) || (fleet ? await fleet.knows(job) : false);
+			if (!known) {
+				const verdict = newIngestJobs.take(job);
+				if (verdict !== "ok") {
+					if (verdict === "flood") log(`ingest: more than ${newIngestJobs.perMinute} new JobIds this minute; refusing new ones until it ends`);
+					return json(429, { error: "rate limited: too many new JobIds this minute" }, { "retry-after": String(newIngestJobs.retryAfter()) });
+				}
+			}
+			if (!jobLimiter.take(`job:${job}`)) return tooMany(jobLimiter.retryAfter(`job:${job}`));
+			ingestSenders.delete(job);
+			ingestSenders.set(job, clock());
+			while (ingestSenders.size > ERROR_SENDERS_MAX) ingestSenders.delete(ingestSenders.keys().next().value as string);
+		} else if (!noJobLimiter.take("game-key")) return tooMany(noJobLimiter.retryAfter("game-key"));
 		// Identity rows (pid -> UserId) go to the identity table, never into the events.
 		const who = parseIdentities(isRecordLike(parsed) ? parsed.identities : undefined, clock());
 		const known = who.rows.filter((r) => !warehouse.isErased(r.pid));
@@ -1102,7 +1138,11 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		if (!errorJobLimiter.take(`job:${job}`)) return tooMany(errorJobLimiter.retryAfter(`job:${job}`));
 		rememberErrorSender(job);
 		// Drop rules: matching items end here (counted per rule), never queued or stored.
-		const { kept, dropped } = currentDropper().filter(batch.items);
+		const { kept, dropped, overBudget } = currentDropper().filter(batch.items);
+		if (overBudget && clock() - dropBudgetLogAt > 60_000) {
+			dropBudgetLogAt = clock();
+			log(`error drop rules: a batch ran out of its matching time; ${overBudget} item(s) kept unfiltered (slow /regex/ rules?)`);
+		}
 		if (dropped) batch = { ...batch, items: kept, total: kept.reduce((n, item) => n + item.count, 0) };
 		if (batch.items.length) {
 			if (errors.full) return tooMany(1);
@@ -1156,12 +1196,21 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			throw error;
 		}
 		const kinds = await errors.kindsForPreview(clock() - days * 86_400_000);
-		const matched = kinds.filter((k) => test({ message: k.template, stack: k.stack, realm: k.realm, branch: k.branch, build: k.build, fp: k.fp }));
+		// Time-boxed like ingest's matching: past 300 ms the rest isn't checked (`checked` says how many were).
+		const deadline = performance.now() + 300;
+		const matched: typeof kinds = [];
+		let checked = 0;
+		for (const k of kinds) {
+			if (performance.now() > deadline) break;
+			checked++;
+			if (test({ message: k.template, stack: k.stack, realm: k.realm, branch: k.branch, build: k.build, fp: k.fp })) matched.push(k);
+		}
 		const recent = (list: typeof kinds) => list.reduce((n, k) => n + k.recent, 0);
 		return json(200, {
 			ok: true,
 			days,
 			kinds: kinds.length,
+			...(checked < kinds.length ? { checked, truncated: true } : {}),
 			matchedKinds: matched.length,
 			matchedOccurrences: recent(matched),
 			allOccurrences: recent(kinds),
@@ -1410,6 +1459,16 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			const r = await notify.putKeys(b);
 			// Never the keys: whether a previous one came along, and since when.
 			noteAudit(req, { action: "notify.keys", ...(r.status === 200 ? { details: { previous: Boolean((b as { previous?: unknown }).previous), since: (b as { since?: unknown }).since } } : { outcome: "failed" }) });
+			return answer(r);
+		}
+		if (path === "/v1/notify/user/reset-rev") {
+			// A player's revs back to 0 (a forged far-future rev held their notifications back). Counts only in the audit.
+			if (method !== "POST") return json(405, { error: "POST only" });
+			if (!notifyAdminLimiter.take("admin")) return tooMany(notifyAdminLimiter.retryAfter("admin"));
+			const b = await body(SMALL_BODY_MAX);
+			if (b instanceof Response) return b;
+			const r = await notify.resetRevs(b);
+			noteAudit(req, { action: "notify.user.reset-rev", details: { status: r.status, ...(r.status === 200 ? { intents: r.body.intents, prefs: r.body.prefs } : {}) } });
 			return answer(r);
 		}
 		if (path === "/v1/notify/test" || path === "/v1/notify/send") {
@@ -2081,6 +2140,26 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		return json(200, { rows: rows.map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v instanceof Date ? v.toISOString().slice(0, 10) : v]))) });
 	}
 
+	// Bundle scans for erasures, one at a time (each reads every stored bundle).
+	let bundleErasure: Promise<void> = Promise.resolve();
+	/**
+	 * What an erasure removes by UserId, whether or not a pid is known: the notification rows, the cached Roblox profile,
+	 * and (in the background) the debug bundles that mention the UserId. Backups are not rewritten: they age out
+	 * (backupKeepDays).
+	 */
+	async function eraseUserKeyed(userId: number): Promise<void> {
+		await notify.eraseUser(userId);
+		robloxProfiles.forget(userId);
+		const f = fleet;
+		if (f)
+			bundleErasure = bundleErasure
+				.then(() => f.eraseUserBundles(userId))
+				.then((n) => {
+					if (n) log(`erasure: deleted ${n} debug bundle(s) that named the player`);
+				})
+				.catch((e) => log(`erasure: the debug bundle scan failed (${(e as Error).message.slice(0, 160)})`));
+	}
+
 	/** POST /v1/erasure: the Roblox webhook (signed), or the admin token / an admin session erasing by pid. */
 	async function erasure(req: Request, ip: string): Promise<Response> {
 		if (!config.parts.has("analytics")) return analyticsOff();
@@ -2108,7 +2187,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			if (!pids.length) return json(400, { error: "give pid or pids" });
 			const { liveRows } = await w.erase(pids);
 			// Their notification rows (by UserId) before the link between the pids and the UserId goes.
-			for (const uid of new Set((await identities.uids(pids)).values())) await notify.eraseUser(uid);
+			for (const uid of new Set((await identities.uids(pids)).values())) await eraseUserKeyed(uid);
 			await identities.deletePids(pids);
 			await errors.erasePids(pids);
 			void w.rewriteErased().catch((e) => log(`erasure rewrite failed: ${(e as Error).message}`));
@@ -2138,6 +2217,8 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		if (!request.userId) return json(400, { error: "no UserId in the payload" });
 		// UserId -> pids: the identity table first, then the DataStore link (which also deletes it when configured).
 		const pids = (await identities.byUid(request.userId)).map((i) => i.pid);
+		// What is keyed by the UserId goes now, in every outcome below (pending, no pid, a failed lookup Roblox retries).
+		await eraseUserKeyed(request.userId);
 		if (config.openCloudKey && config.universeId) {
 			try {
 				const linked = await lookupPid({ apiKey: config.openCloudKey, universeId: config.universeId, deleteLink: config.erasureDeleteLink, ...(options.fetch ? { fetch: options.fetch } : {}) }, request.userId);
@@ -2160,7 +2241,6 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			return json(200, { ok: true, erased: 0 });
 		}
 		const { liveRows } = await w.erase(pids);
-		await notify.eraseUser(request.userId);
 		// The rows first, then the link between the UserId and its pids.
 		await identities.deleteUid(request.userId);
 		await identities.deletePids(pids);

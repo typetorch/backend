@@ -1509,6 +1509,34 @@ export class FleetService {
 		return { id: p.id, duplicate: false };
 	}
 
+	/**
+	 * An erasure: deletes every debug bundle whose body holds this UserId as a whole number (its players and playerLogs
+	 * sections are opaque, so the bundle goes rather than a guess at scrubbing it). Pages of 20, a macrotask between
+	 * them. Returns the bundles deleted.
+	 */
+	async eraseUserBundles(userId: number): Promise<number> {
+		if (!Number.isSafeInteger(userId) || userId <= 0) return 0;
+		const needle = new RegExp(`(?<![0-9])${userId}(?![0-9])`);
+		let after = "";
+		let deleted = 0;
+		for (;;) {
+			const rows = await this.db.all<{ id: string; body: Uint8Array }>("SELECT id, body FROM bundles WHERE id > ? ORDER BY id LIMIT 20", [after]);
+			if (!rows.length) break;
+			for (const row of rows) {
+				after = row.id;
+				let text: string;
+				try {
+					text = await gunzip(row.body);
+				} catch {
+					continue;
+				}
+				if (needle.test(text)) deleted += (await this.db.run("DELETE FROM bundles WHERE id = ?", [row.id])).changes;
+			}
+			await new Promise((done) => setTimeout(done, 0));
+		}
+		return deleted;
+	}
+
 	/** A JobId's debug bundles, newest first (summaries only). */
 	async bundles(job: string): Promise<BundleSummary[]> {
 		return (await this.db.all<BundleRow>(`SELECT ${BUNDLE_COLUMNS} FROM bundles WHERE job = ? ORDER BY at DESC, received DESC LIMIT ?`, [job, BUNDLES_PER_JOB * 2])).map(bundleOf);

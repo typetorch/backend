@@ -15,7 +15,7 @@ import { Durable } from "../store/durable.ts";
 import { CUSTOM_KIND, ConfigError, PARAM_NAME, TEMPLATE, placeholders, validateConfig, type KindConfig, type NotifyConfig } from "./config.ts";
 import { DAY_MS, HOUR_MS, Planner, dayFreeAt, type DayClock } from "./planner.ts";
 import { MUTE_MS, requestBody, Sender } from "./sender.ts";
-import { DUE_SET, NotifyStore, PENDING_MAX, PREFS_OFF_MAX, SECONDS_BELOW, isOnline, type IntentOp, type OptinCounts, type OptinCursor, type OptinState, type OutRow, type SendRow } from "./store.ts";
+import { DUE_SET, NotifyStore, PENDING_MAX, PREFS_OFF_MAX, REV_AHEAD_MS, SECONDS_BELOW, isOnline, type IntentOp, type OptinCounts, type OptinCursor, type OptinState, type OutRow, type SendRow } from "./store.ts";
 import { DATA_MAX_BYTES, KIND_PATTERN, NID_PATTERN, NotifyKeyStore, newNid, parseKeys, tokenLength, type NotifyKeys } from "./token.ts";
 
 export const INTENTS_BODY_MAX = 256 * 1024;
@@ -35,6 +35,8 @@ export type Reply = { status: number; body: Record<string, unknown> };
 const reply = (status: number, body: Record<string, unknown>): Reply => ({ status, body });
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const uidOk = (u: unknown): u is number => typeof u === "number" && Number.isSafeInteger(u) && u > 0;
+/** A rev: a positive integer no further ahead of the clock than REV_AHEAD_MS (store.ts). */
+const revOk = (rev: unknown, now: number): rev is number => typeof rev === "number" && Number.isSafeInteger(rev) && rev > 0 && rev <= now + REV_AHEAD_MS;
 const secondsOk = (t: unknown): t is number => typeof t === "number" && Number.isSafeInteger(t) && t > 0 && t < 1e11;
 
 /** The switches app.ts reads from the runtime settings (`notify.*`). */
@@ -293,6 +295,13 @@ export class NotifyService {
 
 	async eraseUser(userId: number): Promise<number> {
 		return this.store.eraseUser(userId);
+	}
+
+	/** An owner clears a player's revs (store.resetRevs). */
+	async resetRevs(body: unknown): Promise<Reply> {
+		if (!isRecord(body) || !uidOk(body.uid)) return reply(400, { error: "send { uid }" });
+		const r = await this.store.resetRevs(body.uid);
+		return reply(200, { ok: true, ...r });
 	}
 
 	async close(): Promise<void> {
@@ -670,7 +679,7 @@ function parseItem(raw: unknown, config: NotifyConfig | undefined, now: number, 
 		if (raw.off.some((k) => typeof k !== "string" || !KIND_PATTERN.test(k))) return "bad_kind";
 		const off = [...new Set(raw.off as string[])].sort();
 		if (off.length > PREFS_OFF_MAX) return "too_many";
-		if (typeof raw.rev !== "number" || !Number.isSafeInteger(raw.rev) || raw.rev <= 0) return "bad_rev";
+		if (!revOk(raw.rev, now)) return "bad_rev";
 		ops.push({ op: "prefs", u: raw.u, off, rev: raw.rev });
 		return undefined;
 	}
@@ -680,7 +689,7 @@ function parseItem(raw: unknown, config: NotifyConfig | undefined, now: number, 
 	const kind = config?.kinds[raw.k];
 	if (!kind) return "unknown_kind";
 	if (raw.key !== undefined && (typeof raw.key !== "string" || raw.key.length > KEY_MAX || /[\0-\x1f]/.test(raw.key))) return "bad_key";
-	if (typeof raw.rev !== "number" || !Number.isSafeInteger(raw.rev) || raw.rev <= 0) return "bad_rev";
+	if (!revOk(raw.rev, now)) return "bad_rev";
 	if (raw.op === "drop") {
 		if (raw.why !== undefined && (typeof raw.why !== "string" || raw.why.length > 64)) return "bad_why";
 		ops.push({ op: "drop", u: raw.u, k: raw.k, key: typeof raw.key === "string" ? raw.key : null, why: typeof raw.why === "string" ? raw.why : null, rev: raw.rev });
