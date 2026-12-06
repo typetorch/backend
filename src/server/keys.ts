@@ -217,7 +217,7 @@ export class KeyStore {
 export function scopeOf(method: string, path: string): Scope {
 	if (method === "POST" && (path === "/v1/ingest" || path === "/v1/errors" || path === "/v1/identity")) return "ingest:write";
 	if (method === "POST" && /^\/v1\/notify\/(intents|opened|played)$/.test(path)) return "ingest:write";
-	if (/^\/v1\/fleet\/(heartbeat|report|alert|closing|deploy|bundle|mark|results)$/.test(path) && method === "POST") return "ingest:write";
+	if (/^\/v1\/fleet\/(heartbeat|report|alert|closing|deploy|bundle|mark|results|audit)$/.test(path) && method === "POST") return "ingest:write";
 	if (path === "/v1/fleet/commands" && method === "GET") return "ingest:write";
 	if (path === "/v1/identity/resolve" && method === "GET") return "identity:resolve";
 	if (/^\/v1\/players\/by-uid\/[^/]+\/(events|summary)$/.test(path) && method === "GET") return "players:read";
