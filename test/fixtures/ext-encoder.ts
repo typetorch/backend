@@ -42,6 +42,8 @@ export interface UiFieldsIn {
 	group?: [number, number, number, number];
 	/** Bit 15 second mask, bit 1. */
 	textScale?: number;
+	/** A string id: the instance's Name (second-mask bit 2). */
+	name?: number;
 	/** Bit 15 second mask bits this decoder doesn't know, with their bytes (a newer recorder). */
 	moreUnknown?: { bits: number; bytes: number[] };
 }
@@ -156,12 +158,13 @@ function uiFields(b: Bytes, f: UiFieldsIn): number {
 		for (const [time, transparency] of f.gradientAlpha.keys) b.u8(unitByte(time)).u8(unitByte(transparency));
 		b.i16(Math.round(f.gradientAlpha.offset[0] * 1000)).i16(Math.round(f.gradientAlpha.offset[1] * 1000));
 	}
-	if (f.group || f.textScale !== undefined || f.moreUnknown) {
+	if (f.group || f.textScale !== undefined || f.name !== undefined || f.moreUnknown) {
 		set(15);
-		const more = (f.group ? 1 : 0) | (f.textScale !== undefined ? 2 : 0) | (f.moreUnknown?.bits ?? 0);
+		const more = (f.group ? 1 : 0) | (f.textScale !== undefined ? 2 : 0) | (f.name !== undefined ? 4 : 0) | (f.moreUnknown?.bits ?? 0);
 		b.u16(more);
 		if (f.group) b.u8(unitByte(f.group[0])).u8(f.group[1]).u8(f.group[2]).u8(f.group[3]);
 		if (f.textScale !== undefined) b.u16(Math.round(f.textScale * 1000));
+		if (f.name !== undefined) b.u16(f.name);
 		if (f.moreUnknown) b.raw(f.moreUnknown.bytes);
 	}
 	return mask;

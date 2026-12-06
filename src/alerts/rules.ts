@@ -43,7 +43,7 @@ export interface RuleDef {
 	params: readonly ParamDef[];
 }
 
-export const RULE_IDS = ["errorSpike", "errorNewAfterDeploy", "ccuDrop", "ccuMilestone", "fleetSilent", "ingestStopped", "backendLatency", "backendMemory", "backendLoopLag", "backend5xx", "diskLow", "diskGrowth"] as const;
+export const RULE_IDS = ["errorSpike", "errorNewAfterDeploy", "ccuDrop", "ccuMilestone", "fleetSilent", "ingestStopped", "backendLatency", "backendMemory", "backendLoopLag", "backend5xx", "diskLow", "diskGrowth", "uiRegression"] as const;
 export type RuleId = (typeof RULE_IDS)[number];
 
 const p = (key: string, env: string, label: string, unit: string, min: number, max: number, def: number, zero?: string): ParamDef => ({ key, env, label, unit, min, max, default: def, ...(zero ? { zero } : {}) });
@@ -198,6 +198,24 @@ export const RULES: readonly RuleDef[] = [
 		on: true,
 		needs: [],
 		params: [p("days", "DAYS", "Full within", "days", 1, 365, 7)],
+	},
+	{
+		id: "uiRegression",
+		code: "backend_ui_regression",
+		env: "UI_REGRESSION",
+		group: "players",
+		label: "UI regression after a deploy",
+		help: "The latest deploy's build shows a UI problem the build before it didn't (the UI lint of extended recordings: UI over the crosshair, text off screen, tiny text or buttons on phones...) in at least the share of its recorded sessions. Checked every few minutes for the hours after a deploy. Also sent as a push to the mobile apps that turned alerts on.",
+		level: "warning",
+		on: true,
+		needs: ["fleet", "analytics"],
+		params: [
+			p("minSessions", "MIN_SESSIONS", "Sessions linted at least", "sessions", 1, 25, 3),
+			p("sharePercent", "SHARE_PERCENT", "In at least", "% of them", 1, 100, 30),
+			p("hours", "HOURS", "Watch for", "h after a deploy", 1, 168, 24),
+			p("everyMinutes", "EVERY_MINUTES", "Check every", "min", 5, 240, 20),
+			p("lowToo", "LOW_TOO", "Low severity too", "1 = yes", 0, 1, 0, "no"),
+		],
 	},
 ];
 

@@ -650,6 +650,8 @@ export interface ExtUiFields {
 	group?: { transparency: number; color: string };
 	/** A text node's UIScale product (framework 0.7.3; 1 when missing). textStyle.size already includes it. */
 	textScale?: number;
+	/** The instance's Name (framework 0.7.6); none when it is the class name. */
+	name?: string;
 }
 
 /** UI classes (tt-ext-1): 0 ScreenGui, 1 Frame, 2 TextLabel, 3 TextButton, 4 TextBox, 5 ImageLabel, 6 ImageButton, 7 ScrollingFrame, 8 ViewportFrame, 9 CanvasGroup, 10 VideoFrame. */

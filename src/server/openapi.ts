@@ -270,8 +270,8 @@ const ROUTES: Route[] = [
 		tag: "auth",
 		roles: ["mobile"],
 		summary: "Register this phone for push (one registration per mobile app token; a second call replaces it)",
-		description: "`{ ok, milestones }`. Logout, revoke, revoke all and expiry remove it; a refresh moves it to the new token. The push token is never returned.",
-		body: obj({ token: str("ExponentPushToken[...]"), milestones: { type: "boolean", description: "CCU milestone pushes on or off" } }, ["token", "milestones"]),
+		description: "`{ ok, milestones, alerts }`. Logout, revoke, revoke all and expiry remove it; a refresh moves it to the new token. The push token is never returned.",
+		body: obj({ token: str("ExponentPushToken[...]"), milestones: { type: "boolean", description: "CCU milestone pushes on or off" }, alerts: { type: "boolean", description: "alert pushes (UI regressions after a deploy) on or off; default off" } }, ["token", "milestones"]),
 	},
 	{ method: "delete", path: "/v1/mobile/push", tag: "auth", roles: ["mobile"], summary: "Remove this mobile app token's push registration" },
 	{
@@ -437,6 +437,93 @@ const ROUTES: Route[] = [
 		params: [p("name", "the query", { type: "string", enum: QUERY_NAMES })],
 		body: obj({ filters: obj(), options: obj() }),
 	},
+	// Replays for agents (src/server/agent-replays.ts) -------------------------------------------------------------------
+	...(() => {
+		const sid = p("sid", "the session id (recording-sessions lists them; `extended: true` ones have the UI)");
+		const range = [q("days", "how far back to look for the session (default 30)", int()), q("from", `instead of days: ${TIME}`), q("to", TIME)];
+		const t = q("t", 'the moment: ms after the recording\'s start, "12.5s" or "m:ss"');
+		const routes: Route[] = [
+			{
+				method: "get",
+				path: "/v1/recordings/{sid}/frame.png",
+				tag: "analytics",
+				roles: ["admin", "web"],
+				summary: "The recorded screen of an extended session at a moment, drawn on the server: the UI (stand-in font, images from the image store), the screen centre, taps. No 3D world. 409 without an extended recording",
+				params: [sid, t, q("labels", "1: number each node", str()), q("highlight", "node i's to outline, comma-separated"), q("w", "width cap 160-1920 (960)", int()), ...range],
+				ok: { status: 200, description: "the frame", contentType: "image/png" },
+			},
+			{
+				method: "get",
+				path: "/v1/recordings/{sid}/sheet.png",
+				tag: "analytics",
+				roles: ["admin", "web"],
+				summary: "A contact sheet of an extended session: up to `frames` (24, max 48) small frames, every `every` ms between `from_t` and `to_t`",
+				params: [sid, q("every", "ms between frames"), q("from_t", "start moment"), q("to_t", "end moment"), q("frames", "at most (24)", int()), q("cols", "across (4)", int()), q("w", "each frame's width (320)", int()), ...range],
+				ok: { status: 200, description: "the sheet", contentType: "image/png" },
+			},
+			{ method: "get", path: "/v1/recordings/{sid}/ui", tag: "analytics", roles: ["admin", "web"], summary: "The visible UI nodes at a moment: i, class path, box (full-screen px), text, text px, image, background", params: [sid, t, ...range] },
+			{
+				method: "get",
+				path: "/v1/recordings/{sid}/ui-lint",
+				tag: "analytics",
+				roles: ["admin", "web"],
+				summary: "The UI lint of one extended session: center-occluded, offscreen, small-text, small-touch-target, text-overlap, text-overflow; each issue with its node, screen time and a moment to render",
+				params: [sid, ...range],
+			},
+			{ method: "get", path: "/v1/recordings/{sid}/summary", tag: "analytics", roles: ["admin", "web"], summary: "One recorded session in a page: device, viewports, maps, a timeline of inputs and events, fps, AFK, the lint's counts", params: [sid, ...range] },
+			{
+				method: "get",
+				path: "/v1/recordings/ui-lint",
+				tag: "analytics",
+				roles: ["admin", "web"],
+				summary: "The UI lint over the latest extended sessions, grouped by rule, node path and text (sessions, devices, an example)",
+				params: [q("dev", "one device", { type: "string", enum: ["desktop", "phone", "tablet", "console", "vr", "unknown"] }), q("art", "one build"), q("limit", "sessions to lint (10, max 25)", int()), ...range],
+			},
+			{
+				method: "get",
+				path: "/v1/recordings/ui-lint/diff",
+				tag: "analytics",
+				roles: ["admin", "web"],
+				summary: "UI problems one build has and another doesn't (and the ones it fixed): { newIssues, fixed, persisting }",
+				params: [q("art", "the new build (artifact id)"), q("base", "the build to compare with (default: the deploy before art on its branch)"), q("baseDays", "days back for the base build's sessions (14)", int()), q("dev", "one device"), q("limit", "sessions per build (10, max 25)", int()), ...range],
+			},
+			{
+				method: "get",
+				path: "/v1/recordings/build-report",
+				tag: "analytics",
+				roles: ["admin", "web"],
+				summary: "After a deploy: the build's recorded sessions, its UI lint against the previous build and a verdict (the MCP tool also adds the errors and alerts, read as the caller)",
+				params: [q("seq", "a deploy #seq", int()), q("art", "a build"), q("branch", "the latest deploy on this branch"), q("base", "compare with this build"), q("dev", "one device")],
+			},
+			{
+				method: "get",
+				path: "/v1/recordings/last-screens",
+				tag: "analytics",
+				roles: ["admin", "web"],
+				summary: "The newest extended sessions whose player left: each one's end moment and last inputs (last-screens.png draws them)",
+				params: [q("dev", "one device"), q("art", "one build"), q("limit", "sessions (12, max 24)", int()), q("days", "default 7", int())],
+			},
+			{
+				method: "get",
+				path: "/v1/recordings/last-screens.png",
+				tag: "analytics",
+				roles: ["admin", "web"],
+				summary: "What players saw 1 s before they quit, one frame per session, as a contact sheet",
+				params: [q("dev", "one device"), q("art", "one build"), q("limit", "sessions (12, max 24)", int()), q("cols", "across (3)", int()), q("w", "each frame's width (320)", int()), q("days", "default 7", int())],
+				ok: { status: 200, description: "the sheet", contentType: "image/png" },
+			},
+			{
+				method: "post",
+				path: "/v1/mcp",
+				tag: "analytics",
+				roles: ["admin", "web"],
+				summary: "MCP server (Streamable HTTP, JSON answers, no SSE): recordings (list_recordings, replay_summary, render_frame, contact_sheet, ui_tree, ui_lint, ui_lint_recent, ui_lint_diff, last_screens), deploys (build_report, deploys, deploy), the game (error_logs, error_detail, live_servers, alerts, experiments), analytics (list_queries, run_query). Read-only",
+				description: "JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`, `ping`); a notification answers 202; batches of at most 20. Point an MCP client at `<backend>/v1/mcp` with `Authorization: Bearer <token>`. The tools that read other routes (errors, servers, deploys, alerts, experiments) run them as the caller: the same role rules apply (the web role gets no server addresses).",
+				body: obj({ jsonrpc: str(), id: { type: ["string", "integer"] }, method: str(), params: obj() }, ["jsonrpc", "method"]),
+			},
+		];
+		return routes;
+	})(),
 	{
 		method: "get",
 		path: "/v1/rollups/{kind}",
@@ -1024,6 +1111,7 @@ Key facts for agents:
 - Credentials are Bearer headers: the game API key writes only (game servers), the admin token reads and manages everything, the lookup token reaches \`GET /v1/identity/resolve\` only. An agent that only needs pid <-> UserId should get the lookup token, never the admin token.
 - Never handle or ask for these secrets in chat; the operator sets them. Ask the operator to run any request that changes the server (settings, access, erasure, remote debug commands).
 - For analytics, \`GET /v1/queries\` lists the logical queries and \`POST /v1/query/<name>\` runs one (\`{ filters, options }\`); \`POST /v1/sql\` runs one read-only SELECT.
+- MCP: \`POST ${base}/v1/mcp\` is an MCP server (Streamable HTTP, Bearer auth, read-only) with the recorded sessions as tools: \`render_frame\` and \`contact_sheet\` return images of what the player's screen showed (the recorded UI, no 3D world), \`ui_lint\` / \`ui_lint_recent\` / \`ui_lint_diff\` find layout problems (UI over the crosshair, off-screen text, small tap targets on phones), \`last_screens\` shows what quitters last saw, \`build_report\` is the post-deploy check (new UI problems against the previous build, new errors, alerts), plus \`error_logs\`, \`live_servers\`, \`deploys\`, \`alerts\`, \`experiments\`, \`replay_summary\` and \`run_query\`; tools act with the caller's own role. The same as plain routes: \`GET /v1/recordings/<sid>/frame.png?t=12.5s\`, \`sheet.png\`, \`ui\`, \`ui-lint\`, \`summary\`, and \`GET /v1/recordings/ui-lint\`.
 - Privacy: the pid <-> UserId link joins a player's play history to their Roblox account. Don't paste resolved UserIds next to play history into chats, tickets or third-party tools.
 
 ## This server

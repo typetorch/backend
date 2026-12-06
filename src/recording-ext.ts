@@ -75,6 +75,8 @@ export const UI_MORE_BITS = {
 	group: 0,
 	/** The product of the UIScales on a text node and its GuiObject ancestors. */
 	textScale: 1,
+	/** Instance.Name as a string id (framework 0.7.6; game-authored names, player names left out by the recorder). */
+	name: 2,
 } as const;
 
 export const UI_CLASSES = ["ScreenGui", "Frame", "TextLabel", "TextButton", "TextBox", "ImageLabel", "ImageButton", "ScrollingFrame", "ViewportFrame", "CanvasGroup", "VideoFrame"] as const;
@@ -165,6 +167,8 @@ export interface ExtUiFields {
 	group?: { transparency: number; color: string };
 	/** A text node's UIScale product (framework 0.7.3; 1 when missing). textStyle.size already includes it. */
 	textScale?: number;
+	/** The instance's Name (framework 0.7.6): readable paths ("HUD/Crosshair"); none when it is the class name. */
+	name?: string;
 }
 
 export interface ExtUiNode {
@@ -201,7 +205,8 @@ export interface ExtTimeline {
 // Raw records (one chunk, string ids unresolved) -------------------------------------------------------------------------
 
 /** A UI field set as on the wire: strings still as ids, parent as a wire id. */
-export interface RawUiFields extends Omit<ExtUiFields, "text" | "textStyle" | "image" | "parent"> {
+export interface RawUiFields extends Omit<ExtUiFields, "text" | "textStyle" | "image" | "parent" | "name"> {
+	name?: number;
 	text?: number;
 	textStyle?: Omit<NonNullable<ExtUiFields["textStyle"]>, "family"> & { family: number };
 	image?: number;
@@ -368,6 +373,7 @@ function readUiFields(p: Payload, mask: number): RawUiFields {
 			f.group = { transparency, color: p.rgb() };
 		}
 		if (more & (1 << UI_MORE_BITS.textScale)) f.textScale = p.u16() / 1000;
+		if (more & (1 << UI_MORE_BITS.name)) f.name = p.u16();
 	}
 	// higher second-mask bits: fields this decoder doesn't know; they come last, the record's length skips them
 	return f;
@@ -681,11 +687,15 @@ class TimelineBuilder {
 	}
 
 	private uiFields(raw: RawUiFields): ExtUiFields {
-		const { text, textStyle, image, parent, ...rest } = raw;
+		const { text, textStyle, image, parent, name, ...rest } = raw;
 		const f: ExtUiFields = { ...rest };
 		if (text !== undefined) f.text = this.str(text);
 		if (textStyle) f.textStyle = { ...textStyle, family: this.str(textStyle.family) };
 		if (image !== undefined) f.image = this.str(image);
+		if (name !== undefined && name !== 65535) {
+			const n = this.str(name);
+			if (n) f.name = n;
+		}
 		if (parent !== undefined) f.parent = parent === NO_PARENT ? null : (this.uiByWire.get(parent)?.i ?? null);
 		return f;
 	}
