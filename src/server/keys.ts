@@ -28,6 +28,9 @@
  * with the lookup role. Its `hash` is SHA-256 of the value, like a `ttk_` key's. A value whose hash is already in the
  * table, active or revoked, is never saved again, so revoking such a key locks its value out even while it is still
  * set in the environment. A bearer that is not `ttk_<id>_...` is looked up by its hash among these keys (constant time).
+ * Changing an env token rotates it, as it did before API keys: at start, an active key saved from an earlier value of the
+ * same variable (admin; fleet with its previous; lookup) is revoked once that variable holds another value. Unsetting a
+ * variable revokes nothing (its key stays until revoked in the explorer).
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { FleetDb } from "../fleet/db.ts";
@@ -175,8 +178,13 @@ export class KeyStore {
 		if (!columns.includes("access_expires_at")) await db.exec("ALTER TABLE api_keys ADD COLUMN access_expires_at INTEGER");
 		// Keys saved from the environment (nullable: an older build's INSERT still works).
 		if (!columns.includes("origin")) await db.exec("ALTER TABLE api_keys ADD COLUMN origin TEXT");
-		// One row per value: two processes of a rolling deploy saving the same env token make one key.
-		await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS api_keys_hash ON api_keys (hash)");
+		// One row per value: two processes of a rolling deploy saving the same env token make one key. (A table with equal
+		// hashes already, which real keys never have, keeps a plain index.)
+		try {
+			await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS api_keys_hash ON api_keys (hash)");
+		} catch {
+			await db.exec("CREATE INDEX IF NOT EXISTS api_keys_hash_plain ON api_keys (hash)");
+		}
 		// Rows an older build wrote (or an unreleased build of this branch, which named roles "groups"): their roles from
 		// that column or the plans/31 role, their expiry from expires_at. Idempotent: only rows with no roles yet.
 		const fromGroups = columns.includes("groups") ? "groups" : "NULL";
@@ -312,8 +320,8 @@ export class KeyStore {
 	 * alone: a revoked one stays revoked. Not bound by KEYS_MAX (a recovery admin key always gets in). Returns what
 	 * happened to each, by key id only (never a value).
 	 */
-	async importEnv(values: readonly { origin: EnvOrigin; value: string }[]): Promise<{ origin: EnvOrigin; id: string; state: "saved" | "active" | "revoked" }[]> {
-		const out: { origin: EnvOrigin; id: string; state: "saved" | "active" | "revoked" }[] = [];
+	async importEnv(values: readonly { origin: EnvOrigin; value: string }[]): Promise<{ origin: EnvOrigin; id: string; state: "saved" | "active" | "revoked" | "rotated" }[]> {
+		const out: { origin: EnvOrigin; id: string; state: "saved" | "active" | "revoked" | "rotated" }[] = [];
 		for (const { origin, value } of values) {
 			if (!value) continue;
 			const hash = sha256(value);
@@ -342,6 +350,17 @@ export class KeyStore {
 			}
 		}
 		if (out.some((o) => o.state !== "saved")) await this.reload();
+		// Rotation: an earlier value of a variable that now holds another one is revoked.
+		const groups: EnvOrigin[][] = [["env:admin"], ["env:fleet", "env:fleet-previous"], ["env:lookup"]];
+		for (const group of groups) {
+			const current = values.filter((v) => v.value && group.includes(v.origin)).map((v) => sha256(v.value));
+			if (!current.length) continue;
+			for (const r of this.rows.values()) {
+				if (r.revoked_at !== null || !isOrigin(r.origin) || !group.includes(r.origin) || current.includes(r.hash)) continue;
+				await this.revoke(r.id);
+				out.push({ origin: r.origin, id: r.id, state: "rotated" });
+			}
+		}
 		return out;
 	}
 

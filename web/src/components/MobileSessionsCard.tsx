@@ -1,7 +1,7 @@
 /**
  * The Settings page's "Mobile app sessions": the TypeTorch app's tokens on this backend (device, who, role, made, last
- * used, expires) with a Revoke button each, and "Revoke all" (after a confirmation) that signs every phone out: rotating
- * the admin token ends only the tokens made with it, not the Roblox users'. The backend never sends a token back: only
+ * used, expires) with a Revoke button each, and "Revoke all" (after a confirmation) that signs every phone out: revoking
+ * an API key ends only the tokens made with it, not the Roblox users'. The backend never sends a token back: only
  * its id and what it is for. A session with access:manage sees every token; revoking one signs that phone out at its next
  * request. The table mounts once the list is there, and again when it empties or fills (DataTable's hooks don't survive
  * a switch between rows and its empty state).
@@ -21,7 +21,7 @@ export const MOBILE_TOKENS_KEY = ["mobile-tokens"] as const;
 
 /** Who a token belongs to, for the list. */
 export function tokenUser(t: MobileTokenView): string {
-	if (t.user.kind === "token") return "Admin token";
+	if (t.user.kind === "key") return `API key ${t.user.name}`;
 	return `${t.user.name} (${t.user.userId})${t.user.login === "typetorch.dev" ? " via typetorch.dev" : ""}`;
 }
 
@@ -90,7 +90,7 @@ function ConfirmRevokeAll({ count, busy, onConfirm, onCancel }: { count: number;
 				Revoke all {count} mobile app {count === 1 ? "session" : "sessions"}?
 			</p>
 			<p id={text} className="text-sm text-muted-foreground">
-				Every phone signed in to this backend with the TypeTorch app signs out at once, yours included, and has to sign in again. Rotating the admin token doesn't do this for Roblox sign-ins.
+				Every phone signed in to this backend with the TypeTorch app signs out at once, yours included, and has to sign in again. Revoking an API key doesn't do this for Roblox sign-ins.
 			</p>
 			<div className="flex flex-wrap justify-end gap-2">
 				<Button type="button" variant="ghost" size="sm" onClick={onCancel} disabled={busy}>
@@ -157,7 +157,7 @@ export function MobileSessionsCard() {
 						defaultSort={[{ id: "created", desc: true }]}
 						urlSync={false}
 						rowMenu={false}
-						empty={<EmptyState>No phone is signed in. The TypeTorch app signs in with Roblox in the phone's browser, or with the admin token once.</EmptyState>}
+						empty={<EmptyState>No phone is signed in. The TypeTorch app signs in with Roblox in the phone's browser, or with an API key.</EmptyState>}
 					/>
 				) : list.isPending ? (
 					<p className="text-sm text-muted-foreground">Loading</p>

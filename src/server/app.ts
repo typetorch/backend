@@ -740,6 +740,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			const env = ENV_KEYS[r.origin].env;
 			if (r.state === "saved") log(`access: ${env} saved as API key ${r.id} (${ENV_KEYS[r.origin].name})`);
 			else if (r.state === "revoked") log(`warning: ${env} is API key ${r.id}, which was revoked: that value no longer works. Set a new random value and restart to make a new key (or remove it)`);
+			else if (r.state === "rotated") log(`access: API key ${r.id} (${ENV_KEYS[r.origin].name}) revoked: ${env} holds another value now`);
 		}
 		const adminId = config.adminToken ? keys.idOfValue(config.adminToken) : undefined;
 		const adminKey = adminId ? keys.byId(adminId) : undefined;
@@ -2351,7 +2352,8 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 				permissions,
 				roles: [...principal.roles],
 				...(user ? { user } : {}),
-				...(key ? { key: { id: key.id, name: key.name, role: stored?.role ?? role, roles: [...key.roles], builtIn: key.builtIn }, scopes: permissions } : {}),
+				// `origin`: the env token this key was saved from (TYPETORCH_ADMIN_TOKEN = env:admin, ...); `builtIn` (deprecated) is true then.
+				...(key ? { key: { id: key.id, name: key.name, role: stored?.role ?? role, roles: [...key.roles], builtIn: key.builtIn, ...(key.origin ? { origin: key.origin } : {}) }, scopes: permissions } : {}),
 				...(principal.role === "lookup" && permissions.length === 1 && permissions[0] === "identity:resolve" ? { routes: ["GET /v1/identity/resolve"] } : {}),
 				...(ref ? { mobile: { id: ref.id, expiresAt: new Date(ref.expires).toISOString() } } : {}),
 				service: "typetorch-backend",
@@ -3196,7 +3198,8 @@ ${goesTo}
 	 * the admin role, added once with POST /v1/admin/users; the body is not read. GET /v1/access keeps returning the last
 	 * list the CLI sent.
 	 */
-	function putAccess(): Response {
+	function putAccess(req: Request): Response {
+		noteAudit(req, { action: "access.owners", details: { ignored: true } });
 		return json(200, { ok: true, ignored: true, message: "the owner sync was removed: owners are users with the admin role (POST /v1/admin/users)" });
 	}
 
@@ -4391,7 +4394,7 @@ ${goesTo}
 				if (method !== "GET" && method !== "PUT") return json(405, { error: "GET or PUT only" });
 				const admin = manage("access:manage");
 				if (admin instanceof Response) return admin;
-				return method === "GET" ? json(200, access.get()) : putAccess();
+				return method === "GET" ? json(200, access.get()) : putAccess(req);
 			}
 			// Live events: every reader sees them and their reports; owners schedule and cancel (`manage`, audited).
 			if (path === "/v1/live-events" || path.startsWith("/v1/live-events/")) return liveEventsRoute(req, path, url, () => manage("experiments:write"));

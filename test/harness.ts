@@ -54,3 +54,33 @@ export const post = (token: string | undefined, body: unknown): RequestInit => (
 export const cookieOf = (res: Response): string | undefined => res.headers.getSetCookie().find((c) => c.startsWith("tt_session="))?.split(";")[0];
 export const asJson = async (res: Response) => (await res.json()) as Record<string, any>;
 
+
+/**
+ * Makes exactly these UserIds the owners (users with the admin role), as the removed owner sync (PUT /v1/access) did:
+ * new ones get the admin role, ones dropped from the last list lose it (and are removed when nothing is left). Goes
+ * through the users API with the admin token. Returns the last answer's status (200 when every call worked).
+ */
+const lastOwners = new WeakMap<Harness, number[]>();
+export async function setOwners(h: Harness, owners: number[], token = ADMIN): Promise<number> {
+	const headers = { "content-type": "application/json", ...bearer(token) };
+	const list = (await asJson(await h.call("/v1/admin/users", { headers: bearer(token) }))).users as { userId: number; roles: string[] }[] | undefined;
+	const have = new Map((list ?? []).map((u) => [u.userId, u.roles]));
+	let status = 200;
+	const note = (res: Response) => {
+		if (res.status >= 300) status = res.status;
+	};
+	for (const id of owners) {
+		const roles = have.get(id);
+		if (!roles) note(await h.call("/v1/admin/users", { method: "POST", ...json({ userId: id, roles: ["admin"] }), headers }));
+		else if (!roles.includes("admin")) note(await h.call(`/v1/admin/users/${id}`, { method: "PATCH", ...json({ roles: [...roles, "admin"] }), headers }));
+	}
+	for (const id of lastOwners.get(h) ?? []) {
+		if (owners.includes(id)) continue;
+		const roles = have.get(id);
+		if (!roles?.includes("admin")) continue;
+		const rest = roles.filter((r) => r !== "admin");
+		note(rest.length ? await h.call(`/v1/admin/users/${id}`, { method: "PATCH", ...json({ roles: rest }), headers }) : await h.call(`/v1/admin/users/${id}`, { method: "DELETE", headers }));
+	}
+	lastOwners.set(h, [...owners]);
+	return status;
+}

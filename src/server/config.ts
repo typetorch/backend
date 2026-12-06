@@ -461,7 +461,8 @@ export function loadConfig(argv: string[] = process.argv.slice(2), realEnv: Reco
 	const first = applyLegacyEnv(nonEmpty);
 	const envFile = at >= 0 ? argv[at + 1] : first.env.TYPETORCH_ENV_FILE;
 	const fileEnv = envFile ? parseDotEnv(readFileSync(resolve(envFile), "utf8")) : {};
-	const fromFile = applyLegacyEnv(fileEnv);
+	// An old name in the file is fine when its new name is set in the file or the real environment (then only a warning).
+	const fromFile = applyLegacyEnv({ ...fileEnv, ...first.env });
 	// The real environment wins over the file; legacy names in the file lose to new names anywhere.
 	const merged = { ...fromFile.env, ...first.env };
 	const warnings = [...first.warnings, ...fromFile.warnings.map((w) => `${w} (in the env file)`)];

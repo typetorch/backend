@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { redact, routeAction, settingChanges } from "../src/server/audit.ts";
-import { ADMIN, API, T0, asJson, bearer, cookieOf, harness, json, post, type Harness } from "./harness.ts";
+import { ADMIN, API, T0, asJson, bearer, cookieOf, harness, json, post, type Harness, setOwners } from "./harness.ts";
 
 const LOOKUP = "lookup-token-for-tests-0123456789abcdef0";
 const HOOK = "https://hooks.example.test/webhooks/333/fake-audit-webhook-secret-CCCC";
@@ -66,35 +66,38 @@ describe("the audit log in the server", () => {
 
 	beforeAll(async () => {
 		h = await harness({ TYPETORCH_LOOKUP_TOKEN: LOOKUP, TYPETORCH_WEB_VIEWERS: String(VIEWER), TYPETORCH_LOGIN_MAX_FAILURES: "3" }, { fetch: (async () => new Response(null, { status: 204 })) as unknown as typeof fetch });
-		expect((await h.call("/v1/access", { method: "PUT", ...json({ seq: 1, owners: [OWNER] }), headers: { ...JSON_TYPE, ...bearer(ADMIN) } })).status).toBe(200);
+		expect(await setOwners(h, [OWNER])).toBe(200);
 		owner = { cookie: `tt_session=${h.app.sessions.create({ kind: "roblox", userId: OWNER, name: "Owner_Name" }, "admin")}`, ...XT };
 		viewer = { cookie: `tt_session=${h.app.sessions.create({ kind: "roblox", userId: VIEWER, name: "Viewer" }, "web")}`, ...XT };
 	});
 	afterAll(() => h.close());
 
-	test("the owner list: who, the seq, who was added", async () => {
-		const e = await latest("access.owners");
-		expect(e).toMatchObject({ actor: "admin token", actorKind: "token", role: "admin", via: "bearer", outcome: "ok", status: 200, ip: "127.0.0.1" });
-		expect(e.details).toMatchObject({ seq: 1, added: [OWNER], removed: [] });
-		// A stale seq is refused and recorded as such.
-		expect((await h.call("/v1/access", { method: "PUT", ...json({ seq: 0, owners: [] }), headers: { ...JSON_TYPE, ...bearer(ADMIN) } })).status).toBe(409);
-		expect(await latest("access.owners")).toMatchObject({ outcome: "refused", status: 409 });
+	test("owners: added through the users API (audited); the old owner sync is answered and ignored (audited)", async () => {
+		const added = await latest("users.add");
+		expect(added).toMatchObject({ actor: expect.stringMatching(/^key admin \(from env\) \(/), actorKind: "api-key", role: "admin", via: "bearer", outcome: "ok", ip: "127.0.0.1", details: { userId: OWNER, roles: ["admin"] } });
+		const put = await h.call("/v1/access", { method: "PUT", ...json({ seq: 0, owners: [] }), headers: { ...JSON_TYPE, ...bearer(ADMIN) } });
+		expect(put.status).toBe(200);
+		expect(await asJson(put)).toMatchObject({ ok: true, ignored: true });
+		expect(await latest("access.owners")).toMatchObject({ outcome: "ok", status: 200, details: { ignored: true } });
+		// Nothing changed: the owner still has the admin role.
+		const list = (await asJson(await h.call("/v1/admin/users", { headers: bearer(ADMIN) }))).users as { userId: number; roles: string[] }[];
+		expect(list.find((u) => u.userId === OWNER)?.roles).toContain("admin");
 	});
 
 	test("token sign-in: success with the method and address, failures, the lockout; sign-out", async () => {
 		const ip = "198.51.100.20";
 		const ok = await h.call("/v1/auth/login", { method: "POST", ...json({ token: ADMIN }), headers: { ...JSON_TYPE, ...XT }, ip });
 		expect(ok.status).toBe(200);
-		expect(await latest("sign-in")).toMatchObject({ actor: "admin token", role: "admin", via: "cookie", ip, outcome: "ok", details: { method: "token", role: "admin" } });
+		expect(await latest("sign-in")).toMatchObject({ actor: expect.stringMatching(/^key admin \(from env\) \(/), role: "admin", via: "cookie", ip, outcome: "ok", details: { method: "token", role: "admin" } });
 		const cookie = cookieOf(ok) as string;
 		expect((await h.call("/v1/auth/logout", { method: "POST", headers: { cookie, ...XT }, ip })).status).toBe(200);
-		expect(await latest("sign-out")).toMatchObject({ actor: "admin token", ip, outcome: "ok" });
+		expect(await latest("sign-out")).toMatchObject({ actor: expect.stringMatching(/^key admin \(from env\) \(/), ip, outcome: "ok" });
 
 		const bad = "198.51.100.21";
 		for (let i = 0; i < 3; i++) expect((await h.call("/v1/auth/login", { method: "POST", ...json({ token: "not-the-admin-token-0123456789abcdef" }), headers: { ...JSON_TYPE, ...XT }, ip: bad })).status).toBe(401);
 		const failed = (await entries(`?action=sign-in&outcome=failed`)).filter((e) => e.ip === bad);
 		expect(failed).toHaveLength(3);
-		expect(failed[0]).toMatchObject({ actor: "anonymous", actorKind: "anonymous", role: "none", details: { method: "token", what: "admin login" } });
+		expect(failed[0]).toMatchObject({ actor: "anonymous", actorKind: "anonymous", role: "none", details: { method: "token", what: "API key login" } });
 		expect(await latest("sign-in.lockout")).toMatchObject({ ip: bad, outcome: "refused", details: { failures: 3 } });
 		// A wrong Bearer on an admin route counts the same way.
 		await h.call("/v1/queries", { headers: bearer("wrong-bearer-token-0123456789abcdef0"), ip: "198.51.100.22" });
@@ -113,7 +116,7 @@ describe("the audit log in the server", () => {
 		]);
 		// The lockout guard's refusal is recorded (its message names the rule, never a value).
 		expect((await h.call("/v1/admin/settings", { method: "PATCH", ...json({ adminAllowIps: ["10.9.9.9"] }), headers: { ...JSON_TYPE, ...bearer(ADMIN) } })).status).toBe(409);
-		expect(await latest("settings.change")).toMatchObject({ actor: "admin token", outcome: "refused", status: 409, details: { key: "adminAllowIps", guard: "allow-list" } });
+		expect(await latest("settings.change")).toMatchObject({ actor: expect.stringMatching(/^key admin \(from env\) \(/), outcome: "refused", status: 409, details: { key: "adminAllowIps", guard: "allow-list" } });
 		expect((await h.call("/v1/admin/settings/test-alert", { method: "POST", headers: bearer(ADMIN) })).status).toBe(200);
 		expect(await latest("settings.test-alert")).toMatchObject({ outcome: "ok", details: { result: "sent (HTTP 204)" } });
 	});
@@ -127,7 +130,7 @@ describe("the audit log in the server", () => {
 
 		expect((await h.call("/v1/erasure", { method: "POST", ...json({ pids: ["pid-erase-a", "pid-erase-b"] }), headers: { ...JSON_TYPE, ...bearer(ADMIN) } })).status).toBe(200);
 		const erased = await latest("erasure");
-		expect(erased).toMatchObject({ actor: "admin token", outcome: "ok", details: { source: "admin", pids: 2 } });
+		expect(erased).toMatchObject({ actor: expect.stringMatching(/^key admin \(from env\) \(/), outcome: "ok", details: { source: "admin", pids: 2 } });
 		expect(JSON.stringify(erased)).not.toContain("pid-erase-a");
 
 		expect((await h.call("/v1/fleet/mark", post(API, { j: "cli", k: "kernel", v: "0.4.0", pv: 23, t: T0 }))).status).toBe(202);
@@ -181,7 +184,7 @@ describe("the audit log in the server", () => {
 		expect(first.entries[0].id).toBeGreaterThan(first.entries[1].id);
 		expect(first.keepDays).toBe(365);
 		expect(first.facets.actions.map((a: { action: string }) => a.action)).toContain("sign-in");
-		expect(first.facets.actors.map((a: { actor: string }) => a.actor)).toContain("admin token");
+		expect(first.facets.actors.map((a: { actor: string }) => a.actor).some((a: string) => a.startsWith("key admin (from env)"))).toBe(true);
 		const second = await entries(`?limit=2&before=${first.next}`);
 		expect(second[0]?.id).toBeLessThan(first.entries[1].id);
 		for (const bad of ["?nope=1", "?limit=0", "?limit=501", "?outcome=maybe", "?since=yesterday", "?action=%3Cscript%3E", "?before=-1", "?limit=1&limit=2"]) {

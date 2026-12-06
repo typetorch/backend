@@ -45,7 +45,7 @@ describe("notify routes", () => {
 		expect((await h.call("/v1/notify/config", put(ADMIN, CONFIG))).status).toBe(200);
 		const got = await asJson(await h.call("/v1/notify/config", { headers: bearer(ADMIN) }));
 		expect(got.config.kinds.gift).toMatchObject({ template: "msg-gift", send: "asap" });
-		expect(got.by).toBe("admin token");
+		expect(got.by).toMatch(/^key admin \(from env\) \(/);
 		const audit = await asJson(await h.call("/v1/admin/audit?action=notify.config", { headers: bearer(ADMIN) }));
 		expect(JSON.stringify(audit)).toContain("notify.config");
 	});

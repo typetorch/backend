@@ -58,14 +58,16 @@ describe("named API keys", () => {
 		expect(h.logs.join("\n")).not.toContain(made.admin.key);
 	});
 
-	test("the env tokens are listed as built-in keys, not revocable; they work as before", async () => {
-		const list = (await asJson(await h.call("/v1/admin/keys", { headers: bearer(ADMIN) }))).keys as { id: string; roles: string[]; builtIn: boolean; about: string }[];
-		expect(list.filter((k) => k.builtIn).map((k) => [k.id, k.roles])).toEqual([
-			["env:admin", ["admin"]],
-			["env:fleet", ["fleet"]],
+	test("the env tokens are listed as ordinary keys saved from env (origin), revocable; they work as before", async () => {
+		const list = (await asJson(await h.call("/v1/admin/keys", { headers: bearer(ADMIN) }))).keys as { id: string; name: string; roles: string[]; builtIn: boolean; origin?: string; about?: string }[];
+		expect(list.filter((k) => k.origin).map((k) => [k.origin, k.name, k.roles])).toEqual([
+			["env:admin", "admin (from env)", ["admin"]],
+			["env:fleet", "fleet (from env)", ["fleet"]],
 		]);
-		expect(list.find((k) => k.id === "env:fleet")?.about).toContain("game servers");
-		expect((await h.call("/v1/admin/keys/env:admin", json("DELETE", ADMIN))).status).toBe(400);
+		expect(list.every((k) => !k.builtIn && /^[a-z0-9]+$/.test(k.id))).toBe(true);
+		expect(list.find((k) => k.origin === "env:fleet")?.about).toContain("game servers");
+		// The old built-in ids are gone (404); the records are revoked like any key (test/env-keys.test.ts).
+		expect((await h.call("/v1/admin/keys/env:admin", json("DELETE", ADMIN))).status).toBe(404);
 		expect((await h.call("/v1/ingest", post(API, { events: [] }))).status).toBe(202);
 		expect((await h.call("/v1/admin/settings", { headers: bearer(ADMIN) })).status).toBe(200);
 		expect((await h.call("/v1/admin/settings", { headers: bearer(API) })).status).toBe(401);
@@ -122,17 +124,17 @@ describe("named API keys", () => {
 		expect(checked).toBeGreaterThan(50);
 	});
 
-	test("an admin key may not replace the owner list or the trust-link keys (the env admin token only)", async () => {
+	test("an admin key is an admin: the owner sync answers 200 and changes nothing; the trust-link keys route is gone (410)", async () => {
 		const owners = await h.call("/v1/access", json("PUT", made.admin.key, { seq: 99, owners: [1] }));
-		expect(owners.status).toBe(403);
-		expect((await asJson(owners)).error).toContain("env admin token");
+		expect(owners.status).toBe(200);
+		expect(await asJson(owners)).toMatchObject({ ok: true, ignored: true });
 		const signing = await h.call("/v1/access/keys", json("PUT", made.admin.key, { keys: [] }));
-		expect([403, 404]).toContain(signing.status); // 404 when this harness runs without central
-		const read = await h.call("/v1/access", { headers: bearer(made.admin.key) });
-		expect(read.status).toBe(200);
-		const token = await h.call("/v1/access", json("PUT", ADMIN, { seq: 99, owners: [1] }));
-		expect(token.status).not.toBe(403);
+		expect(signing.status).toBe(410);
+		expect(await asJson(signing)).toEqual({ error: "blessing_removed", message: "Browser blessing was removed; a user's roles decide access." });
+		expect((await h.call("/v1/access", { headers: bearer(made.admin.key) })).status).toBe(200);
+		expect((await h.call("/v1/access", json("PUT", made.analyst.key, { seq: 99, owners: [1] }))).status).toBe(403);
 	});
+
 
 	test("revoke: the key stops (401); expired keys stop; ?all=1 lists revoked ones", async () => {
 		const r = await asJson(await h.call("/v1/admin/keys", json("POST", ADMIN, { name: "short-lived", role: "lookup", expiresDays: 1 })));

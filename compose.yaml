@@ -1,5 +1,5 @@
-# The TypeTorch backend. Coolify: a "Docker Compose" app on this repo (Docker Compose Location: /compose.yaml), the two
-# secrets and the optional values below as environment variables, your domain on the `backend` service, port 8787.
+# The TypeTorch backend. Coolify: a "Docker Compose" app on this repo (Docker Compose Location: /compose.yaml), the
+# values below as environment variables, your domain on the `backend` service, port 8787.
 # Locally: docker compose -f compose.yaml -f compose.local.yaml up --build   (compose.local.yaml publishes 127.0.0.1:8787)
 #
 # One volume holds everything the backend keeps (events, fleet state, error logs, the owner list, the values saved on the
@@ -19,12 +19,13 @@ services:
     expose:
       - "8787"
     environment:
-      # Required: 32+ random characters each (openssl rand -hex 32), different from each other.
-      TYPETORCH_API_KEY: ${TYPETORCH_API_KEY:?set TYPETORCH_API_KEY to 32+ random characters}
-      TYPETORCH_ADMIN_TOKEN: ${TYPETORCH_ADMIN_TOKEN:?set TYPETORCH_ADMIN_TOKEN to 32+ random characters, different from the API key}
-      # Optional.
+      # Optional, 32+ random characters each (openssl rand -hex 32), different from each other. Each value set is saved
+      # once as an API key record (admin, fleet, fleet previous, lookup role); revoking that key locks the value out even
+      # while it stays here. Set TYPETORCH_ADMIN_TOKEN on the first start to get the first admin key (README "API keys").
+      TYPETORCH_ADMIN_TOKEN: ${TYPETORCH_ADMIN_TOKEN:-}
+      TYPETORCH_API_KEY: ${TYPETORCH_API_KEY:-}
       TYPETORCH_API_KEY_PREVIOUS: ${TYPETORCH_API_KEY_PREVIOUS:-}
-      # A token that only resolves pid <-> UserId (GET /v1/identity/resolve), for scripts and LLM agents.
+      # A key that only resolves pid <-> UserId (GET /v1/identity/resolve), for scripts and LLM agents.
       TYPETORCH_LOOKUP_TOKEN: ${TYPETORCH_LOOKUP_TOKEN:-}
       TYPETORCH_PUBLIC_URL: ${TYPETORCH_PUBLIC_URL:-}
       # Coolify's proxy is one hop in front: client addresses come from X-Forwarded-For.
@@ -38,8 +39,6 @@ services:
       # broker publishes it).
       TYPETORCH_CENTRAL_LOGIN: ${TYPETORCH_CENTRAL_LOGIN:-on}
       TYPETORCH_CENTRAL_LOGIN_ISSUER: ${TYPETORCH_CENTRAL_LOGIN_ISSUER:-}  # default https://dash.typetorch.dev
-      # Owners on a browser that was never trusted: admin (default), web (read-only) or refuse.
-      TYPETORCH_CENTRAL_LOGIN_UNBLESSED: ${TYPETORCH_CENTRAL_LOGIN_UNBLESSED:-admin}
       TYPETORCH_CENTRAL_LOGIN_KIDS: ${TYPETORCH_CENTRAL_LOGIN_KIDS:-}
       TYPETORCH_CENTRAL_LOGIN_LABEL: ${TYPETORCH_CENTRAL_LOGIN_LABEL:-}
       # Optional pins: by default the Roblox client id and discovery come from <issuer>/.well-known/typetorch-login;

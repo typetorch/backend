@@ -8,7 +8,7 @@ import { NAV, NAV_GROUPS } from "@/lib/nav";
 import { NAV_STATE_KEY, reloadCollapsed } from "@/lib/nav-state";
 import type { AuthInfo } from "@/lib/types";
 
-const admin: AuthInfo = { ok: true, role: "admin", via: "cookie", user: { kind: "token" } };
+const admin: AuthInfo = { ok: true, role: "admin", via: "cookie", user: { kind: "key", id: "abc", name: "admin (from env)" } };
 
 beforeEach(() => {
 	localStorage.clear();

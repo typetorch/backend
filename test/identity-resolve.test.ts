@@ -29,8 +29,8 @@ describe("GET /v1/identity/resolve", () => {
 		expect(loadConfig([], base).lookupToken).toBeUndefined();
 		expect(loadConfig([], { ...base, TYPETORCH_LOOKUP_TOKEN: LOOKUP }).lookupToken).toBe(LOOKUP);
 		expect(() => loadConfig([], { ...base, TYPETORCH_LOOKUP_TOKEN: "short" })).toThrow(/at least 32/);
-		expect(() => loadConfig([], { ...base, TYPETORCH_LOOKUP_TOKEN: ADMIN })).toThrow(/must differ/);
-		expect(() => loadConfig([], { ...base, TYPETORCH_LOOKUP_TOKEN: API })).toThrow(/must differ/);
+		expect(() => loadConfig([], { ...base, TYPETORCH_LOOKUP_TOKEN: ADMIN })).toThrow(/must be different values/);
+		expect(() => loadConfig([], { ...base, TYPETORCH_LOOKUP_TOKEN: API })).toThrow(/must be different values/);
 	});
 
 	test("pid -> UserId and UserId -> pids, unknown ones as null / empty, in the order asked", async () => {

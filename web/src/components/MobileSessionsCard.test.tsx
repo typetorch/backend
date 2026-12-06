@@ -15,7 +15,7 @@ const list: MobileTokenList = {
 	lifetimeDays: 60,
 	tokens: [
 		{ id: "abcdefghij", device: "Pixel 9", user: { kind: "roblox", userId: 1001, name: "OwnerName" }, role: "admin", createdAt: "2026-11-01T10:00:00.000Z", expiresAt: "2026-12-31T10:00:00.000Z", lastUsedAt: null },
-		{ id: "klmnopqrst", device: "iPhone", user: { kind: "token" }, role: "admin", createdAt: "2026-11-02T10:00:00.000Z", expiresAt: "2027-01-01T10:00:00.000Z", lastUsedAt: "2026-11-03T10:00:00.000Z", current: true },
+		{ id: "klmnopqrst", device: "iPhone", user: { kind: "key", id: "abc", name: "admin (from env)" }, role: "admin", createdAt: "2026-11-02T10:00:00.000Z", expiresAt: "2027-01-01T10:00:00.000Z", lastUsedAt: "2026-11-03T10:00:00.000Z", current: true },
 	],
 };
 
@@ -36,7 +36,7 @@ describe("Mobile app sessions", () => {
 		expect(await screen.findByText("Pixel 9")).toBeTruthy();
 		expect(screen.getByText("iPhone")).toBeTruthy();
 		expect(screen.getByText("OwnerName (1001)")).toBeTruthy();
-		expect(screen.getByText("Admin token")).toBeTruthy();
+		expect(screen.getByText("API key admin (from env)")).toBeTruthy();
 		expect(screen.getByText("This app")).toBeTruthy();
 		expect(screen.getByText("never")).toBeTruthy();
 		fireEvent.click(screen.getByRole("button", { name: "Revoke Pixel 9" }));

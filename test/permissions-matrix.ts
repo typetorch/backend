@@ -10,7 +10,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { openApiSpec } from "../src/server/openapi.ts";
 import { CLIENT_ID, CLIENT_SECRET, FakeRoblox, OWNER, PUBLIC, makeKey } from "./fake-roblox.ts";
-import { ADMIN, API, PREVIOUS, asJson, bearer, harness, json, type Harness } from "./harness.ts";
+import { ADMIN, API, PREVIOUS, asJson, bearer, harness, json, setOwners, type Harness } from "./harness.ts";
 
 export const LOOKUP = "lookup-token-for-tests-0123456789abcdef0";
 export const VIEWER = 4004;
@@ -113,7 +113,7 @@ export async function runMatrix(o: { env?: Record<string, string> } = {}): Promi
 		if (res.status >= 300 && res.status !== 302 && res.status !== 303) throw new Error(`${what}: ${res.status} ${await res.text()}`);
 		return res;
 	};
-	await ok(await h.call("/v1/access", { method: "PUT", ...json({ seq: 1, owners: [OWNER] }), headers: { "content-type": "application/json", ...bearer(ADMIN) }, ip: freshIp() }), "access");
+	if ((await setOwners(h, [OWNER])) !== 200) throw new Error("owners: the users API refused");
 
 	// Named keys, one per role (made once: no route in the matrix revokes them, the DELETE uses a made-up id).
 	const keys: Record<string, string> = {};
@@ -151,6 +151,11 @@ export async function runMatrix(o: { env?: Record<string, string> } = {}): Promi
 		return (await asJson(res)).token as string;
 	}
 
+	async function tokenLoginCookie(): Promise<string> {
+		const res = await ok(await h.call("/v1/auth/login", { method: "POST", ...json({ token: ADMIN }), headers: { "content-type": "application/json", "x-typetorch": "1" }, ip: freshIp() }), "API key login");
+		return (res.headers.getSetCookie().find((c) => c.startsWith("tt_session=")) as string).split(";")[0]?.slice("tt_session=".length) as string;
+	}
+
 	type Creds = Record<PrincipalName, Record<string, string>>;
 	async function credentials(): Promise<Creds> {
 		const cookie = (value: string) => ({ cookie: `tt_session=${value}`, "x-typetorch": "1" });
@@ -167,10 +172,11 @@ export async function runMatrix(o: { env?: Record<string, string> } = {}): Promi
 			"key-analyst": bearer(keys.analyst as string),
 			"key-admin": bearer(keys.admin as string),
 			"session-owner": cookie(s.create({ kind: "roblox", userId: OWNER, name: "OwnerName" }, "admin")),
-			// An owner who signed in through typetorch.dev on a device that was never blessed: read-only.
+			// A read-only capped session from before blessing was removed (it stays read-only until it ends).
 			"session-owner-web": cookie(s.create({ kind: "roblox", userId: OWNER, name: "OwnerName", login: "typetorch.dev" }, "web")),
 			"session-viewer": cookie(s.create({ kind: "roblox", userId: VIEWER, name: "ViewerName" }, "web")),
-			"session-token": cookie(s.create({ kind: "token" }, "admin")),
+			// The admin token's explorer login: now an API key login with the env admin key ("admin (from env)").
+			"session-token": cookie(await tokenLoginCookie()),
 			"mobile-owner": bearer(await mobileFor(OWNER)),
 			"mobile-viewer": bearer(await mobileFor(VIEWER)),
 			"mobile-token": bearer(await mobileTokenLogin()),

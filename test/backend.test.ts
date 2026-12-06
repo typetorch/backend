@@ -3,12 +3,13 @@
  * sessions), the admin allow list, security headers and the explorer's files. All tokens here are made up.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHmac, randomBytes } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startApp, type App } from "../src/server/app.ts";
 import { Sessions } from "../src/server/auth.ts";
-import { applyLegacyEnv, LEGACY_CLIENT_ENV } from "../src/legacy-env.ts";
+import { applyLegacyEnv, LEGACY_CLIENT_ENV, LegacyEnvError } from "../src/legacy-env.ts";
 import { CLOUDFLARE_IPS, loadConfig, MIN_SECRET_LENGTH } from "../src/server/config.ts";
 import { FailureLimiter, clientIp } from "../src/server/http.ts";
 import { ipAllowed, parseIpRules } from "../src/server/ipfilter.ts";
@@ -19,16 +20,21 @@ import { ADMIN, API, PREVIOUS, T0, asJson, bearer, cookieOf, harness, json, post
 describe("environment", () => {
 	const base = { TYPETORCH_API_KEY: API, TYPETORCH_ADMIN_TOKEN: ADMIN, TYPETORCH_EXPLORER: "off" };
 
-	test("both secrets are required, 32+ characters, and different", () => {
-		expect(() => loadConfig([], {})).toThrow("TYPETORCH_API_KEY is required");
-		expect(() => loadConfig([], { TYPETORCH_API_KEY: API })).toThrow("TYPETORCH_ADMIN_TOKEN is required");
-		expect(() => loadConfig([], { TYPETORCH_ADMIN_TOKEN: ADMIN })).toThrow("TYPETORCH_API_KEY is required");
+	test("no env secret is required (an ingest node still needs them); each set one is 32+ characters and different", () => {
+		const none = loadConfig([], { TYPETORCH_EXPLORER: "off" });
+		expect(none).toMatchObject({ apiKeys: [] });
+		expect(none.adminToken).toBeUndefined();
+		expect(loadConfig([], { TYPETORCH_API_KEY: API, TYPETORCH_EXPLORER: "off" }).adminToken).toBeUndefined();
+		expect(() => loadConfig([], { TYPETORCH_API_KEY_PREVIOUS: PREVIOUS, TYPETORCH_EXPLORER: "off" })).toThrow("TYPETORCH_API_KEY_PREVIOUS");
+		const queue = { TYPETORCH_ROLE: "ingest", TYPETORCH_MAIN_URL: "https://main.test", TYPETORCH_QUEUE_ENDPOINT: "https://r2.test", TYPETORCH_QUEUE_BUCKET: "b", TYPETORCH_QUEUE_ACCESS_KEY_ID: "id", TYPETORCH_QUEUE_SECRET_ACCESS_KEY: "secret" };
+		expect(() => loadConfig([], { ...queue, TYPETORCH_ADMIN_TOKEN: ADMIN })).toThrow("TYPETORCH_API_KEY is required");
+		expect(() => loadConfig([], { ...queue, TYPETORCH_API_KEY: API })).toThrow("TYPETORCH_ADMIN_TOKEN is required");
 		expect(MIN_SECRET_LENGTH).toBe(32);
 		expect(() => loadConfig([], { ...base, TYPETORCH_ADMIN_TOKEN: "x".repeat(31) })).toThrow("at least 32");
 		expect(() => loadConfig([], { ...base, TYPETORCH_API_KEY: "x".repeat(31) })).toThrow("at least 32");
 		expect(() => loadConfig([], { ...base, TYPETORCH_API_KEY_PREVIOUS: "short" })).toThrow("TYPETORCH_API_KEY_PREVIOUS must be at least 32");
 		expect(() => loadConfig([], { ...base, TYPETORCH_ADMIN_TOKEN: API })).toThrow("must be different");
-		expect(() => loadConfig([], { ...base, TYPETORCH_API_KEY_PREVIOUS: ADMIN })).toThrow("must differ");
+		expect(() => loadConfig([], { ...base, TYPETORCH_API_KEY_PREVIOUS: ADMIN })).toThrow("must be different values");
 		expect(loadConfig([], { ...base, TYPETORCH_API_KEY: "y".repeat(32) }).apiKeys).toEqual(["y".repeat(32)]);
 	});
 
@@ -81,25 +87,16 @@ describe("environment", () => {
 		expect(() => loadConfig([], { ...base, TYPETORCH_TOKEN_LOGIN: "maybe" })).toThrow("on or off");
 	});
 
-	test("old names are still read for one release, each with a warning that names the new one (never the value)", () => {
-		const c = loadConfig([], {
-			TT_ANALYTICS_INGEST_TOKENS: `${API},${PREVIOUS}`,
-			TT_ANALYTICS_ADMIN_TOKEN: ADMIN,
-			TT_ANALYTICS_DATA: "/tmp/tt-old-data",
-			TT_ANALYTICS_PORT: "8123",
-			TT_SERVER_PARTS: "fleet",
-			TT_FLEET_WEBHOOK_URL: "https://discord.com/api/webhooks/9/z",
-			TT_ANALYTICS_WEBHOOK_SECRET: "old-secret",
-			TT_ANALYTICS_OPENCLOUD_KEY: "old-key",
-			TT_ANALYTICS_MEMORY_LIMIT: "300MB",
-			TT_ANALYTICS_TRUST_PROXY: "1",
-			TYPETORCH_EXPLORER: "off",
-		});
-		expect(c.apiKeys).toEqual([API, PREVIOUS]);
-		expect(c).toMatchObject({ adminToken: ADMIN, port: 8123, memoryLimit: "300MB", webhookSecret: "old-secret", openCloudKey: "old-key", alertWebhookUrl: "https://discord.com/api/webhooks/9/z", trustProxy: 1 });
-		expect([...c.parts]).toEqual(["fleet"]);
-		const text = c.warnings.join("\n");
-		for (const [old, now] of [
+	test("old names are no longer read: one set alone stops the start and names the new variable (never the value)", () => {
+		const old = { TT_ANALYTICS_INGEST_TOKENS: `${API},${PREVIOUS}`, TT_ANALYTICS_ADMIN_TOKEN: ADMIN, TT_ANALYTICS_DATA: "/tmp/tt-old-data", TT_ANALYTICS_PORT: "8123", TT_SERVER_PARTS: "fleet", TT_FLEET_WEBHOOK_URL: "https://discord.com/api/webhooks/9/z", TT_ANALYTICS_WEBHOOK_SECRET: "old-secret", TT_ANALYTICS_OPENCLOUD_KEY: "old-key", TYPETORCH_FLEET_TOKEN: ADMIN, TYPETORCH_FLEET_KEY: API, TYPETORCH_EXPLORER: "off" };
+		let message = "";
+		try {
+			loadConfig([], old);
+		} catch (error) {
+			expect(error).toBeInstanceOf(LegacyEnvError);
+			message = (error as Error).message;
+		}
+		for (const [name, now] of [
 			["TT_ANALYTICS_INGEST_TOKENS", "TYPETORCH_API_KEY"],
 			["TT_ANALYTICS_ADMIN_TOKEN", "TYPETORCH_ADMIN_TOKEN"],
 			["TT_ANALYTICS_DATA", "TYPETORCH_DATA_DIR"],
@@ -108,27 +105,23 @@ describe("environment", () => {
 			["TT_FLEET_WEBHOOK_URL", "TYPETORCH_ALERT_WEBHOOK_URL"],
 			["TT_ANALYTICS_WEBHOOK_SECRET", "ROBLOX_WEBHOOK_SECRET"],
 			["TT_ANALYTICS_OPENCLOUD_KEY", "OPENCLOUD_API_KEY"],
+			["TYPETORCH_FLEET_TOKEN", "TYPETORCH_ADMIN_TOKEN"],
+			["TYPETORCH_FLEET_KEY", "TYPETORCH_API_KEY"],
 		]) {
-			expect(c.warnings.some((w) => w.includes(old) && w.includes(now))).toBe(true);
+			expect(message).toContain(`${name} is no longer read: rename it to ${now}`);
 		}
-		expect(c.warnings.every((w) => !w.includes("\n"))).toBe(true);
-		for (const value of [API, ADMIN, "old-secret", "old-key", "tt-old-data"]) expect(text).not.toContain(value);
+		for (const value of [API, ADMIN, PREVIOUS, "old-secret", "old-key", "tt-old-data"]) expect(message).not.toContain(value);
+		// An empty old name is nothing.
+		expect(() => loadConfig([], { ...base, TT_ANALYTICS_PORT: "" })).not.toThrow();
 	});
 
-	test("the new name wins when both are set, and says so", () => {
+	test("an old name next to its new one is ignored with a warning (the new one wins)", () => {
 		const c = loadConfig([], { ...base, PORT: "8200", TT_ANALYTICS_PORT: "9999", TYPETORCH_CENTRAL_LOGIN: "off" });
 		expect(c.port).toBe(8200);
-		expect(c.warnings).toEqual(["TT_ANALYTICS_PORT is ignored because PORT is set; remove it"]);
-	});
-
-	test("TT_ANALYTICS_INGEST_TOKENS is wholly ignored once TYPETORCH_API_KEY is set (no tail entry stays a game key)", () => {
-		const third = "t".repeat(40);
-		const both = loadConfig([], { ...base, TT_ANALYTICS_INGEST_TOKENS: `${"a".repeat(40)},${"b".repeat(40)},${third}` });
+		expect(c.warnings).toEqual(["TT_ANALYTICS_PORT is ignored (PORT is set); remove it"]);
+		const both = loadConfig([], { ...base, TT_ANALYTICS_INGEST_TOKENS: `${"a".repeat(40)},${"b".repeat(40)}`, TYPETORCH_CENTRAL_LOGIN: "off" });
 		expect(both.apiKeys).toEqual([API]);
-		expect(both.warnings).toContain("TT_ANALYTICS_INGEST_TOKENS is ignored because TYPETORCH_API_KEY is set; remove it");
-		// Without TYPETORCH_API_KEY the old list still works in full for its last release.
-		const old = loadConfig([], { TYPETORCH_ADMIN_TOKEN: ADMIN, TYPETORCH_EXPLORER: "off", TT_ANALYTICS_INGEST_TOKENS: `${API},${PREVIOUS},${third}` });
-		expect(old.apiKeys).toEqual([API, PREVIOUS, third]);
+		expect(both.warnings).toEqual(["TT_ANALYTICS_INGEST_TOKENS is ignored (TYPETORCH_API_KEY is set); remove it"]);
 	});
 
 	test("an env file sits under the real environment", () => {
@@ -136,7 +129,9 @@ describe("environment", () => {
 		try {
 			const file = join(dir, "backend.env");
 			writeFileSync(file, `# comment\nTYPETORCH_API_KEY=${API}\nTYPETORCH_ADMIN_TOKEN="${ADMIN}"\nPORT=8300\nTT_FLEET_DB=${join(dir, "x.sqlite").replace(/\\/g, "/")}\n`);
-			const c = loadConfig(["--env-file", file], { PORT: "8301", TYPETORCH_EXPLORER: "off" });
+			// An old name in the file counts like one in the environment.
+			expect(() => loadConfig(["--env-file", file], { PORT: "8301", TYPETORCH_EXPLORER: "off" })).toThrow("TT_FLEET_DB is no longer read: rename it to TYPETORCH_SQLITE");
+			const c = loadConfig(["--env-file", file], { PORT: "8301", TYPETORCH_EXPLORER: "off", TYPETORCH_SQLITE: join(dir, "y.sqlite") });
 			expect(c.port).toBe(8301);
 			expect(c.adminToken).toBe(ADMIN);
 			expect(c.warnings.some((w) => w.includes("TT_FLEET_DB") && w.includes("TYPETORCH_SQLITE"))).toBe(true);
@@ -145,13 +140,14 @@ describe("environment", () => {
 		}
 	});
 
-	test("the client side (store config) reads the new names and warns about the old", () => {
+	test("the client side (store config) reads the new names; an old one alone is an error, next to its new one a warning", () => {
 		const warned: string[] = [];
 		expect(storeConfigFromEnv({ TYPETORCH_BACKEND_URL: "https://b.example.com", TYPETORCH_ADMIN_TOKEN: ADMIN }, undefined, (w) => warned.push(w))).toEqual({ backend: "duckdb", url: "https://b.example.com", token: ADMIN });
 		expect(warned).toEqual([]);
-		expect(storeConfigFromEnv({ TT_ANALYTICS_URL: "https://b.example.com", TT_ANALYTICS_ADMIN_TOKEN: ADMIN }, undefined, (w) => warned.push(w))).toMatchObject({ backend: "duckdb", url: "https://b.example.com" });
-		expect(warned).toEqual(["TT_ANALYTICS_URL is deprecated: use TYPETORCH_BACKEND_URL", "TT_ANALYTICS_ADMIN_TOKEN is deprecated: use TYPETORCH_ADMIN_TOKEN"]);
-		expect(applyLegacyEnv({ TYPETORCH_FLEET_TOKEN: ADMIN }, LEGACY_CLIENT_ENV).env.TYPETORCH_ADMIN_TOKEN).toBe(ADMIN);
+		expect(() => storeConfigFromEnv({ TT_ANALYTICS_URL: "https://b.example.com", TT_ANALYTICS_ADMIN_TOKEN: ADMIN }, undefined, (w) => warned.push(w))).toThrow("TT_ANALYTICS_URL is no longer read: rename it to TYPETORCH_BACKEND_URL; TT_ANALYTICS_ADMIN_TOKEN is no longer read: rename it to TYPETORCH_ADMIN_TOKEN");
+		expect(() => applyLegacyEnv({ TYPETORCH_FLEET_TOKEN: ADMIN }, LEGACY_CLIENT_ENV)).toThrow(LegacyEnvError);
+		storeConfigFromEnv({ TYPETORCH_BACKEND_URL: "https://b.example.com", TYPETORCH_ADMIN_TOKEN: ADMIN, TT_ANALYTICS_URL: "https://old.example.com" }, undefined, (w) => warned.push(w));
+		expect(warned).toEqual(["TT_ANALYTICS_URL is ignored (TYPETORCH_BACKEND_URL is set); remove it"]);
 	});
 });
 
@@ -195,16 +191,17 @@ describe("IP rules and the failure limiter", () => {
 });
 
 describe("sessions", () => {
-	test("signed JWTs: 3-day lifetime, bound to the admin token, sign-out sticks", () => {
+	test("signed JWTs: 3-day lifetime, keyed by the secret alone, sign-out sticks", () => {
 		let now = 1_000_000_000_000;
-		const s = new Sessions({ adminToken: ADMIN, maxMs: 3 * 86_400_000, clock: () => now });
-		const id = s.create({ kind: "token" });
-		const other = s.create({ kind: "token" });
+		const s = new Sessions({ maxMs: 3 * 86_400_000, clock: () => now });
+		const key = { kind: "key", id: "abcdefghij", name: "admin (from env)" } as const;
+		const id = s.create(key);
+		const other = s.create(key);
 		expect(id).not.toBe(other);
 		expect(id.split(".")).toHaveLength(3);
 		const payload = JSON.parse(Buffer.from(id.split(".")[1] as string, "base64url").toString("utf8"));
 		expect(payload.exp - payload.iat).toBe(3 * 86_400);
-		expect(s.get(id)?.user).toEqual({ kind: "token" });
+		expect(s.get(id)?.user).toEqual(key);
 		expect(s.get("not-a-session")).toBeUndefined();
 		expect(s.get(undefined)).toBeUndefined();
 		// No idle timeout: unused for 2 days, still good; at 3 days it ends however busy.
@@ -212,7 +209,7 @@ describe("sessions", () => {
 		expect(s.get(id)).toBeDefined();
 		now += 86_400_000;
 		expect(s.get(id)).toBeUndefined();
-		// Tampering: another payload, alg none, a signature from another admin token.
+		// Tampering: another payload, alg none, a signature from another server's secret.
 		const fresh = s.create({ kind: "roblox", userId: 1, name: "a" }, "web");
 		const [h, p, sig] = fresh.split(".") as [string, string, string];
 		const forged = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(p, "base64url").toString()), role: "admin" })).toString("base64url");
@@ -220,32 +217,76 @@ describe("sessions", () => {
 		const none = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
 		expect(s.get(`${none}.${p}.`)).toBeUndefined();
 		expect(s.get(fresh)?.role).toBe("web");
-		const foreign = s.create({ kind: "token" }, "admin", Sessions.hashToken("another-admin-token-0123456789abcdef"));
+		const foreign = new Sessions({ maxMs: 3 * 86_400_000, clock: () => now }).create(key);
 		expect(s.get(foreign)).toBeUndefined();
 		// Logout: the same cookie stays refused.
-		const mine = s.create({ kind: "token" });
+		const mine = s.create(key);
 		expect(s.destroy(mine)).toBe(true);
 		expect(s.get(mine)).toBeUndefined();
 		// endWhere ends the sessions this process knows.
-		const dev = s.create({ kind: "roblox", userId: 2, name: "b" }, "admin", undefined, "0123456789abcdef");
-		expect(s.endWhere((x) => x.device === "0123456789abcdef")).toBe(1);
-		expect(s.get(dev)).toBeUndefined();
+		const user = s.create({ kind: "roblox", userId: 2, name: "b" }, "admin");
+		expect(s.endWhere((x) => x.user.kind === "roblox" && x.user.userId === 2)).toBe(1);
+		expect(s.get(user)).toBeUndefined();
 	});
 
-	test("survive a restart (the secret and the signed-out list are in the data dir); a new admin token ends them", () => {
+	test("survive a restart (the secret and the signed-out list are in the data dir), whatever TYPETORCH_ADMIN_TOKEN is", () => {
 		const dir = mkdtempSync(join(tmpdir(), "tt-sessions-"));
 		try {
 			const file = join(dir, "sessions.json");
-			const a = new Sessions({ adminToken: ADMIN, maxMs: 3 * 86_400_000, file });
-			const kept = a.create({ kind: "token" });
-			const out = a.create({ kind: "token" });
+			const key = { kind: "key", id: "abcdefghij", name: "k" } as const;
+			const a = new Sessions({ legacyAdminToken: ADMIN, maxMs: 3 * 86_400_000, file });
+			const kept = a.create(key);
+			const out = a.create(key);
 			a.destroy(out);
 			expect((statSync(file).mode & 0o777).toString(8)).toBe("600");
-			const b = new Sessions({ adminToken: ADMIN, maxMs: 3 * 86_400_000, file });
-			expect(b.get(kept)?.user).toEqual({ kind: "token" });
+			const b = new Sessions({ legacyAdminToken: ADMIN, maxMs: 3 * 86_400_000, file });
+			expect(b.get(kept)?.user).toEqual(key);
 			expect(b.get(out)).toBeUndefined();
-			const c = new Sessions({ adminToken: "another-admin-token-0123456789abcdef", maxMs: 3 * 86_400_000, file });
-			expect(c.get(kept)).toBeUndefined();
+			// Sessions no longer depend on the admin token: a new one (or none) keeps them.
+			expect(new Sessions({ legacyAdminToken: "another-admin-token-0123456789abcdef", maxMs: 3 * 86_400_000, file }).get(kept)?.user).toEqual(key);
+			expect(new Sessions({ maxMs: 3 * 86_400_000, file }).get(kept)?.user).toEqual(key);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("the upgrade: a session signed the old way (keyed by the admin token) keeps working until the window closes; an admin-token one becomes the admin key's", () => {
+		const dir = mkdtempSync(join(tmpdir(), "tt-sessions-"));
+		try {
+			const file = join(dir, "sessions.json");
+			let now = 1_000_000_000_000;
+			const maxMs = 3 * 86_400_000;
+			// sessions.json as the build before API keys wrote it (no v2Since), and its cookies.
+			const secret = randomBytes(32).toString("base64url");
+			writeFileSync(file, `${JSON.stringify({ secret, revoked: {} })}\n`, { mode: 0o600 });
+			const old = (user: unknown, token = ADMIN) => {
+				const key = createHmac("sha256", Buffer.from(secret, "base64url")).update(`tt-session-jwt-v1\0${Sessions.hashToken(token)}`).digest();
+				const head = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+				const body = `${head}.${Buffer.from(JSON.stringify({ v: 1, jti: randomBytes(16).toString("base64url"), iat: Math.floor(now / 1000), exp: Math.floor((now + maxMs) / 1000), role: "admin", user, dev: "0123456789abcdef" })).toString("base64url")}`;
+				return `${body}.${createHmac("sha256", key).update(body).digest("base64url")}`;
+			};
+			const tokenSession = old({ kind: "token" });
+			const robloxSession = old({ kind: "roblox", userId: 7, name: "Owner" });
+			const otherToken = old({ kind: "token" }, "another-admin-token-0123456789abcdef");
+			let adminKey: { kind: "key"; id: string; name: string } | undefined = { kind: "key", id: "abcdefghij", name: "admin (from env)" };
+			const s = new Sessions({ legacyAdminToken: ADMIN, legacyTokenUser: () => adminKey, maxMs, file, clock: () => now });
+			expect(JSON.parse(readFileSync(file, "utf8")).v2Since).toBe(now);
+			expect(s.get(tokenSession)?.user).toEqual(adminKey);
+			expect(s.get(robloxSession)?.user).toEqual({ kind: "roblox", userId: 7, name: "Owner" });
+			// Made with another admin token than the one set now: refused, as before.
+			expect(s.get(otherToken)).toBeUndefined();
+			// The admin key revoked (no key left for the token): its old sessions end.
+			adminKey = undefined;
+			expect(s.get(tokenSession)).toBeUndefined();
+			adminKey = { kind: "key", id: "abcdefghij", name: "admin (from env)" };
+			// Without TYPETORCH_ADMIN_TOKEN no old session can be checked.
+			expect(new Sessions({ legacyTokenUser: () => adminKey, maxMs, file, clock: () => now }).get(robloxSession)).toBeUndefined();
+			// A restart keeps the window's start; at its end no old cookie works (they would have expired anyway).
+			now += maxMs - 1000;
+			const again = new Sessions({ legacyAdminToken: ADMIN, legacyTokenUser: () => adminKey, maxMs, file, clock: () => now });
+			expect(again.get(old({ kind: "roblox", userId: 7, name: "Owner" }))?.user.kind).toBe("roblox");
+			now += 2000;
+			expect(again.get(old({ kind: "roblox", userId: 7, name: "Owner" }))).toBeUndefined();
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -320,7 +361,7 @@ describe("roles", () => {
 		const check = async (token?: string) => h.call("/v1/auth/check", { headers: token ? bearer(token) : {} });
 		expect(await asJson(await check(API))).toMatchObject({ ok: true, role: "game", via: "bearer", service: "typetorch-backend" });
 		expect(await asJson(await check(PREVIOUS))).toMatchObject({ ok: true, role: "game" });
-		expect(await asJson(await check(ADMIN))).toMatchObject({ ok: true, role: "admin", via: "bearer", user: { kind: "token" } });
+		expect(await asJson(await check(ADMIN))).toMatchObject({ ok: true, role: "admin", via: "bearer", user: { kind: "key", name: "admin (from env)" }, key: { name: "admin (from env)", origin: "env:admin" } });
 		const none = await check();
 		expect(none.status).toBe(401);
 		expect(await asJson(none)).toMatchObject({ login: { token: true, roblox: false } });
@@ -376,7 +417,7 @@ describe("explorer login", () => {
 		const cookie = cookieOf(res) as string;
 		expect(cookie.length).toBeGreaterThan(40);
 		const check = await asJson(await h.call("/v1/auth/check", { headers: withCookie(cookie) }));
-		expect(check).toMatchObject({ ok: true, role: "admin", via: "cookie", user: { kind: "token" } });
+		expect(check).toMatchObject({ ok: true, role: "admin", via: "cookie", user: { kind: "key", name: "admin (from env)" } });
 		expect((await h.call("/v1/queries", { headers: withCookie(cookie) })).status).toBe(200);
 		expect((await h.call("/v1/fleet/servers", { headers: withCookie(cookie) })).status).toBe(200);
 	});
@@ -478,7 +519,7 @@ describe("explorer login", () => {
 		// The log names the address, never what was typed.
 		const lines = h.logs.filter((l) => l.includes(ip));
 		expect(lines.length).toBeGreaterThanOrEqual(5);
-		expect(lines.some((l) => l.includes("admin login failed from"))).toBe(true);
+		expect(lines.some((l) => l.includes("API key login failed from"))).toBe(true);
 		for (const g of guesses) expect(h.logs.join("\n")).not.toContain(g);
 		expect(h.logs.join("\n")).not.toContain(ADMIN);
 		// After the window the address may try again.

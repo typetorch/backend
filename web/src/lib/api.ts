@@ -18,7 +18,6 @@ import type {
 	BackupsStatus,
 	BackendStats,
 	BackfillResult,
-	BlessedDevice,
 	MobileTokenList,
 	DebugAuditEntry,
 	DebugBundle,
@@ -380,15 +379,6 @@ export function createApi(options: ApiOptions = {}) {
 			request<{ ok: boolean; user: AccessUser; sessionsEnded?: number }>(`/v1/admin/users/${userId}`, { method: "PATCH", body: JSON.stringify(body), ...(signal ? { signal } : {}) }).then((r) => r.user),
 		/** Ends the user's explorer sessions, app tokens and push registrations at once. */
 		removeUser: (userId: number, signal?: AbortSignal) => request<{ ok: boolean; userId: number; sessionsEnded?: number }>(`/v1/admin/users/${userId}`, { method: "DELETE", ...(signal ? { signal } : {}) }),
-		/** Sign in with typetorch.dev: the browsers trusted for full admin (owners only). */
-		devices: (signal?: AbortSignal) => get<{ devices: BlessedDevice[] }>("/v1/admin/devices", signal).then((r) => r.devices),
-		revokeDevice: (id: string, signal?: AbortSignal) =>
-			request<{ ok: boolean; devices: BlessedDevice[] }>(`/v1/admin/devices/${encodeURIComponent(id)}`, { method: "DELETE", ...(signal ? { signal } : {}) }).then((r) => r.devices),
-		/**
-		 * Trusts this browser for full admin through typetorch.dev: the admin token once (sets the device cookie). `upgraded`: this
-		 * browser's read-only owner session became admin in place (re-check auth).
-		 */
-		blessDevice: (token: string, signal?: AbortSignal) => post<{ ok: boolean; blessed: boolean; upgraded?: boolean }>("/auth/device", { token }, signal),
 		/** Scheduled live events, the schedule servers should hold and whether the signed record has it (`refresh`: read it again). */
 		liveEvents: (refresh = false, signal?: AbortSignal) => get<LiveEventsView>(`/v1/live-events${qs({ refresh: refresh ? 1 : undefined })}`, signal),
 		/** Schedule a live event (owners); the answer carries the CLI commands that sign the new schedule. */

@@ -157,7 +157,7 @@ describe("MigrationCard", () => {
 });
 
 describe("HistoryImportingBanner", () => {
-	const admin: AuthInfo = { ok: true, role: "admin", via: "cookie", user: { kind: "token" } };
+	const admin: AuthInfo = { ok: true, role: "admin", via: "cookie", user: { kind: "key", id: "abc", name: "admin (from env)" } };
 
 	it("tells an admin that older history is still importing", async () => {
 		vi.spyOn(api, "migrateStatus").mockResolvedValue(running);
