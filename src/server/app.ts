@@ -918,7 +918,25 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			const type = res.headers.get("content-type") ?? "";
 			return { status: res.status, body: type.includes("json") ? await res.json() : { error: `not JSON (${type || "empty"})` } };
 		},
+		// One entry per MCP tool call (the POST itself is a read: WEB_POST_ALLOWED skips it): tool, outcome, time. No
+		// arguments (they can hold sids, names, UI text).
+		audit(caller, entry) {
+			const principal = auth.principal(caller.req);
+			const signedIn = principal && principal.role !== "game" ? principal : undefined;
+			auditNow({
+				actor: signedIn ? actorOfUser(signedIn.user) : ANONYMOUS,
+				role: (signedIn?.role as AuditRole | undefined) ?? "none",
+				via: signedIn?.via ?? "none",
+				ip: caller.ip,
+				action: "mcp.tool",
+				outcome: entry.ok ? "ok" : entry.status === 429 || entry.status === 403 ? "refused" : "failed",
+				...(entry.status ? { status: entry.status } : {}),
+				details: { tool: entry.tool, ms: entry.ms, ...(signedIn?.user.kind === "key" ? { key: signedIn.user.id } : {}) },
+			});
+		},
 	});
+	/** The caller for per-caller work limits: a key's id, a Roblox user, the env token, else the address. Never a secret. */
+	const workerId = (p: SignedIn, ip: string): string => (p.user.kind === "key" ? `key:${p.user.id}` : p.user.kind === "roblox" ? `user:${p.user.userId}` : p.user.kind === "token" ? "token" : `ip:${ip}`);
 	installAnimStore(anims);
 	const maps = new MapStore({ dataDir: config.dataDir, clock, log, noteImages: (ids) => images.note(ids), ...(options.fetch ? { fetch: options.fetch } : {}), ...options.mapExport });
 	const assetsLimiter = new RateLimiter(1200, clock);
@@ -4580,7 +4598,7 @@ ${goesTo}
 					const warehouse = analyticsOr();
 					if (warehouse instanceof Response) return warehouse;
 				}
-				return agentReplays.handle(req, path, url, ip);
+				return agentReplays.handle(req, path, url, ip, workerId(gate.principal, ip));
 			}
 			const q = /^\/v1\/query\/([A-Za-z-]+)$/.exec(path);
 			if (q) return method === "POST" ? query(req, q[1], can(gate.principal, "sensitive:read")) : json(405, { error: "POST only" });

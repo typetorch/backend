@@ -81,13 +81,19 @@ export function wrapText(text: string, size: number, width: number | null): stri
 	return out;
 }
 
+/** The largest canvas this module makes (px): 40 M (160 MB as RGBA). Callers budget well under it; this is the backstop. */
+export const CANVAS_MAX_PIXELS = 40_000_000;
+
 export class Canvas implements Rgba {
 	readonly data: Uint8Array;
+	/** Pixels the draw calls visited so far (their clipped areas): a frame stops drawing past its budget. */
+	work = 0;
 	constructor(
 		readonly width: number,
 		readonly height: number,
 		background: Rgb = [24, 28, 36],
 	) {
+		if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width * height > CANVAS_MAX_PIXELS) throw new RangeError(`canvas ${width} x ${height} is over the ${CANVAS_MAX_PIXELS} px limit`);
 		this.data = new Uint8Array(width * height * 4);
 		for (let i = 0; i < width * height; i++) {
 			this.data[i * 4] = background[0];
@@ -113,7 +119,9 @@ export class Canvas implements Rgba {
 	}
 
 	private bounds(x: number, y: number, w: number, h: number, clip: Clip): [number, number, number, number] {
-		return [Math.max(Math.floor(x), clip[0], 0), Math.max(Math.floor(y), clip[1], 0), Math.min(Math.ceil(x + w), clip[2], this.width), Math.min(Math.ceil(y + h), clip[3], this.height)];
+		const out: [number, number, number, number] = [Math.max(Math.floor(x), clip[0], 0), Math.max(Math.floor(y), clip[1], 0), Math.min(Math.ceil(x + w), clip[2], this.width), Math.min(Math.ceil(y + h), clip[3], this.height)];
+		if (out[2] > out[0] && out[3] > out[1]) this.work += (out[2] - out[0]) * (out[3] - out[1]);
+		return out;
 	}
 
 	/** Coverage of pixel (px, py) by a rect with corner radius r (anti-aliased corners). */

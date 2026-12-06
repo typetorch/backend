@@ -61,8 +61,8 @@ export function encodePng(image: Rgba): Uint8Array {
 	return out;
 }
 
-/** Most pixels a decoded image may have (the store's thumbnails are 700 x 700). */
-const MAX_PIXELS = 4096 * 4096;
+/** Most pixels a decoded image may have (the store's thumbnails are 700 x 700): 4 M px, 16 MB as RGBA. */
+const MAX_PIXELS = 2048 * 2048;
 
 /** A PNG as RGBA, or null when it is not one this decoder reads (16-bit, interlaced, malformed). */
 export function decodePng(bytes: Uint8Array): Rgba | null {
@@ -103,8 +103,9 @@ export function decodePng(bytes: Uint8Array): Rgba | null {
 			joined.set(p, o);
 			o += p.length;
 		}
-		const raw = new Uint8Array(inflateSync(joined));
 		const stride = width * channels;
+		// The header's size bounds the inflate (a small crafted IDAT can't expand past what the image needs); over it throws.
+		const raw = new Uint8Array(inflateSync(joined, { maxOutputLength: (stride + 1) * height }));
 		if (raw.length < (stride + 1) * height) return null;
 		const pixels = new Uint8Array(stride * height);
 		for (let y = 0; y < height; y++) {

@@ -19,12 +19,14 @@
  * as the extended recording: sessions without tt-ext-1 rows have no UI (the routes say so).
  */
 import { encodePng, decodePng, type Rgba } from "../render/png.ts";
-import { contactSheet, layoutText, renderUiFrame } from "../render/ui-frame.ts";
-import { LINT_RULES, lintUi, type LintIssue, type LintResult } from "../recording-ui-lint.ts";
+import { contactSheet, layoutText, renderUiFrame, sheetFrameCaps } from "../render/ui-frame.ts";
+import { LINT_RULES, lintUiAsync, type LintIssue, type LintResult } from "../recording-ui-lint.ts";
 import { isTextClass, plainText, uiAt, uiClassName, uiPath, visibleBox } from "../recording-ui.ts";
 import type { ReplayResult } from "../queries/recordings.ts";
 import { DEVICES } from "../schema.ts";
 import { PACKAGE } from "../version.ts";
+import { readCapped } from "./http.ts";
+import { WorkGate, WorkRefused } from "./work-gate.ts";
 
 const DAY_MS = 86_400_000;
 const SID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -45,6 +47,10 @@ export interface AgentReplayDeps {
 	read?(caller: Caller, path: string, params: Record<string, string>): Promise<{ status: number; body: unknown }>;
 	/** The latest deploys, newest first (the fleet's history; empty without the fleet part). */
 	deploys?(): Promise<DeployRef[]>;
+	/** Limits for the heavy work (per caller tokens, slots); default: 60 tokens a minute per caller, 2 at once. */
+	gate?: WorkGate;
+	/** One audit entry per MCP tool call: the tool, ok or not, how long it took (never its arguments). */
+	audit?(caller: Caller, entry: { tool: string; ok: boolean; ms: number; status?: number }): void;
 }
 
 export interface DeployRef {
@@ -77,6 +83,9 @@ export interface UiBuildDiff {
 	newIssues: LintGroup[];
 	fixed: LintGroup[];
 	persisting: number;
+	/** A lint of the new build (truncated) or of the base (baseTruncated) was cut short: some issues may be missing. */
+	truncated?: true;
+	baseTruncated?: true;
 }
 
 /** A path the same on a ScreenGui the game re-created (the unnamed ScreenGui's index dropped). */
@@ -93,11 +102,36 @@ const groupKey = (rule: string, path: string, text: string | undefined, cls = ""
 	return `${rule}|${stablePath(path)}|${words}`;
 };
 
-/** Who called the MCP endpoint: the request (its Authorization / cookie) and its address. */
+/** Who called the MCP endpoint: the request (its Authorization / cookie), its address, and an id for its limits. */
 export interface Caller {
 	req: Request;
 	ip: string;
+	/** The caller for the work limits: a key id, a user, or the address (never a token). */
+	who?: string;
 }
+
+/** Tokens each route and MCP tool costs per call (WorkGate.take): about the work behind it. */
+const ROUTE_COST: Record<string, number> = { "frame.png": 1, "sheet.png": 3, ui: 1, "ui-lint": 2, summary: 2, "ui-lint-recent": 5, diff: 10, "build-report": 10, "last-screens": 5 };
+const TOOL_COST: Record<string, number> = {
+	list_recordings: 1,
+	replay_summary: 2,
+	render_frame: 1,
+	contact_sheet: 3,
+	ui_tree: 1,
+	ui_lint: 2,
+	ui_lint_recent: 5,
+	build_report: 10,
+	ui_lint_diff: 10,
+	last_screens: 5,
+	run_query: 1,
+	list_queries: 0,
+};
+/** Most bytes of decoded images kept between calls (RGBA). */
+const IMAGE_CACHE_BYTES = 64 * 1024 * 1024;
+/** The MCP request body cap. */
+const MCP_BODY_MAX = 256 * 1024;
+/** A macrotask, so timers and I/O run between frames. */
+const breathe = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 /** The read-only routes MCP tools may reach through `read`, with the query parameters each takes. */
 const PASSTHROUGH: { tool: string; path: RegExp; params: string[] }[] = [
@@ -127,7 +161,8 @@ class HttpError extends Error {
 	}
 }
 
-const json = (status: number, body: unknown): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
+const json = (status: number, body: unknown, headers: Record<string, string> = {}): Response =>
+	new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers } });
 const png = (bytes: Uint8Array): Response => new Response(bytes, { status: 200, headers: { "content-type": "image/png", "cache-control": "private, max-age=60" } });
 
 /** `t` as ms: a number (ms), "12.5s", "1:05" (m:ss) or "90000ms". */
@@ -156,7 +191,11 @@ const secs = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
 export function createAgentReplays(deps: AgentReplayDeps) {
 	// A few replays and decoded images, so an agent stepping through one session doesn't decode it every call.
 	const replays = new Map<string, { at: number; value: ReplayResult }>();
-	const images = new Map<string, Rgba | null>();
+	// Decoded images, least recently used first, within IMAGE_CACHE_BYTES; ids that didn't decode, so they aren't retried.
+	const images = new Map<string, Rgba>();
+	let imageBytes = 0;
+	const undecodable = new Set<string>();
+	const gate = deps.gate ?? new WorkGate();
 
 	function rangeOf(input: Record<string, unknown>): Record<string, unknown> {
 		if (input.from !== undefined || input.to !== undefined) return { ...(input.from !== undefined ? { from: input.from } : {}), ...(input.to !== undefined ? { to: input.to } : {}) };
@@ -189,13 +228,37 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 	}
 
 	function image(id: string): Rgba | null {
-		if (images.has(id)) return images.get(id) ?? null;
+		const known = images.get(id);
+		if (known) {
+			// re-inserted: the Map's order is the recency order
+			images.delete(id);
+			images.set(id, known);
+			return known;
+		}
+		if (undecodable.has(id)) return null;
 		const bytes = deps.imageBytes(id);
-		const decoded = bytes ? decodePng(bytes) : null;
 		// a miss is not kept: the store may have it on the next call
-		if (decoded) {
-			images.set(id, decoded);
-			while (images.size > 300) images.delete(images.keys().next().value as string);
+		if (!bytes) return null;
+		let decoded: Rgba | null = null;
+		try {
+			decoded = decodePng(bytes);
+		} catch {
+			decoded = null;
+		}
+		if (!decoded) {
+			undecodable.add(id);
+			if (undecodable.size > 1000) undecodable.delete(undecodable.values().next().value as string);
+			return null;
+		}
+		const size = decoded.data.byteLength;
+		// one image over a quarter of the budget is drawn but not kept
+		if (size > IMAGE_CACHE_BYTES / 4) return decoded;
+		images.set(id, decoded);
+		imageBytes += size;
+		while (imageBytes > IMAGE_CACHE_BYTES && images.size) {
+			const [oldest, img] = images.entries().next().value as [string, Rgba];
+			images.delete(oldest);
+			imageBytes -= img.data.byteLength;
 		}
 		return decoded;
 	}
@@ -211,15 +274,13 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 			.split(",")
 			.map(Number)
 			.filter((n) => Number.isInteger(n) && n >= 0);
-		const { image: canvas } = renderUiFrame(ext, t, {
-			maxWidth: intIn(input.w ?? input.width, "w", 160, 1920, 960),
-			labels: input.labels === true || input.labels === "1" || input.labels === "true",
-			highlight,
-			taps: tapsOf(r),
-			image,
-			caption: `${secs(t)} · ${r.dev ?? "?"}`,
+		const maxWidth = intIn(input.w ?? input.width, "w", 160, 1920, 960);
+		const labels = input.labels === true || input.labels === "1" || input.labels === "true";
+		const bytes = await gate.run(() => {
+			const { image: canvas } = renderUiFrame(ext, t, { maxWidth, labels, highlight, taps: tapsOf(r), image, caption: `${secs(t)} · ${r.dev ?? "?"}` });
+			return encodePng(canvas);
 		});
-		return { png: encodePng(canvas), t, nodes: nodesAt(r, t) };
+		return { png: bytes, t, nodes: nodesAt(r, t) };
 	}
 
 	function nodesAt(r: ReplayResult, t: number) {
@@ -259,21 +320,42 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 		for (let t = from; t <= to && times.length < max; t += every) times.push(t);
 		const cols = intIn(input.cols, "cols", 1, 8, 4);
 		const width = intIn(input.w ?? input.width, "w", 120, 640, 320);
-		const frames = times.map((t) => ({ image: renderUiFrame(ext, t, { maxWidth: width, image, taps: tapsOf(r) }).image, label: secs(t) }));
-		return { png: encodePng(contactSheet(frames, cols)), times };
+		// each frame within its share of the sheet's pixels, so one tall (or forged) viewport can't grow every cell
+		const caps = sheetFrameCaps(times.length, width);
+		const frames: { image: Rgba; label: string }[] = [];
+		for (const t of times) {
+			frames.push({ image: await gate.run(() => renderUiFrame(ext, t, { ...caps, image, taps: tapsOf(r) }).image), label: secs(t) });
+			await breathe();
+		}
+		return { png: await gate.run(() => encodePng(contactSheet(frames, cols))), times };
 	}
 
-	// Lint results by session and its size (a finished session never changes; one still being written grows).
+	// Lint results by session and its size (a finished session never changes; one still being written grows), and the
+	// lints running now (a second caller for the same session waits for the first instead of linting it again).
 	const lints = new Map<string, LintResult>();
+	const linting = new Map<string, Promise<LintResult>>();
 	async function lint(sid: string, input: Record<string, unknown>): Promise<LintResult & { sid: string }> {
 		const r = await replay(sid, input);
 		const ext = extOf(r);
 		const key = `${sid}|${ext.chunks}|${r.duration ?? 0}`;
 		let result = lints.get(key);
 		if (!result) {
-			result = lintUi(ext, { device: r.dev ?? "unknown", duration: r.duration ?? 0 });
-			lints.set(key, result);
-			while (lints.size > 200) lints.delete(lints.keys().next().value as string);
+			let running = linting.get(key);
+			if (!running) {
+				running = gate.run(() => lintUiAsync(ext, { device: r.dev ?? "unknown", duration: r.duration ?? 0 }));
+				linting.set(key, running);
+				void running.then(
+					(done) => {
+						linting.delete(key);
+						// a lint cut by its time budget depends on the load: not kept, the next call tries again
+						if (done.truncated?.includes("time")) return;
+						lints.set(key, done);
+						while (lints.size > 200) lints.delete(lints.keys().next().value as string);
+					},
+					() => linting.delete(key),
+				);
+			}
+			result = await running;
 		}
 		return { sid, ...result };
 	}
@@ -322,7 +404,7 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 	const brief = (i: LintIssue) => `${i.severity} ${i.rule}: ${i.path}${i.text ? ` "${i.text}"` : ""} for ${secs(i.ms)}, e.g. at ${secs(i.at)} (${i.detail})`;
 
 	/** The lint over the latest extended sessions, grouped. */
-	async function lintRecent(input: Record<string, unknown>): Promise<{ sessions: number; extendedInRange: number; issues: LintGroup[]; failed?: string[] }> {
+	async function lintRecent(input: Record<string, unknown>): Promise<{ sessions: number; extendedInRange: number; issues: LintGroup[]; failed?: string[]; truncated?: string[] }> {
 		const filters = rangeOf(input);
 		if (input.dev !== undefined) {
 			const dev = String(input.dev);
@@ -338,14 +420,18 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 			.slice(0, limit);
 		const groups = new Map<string, LintGroup>();
 		const failed: string[] = [];
+		const truncated: string[] = [];
 		for (const s of picked) {
 			let result: LintResult;
 			try {
 				result = (await lint(s.sid, input)) as LintResult;
 			} catch (error) {
+				// out of tokens or slots: the whole answer is refused, not a list of failures
+				if (error instanceof WorkRefused) throw error;
 				failed.push(`${s.sid}: ${(error as Error).message}`);
 				continue;
 			}
+			if (result.truncated) truncated.push(`${s.sid}: ${result.truncated.join(", ")}`);
 			const seen = new Set<string>();
 			for (const i of result.issues) {
 				const key = groupKey(i.rule, i.path, i.text, i.cls);
@@ -364,7 +450,7 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 		}
 		const rank: Record<string, number> = { high: 0, medium: 1, low: 2 };
 		const issues = [...groups.values()].sort((a, b) => (rank[a.severity] ?? 3) - (rank[b.severity] ?? 3) || b.sessions - a.sessions || b.ms - a.ms);
-		return { sessions: picked.length, extendedInRange: list.sessions.filter((s) => s.extended).length, issues: issues.slice(0, 100), ...(failed.length ? { failed } : {}) };
+		return { sessions: picked.length, extendedInRange: list.sessions.filter((s) => s.extended).length, issues: issues.slice(0, 100), ...(failed.length ? { failed } : {}), ...(truncated.length ? { truncated } : {}) };
 	}
 
 	/**
@@ -388,20 +474,25 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 		const frames: { image: Rgba; label: string }[] = [];
 		const sessions: Record<string, unknown>[] = [];
 		const width = intIn(input.w ?? input.width, "w", 120, 640, 320);
+		const caps = sheetFrameCaps(picked.length, width);
 		for (const x of picked) {
 			try {
 				const r = await replay(x.sid, { days: input.days ?? 7 });
 				const ext = extOf(r);
 				const at = Math.max(0, (r.duration ?? 0) - 1000);
-				frames.push({ image: renderUiFrame(ext, at, { maxWidth: width, image, taps: tapsOf(r) }).image, label: `${x.sid.slice(0, 6)} · ${x.dev} · ${Math.round((r.duration ?? 0) / 1000)}s` });
+				const drawn = await gate.run(() => renderUiFrame(ext, at, { ...caps, image, taps: tapsOf(r) }).image);
+				await breathe();
+				frames.push({ image: drawn, label: `${x.sid.slice(0, 6)} · ${x.dev} · ${Math.round((r.duration ?? 0) / 1000)}s` });
 				const last = (r.inputs ?? []).filter((i) => i.type !== "hover" && i.type !== "scroll" && i.type !== "key" && i.type !== "pad" && i.type !== "stick_stop").slice(-3);
 				sessions.push({ sid: x.sid, dev: x.dev, seconds: Math.round((r.duration ?? 0) / 1000), at, last: last.map((i) => `${secs(i.t)} ${i.type}${i.target ? ` ${i.target}` : ""}`) });
 			} catch (error) {
+				if (error instanceof WorkRefused) throw error;
 				sessions.push({ sid: x.sid, dev: x.dev, error: (error as Error).message });
 			}
 		}
 		if (!frames.length) throw new HttpError(404, "no extended recordings of players who left in that range");
-		return { png: encodePng(contactSheet(frames, intIn(input.cols, "cols", 1, 6, 3))), sessions };
+		const cols = intIn(input.cols, "cols", 1, 6, 3);
+		return { png: await gate.run(() => encodePng(contactSheet(frames, cols))), sessions };
 	}
 
 	/**
@@ -422,6 +513,8 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 			newIssues,
 			fixed: b ? b.issues.filter((g) => !aKeys.has(g.key)) : [],
 			persisting: b ? a.issues.filter((g) => bKeys.has(g.key)).length : 0,
+			...(a.truncated ? { truncated: true as const } : {}),
+			...(b?.truncated ? { baseTruncated: true as const } : {}),
 		};
 	}
 
@@ -488,16 +581,35 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 		if (!deploy?.artifact || !deploy.seq) return null;
 		const days = Math.max(1, Math.ceil((deps.now() - deploy.at) / DAY_MS) + 1);
 		const diff = await buildDiff(deploy.artifact, previous?.artifact ?? null, { days: Math.min(days, 30), limit: 15 });
+		// A base lint that was cut short misses some of its issues, so the new build's would look new: no alert from it.
+		if (diff.baseTruncated) return { deploy, base: previous?.artifact ?? null, diff: { ...diff, newIssues: [] } };
 		return { deploy, base: previous?.artifact ?? null, diff };
 	}
 
 	// Routes ------------------------------------------------------------------------------------------------------------
 
-	async function handle(req: Request, path: string, url: URL, ip = ""): Promise<Response> {
-		if (path === "/v1/mcp") return mcp(req, ip);
+	/** The route's token cost (ROUTE_COST). */
+	function routeCost(path: string): number {
+		if (path === "/v1/recordings/ui-lint") return ROUTE_COST["ui-lint-recent"] as number;
+		if (path === "/v1/recordings/ui-lint/diff") return ROUTE_COST.diff as number;
+		if (path === "/v1/recordings/build-report") return ROUTE_COST["build-report"] as number;
+		if (path.startsWith("/v1/recordings/last-screens")) return ROUTE_COST["last-screens"] as number;
+		return ROUTE_COST[path.slice(path.lastIndexOf("/") + 1)] ?? 1;
+	}
+
+	/** A refusal as an answer: 429 / 503 with retry-after. */
+	const refused = (e: WorkRefused) => json(e.status, { error: e.message }, { "retry-after": String(e.retryAfter) });
+
+	/**
+	 * The routes. `who` names the caller for the work limits (a key id, a user, the address; never a credential),
+	 * default the address.
+	 */
+	async function handle(req: Request, path: string, url: URL, ip = "", who = ip): Promise<Response> {
+		if (path === "/v1/mcp") return mcp(req, ip, who);
 		if (req.method !== "GET" && req.method !== "HEAD") return json(405, { error: "GET only" });
 		const input = Object.fromEntries(url.searchParams);
 		try {
+			gate.take(`replays:${who}`, routeCost(path));
 			if (path === "/v1/recordings/ui-lint") return json(200, await lintRecent(input));
 			if (path === "/v1/recordings/ui-lint/diff") {
 				if (typeof input.art !== "string" || !input.art) return json(400, { error: "art (the new build's artifact id) is required; base defaults to the deploy before it" });
@@ -511,7 +623,12 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 				return json(200, { sessions: r.sessions });
 			}
 			const m = /^\/v1\/recordings\/([^/]+)\/(frame\.png|sheet\.png|ui|ui-lint|summary)$/.exec(path) as RegExpExecArray;
-			const sid = decodeURIComponent(m[1] as string);
+			let sid: string;
+			try {
+				sid = decodeURIComponent(m[1] as string);
+			} catch {
+				throw new HttpError(400, "sid is not a valid URL component");
+			}
 			if (m[2] === "frame.png") return png((await frame(sid, input)).png);
 			if (m[2] === "sheet.png") return png((await sheet(sid, input)).png);
 			if (m[2] === "ui") return json(200, nodesAt(await replay(sid, input), parseMoment(input.t)));
@@ -519,6 +636,7 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 			return json(200, await summary(sid, input));
 		} catch (error) {
 			if (error instanceof HttpError) return json(error.status, { error: error.message });
+			if (error instanceof WorkRefused) return refused(error);
 			throw error;
 		}
 	}
@@ -795,11 +913,25 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 
 	type RpcMessage = { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
 
+	/** A message's tool, when it is a tools/call of a known one. */
+	const toolOf = (msg: unknown) => {
+		if (!msg || typeof msg !== "object" || (msg as RpcMessage).method !== "tools/call") return undefined;
+		const name = String((msg as RpcMessage).params?.name ?? "");
+		return TOOLS.find((t) => t.name === name);
+	};
+	/** What a message costs in work tokens (only tool calls cost anything). */
+	const costOf = (msg: unknown) => {
+		const tool = toolOf(msg);
+		return tool ? (TOOL_COST[tool.name] ?? 1) : 0;
+	};
+
 	async function rpc(msg: RpcMessage, caller: Caller): Promise<Record<string, unknown> | null> {
-		const id = msg.id ?? null;
+		// checked before anything reads it: a batch may hold null, numbers, strings
+		const valid = !!msg && typeof msg === "object" && !Array.isArray(msg);
+		const id = valid && (typeof msg.id === "string" || typeof msg.id === "number") ? msg.id : null;
 		const ok = (result: unknown) => ({ jsonrpc: "2.0", id, result });
 		const fail = (code: number, message: string) => ({ jsonrpc: "2.0", id, error: { code, message } });
-		if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") return fail(-32600, "invalid request");
+		if (!valid || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") return fail(-32600, "invalid request");
 		const isNotification = msg.id === undefined;
 		switch (msg.method) {
 			case "initialize": {
@@ -814,12 +946,19 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 				const name = String(msg.params?.name ?? "");
 				const tool = TOOLS.find((t) => t.name === name);
 				if (!tool) return fail(-32602, `unknown tool ${JSON.stringify(name)}`);
-				const args = (msg.params?.arguments && typeof msg.params.arguments === "object" ? msg.params.arguments : {}) as Record<string, unknown>;
+				const args = (msg.params?.arguments && typeof msg.params.arguments === "object" && !Array.isArray(msg.params.arguments) ? msg.params.arguments : {}) as Record<string, unknown>;
+				const started = performance.now();
+				const done = (ok: boolean, status?: number) => deps.audit?.(caller, { tool: tool.name, ok, ms: Math.round(performance.now() - started), ...(status ? { status } : {}) });
 				try {
-					return ok({ content: await tool.call(args, caller) });
+					const content = await tool.call(args, caller);
+					done(true);
+					return ok({ content });
 				} catch (error) {
-					// tool errors go back to the model as results it can act on
-					return ok({ content: [text(error instanceof HttpError ? error.message : `failed: ${(error as Error).message}`)], isError: true });
+					const status = error instanceof HttpError || error instanceof WorkRefused ? error.status : 500;
+					done(false, status);
+					// tool errors go back to the model as results it can act on (no internals: a crash says only that)
+					const message = error instanceof HttpError || error instanceof WorkRefused ? error.message : "failed: internal error";
+					return ok({ content: [text(message)], isError: true });
 				}
 			}
 			default:
@@ -828,22 +967,46 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 		}
 	}
 
-	async function mcp(req: Request, ip = ""): Promise<Response> {
-		const caller: Caller = { req, ip };
+	async function mcp(req: Request, ip = "", who = ip): Promise<Response> {
+		const caller: Caller = { req, ip, who };
 		if (req.method === "GET" || req.method === "DELETE") return new Response(null, { status: 405, headers: { allow: "POST" } });
 		if (req.method !== "POST") return json(405, { error: "POST only" });
-		const raw = await req.text();
-		if (raw.length > 256 * 1024) return json(413, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "body too large" } });
+		const tooLarge = () => json(413, { jsonrpc: "2.0", id: null, error: { code: -32600, message: `body over ${MCP_BODY_MAX} bytes` } });
+		// bytes, not characters, and the declared length before reading any of it
+		const bytes = await readCapped(req, MCP_BODY_MAX);
+		if (!bytes) return tooLarge();
 		let body: unknown;
 		try {
-			body = JSON.parse(raw);
+			body = JSON.parse(new TextDecoder().decode(bytes));
 		} catch {
 			return json(400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } });
 		}
+		const messages = Array.isArray(body) ? body : [body];
+		if (Array.isArray(body) && (body.length === 0 || body.length > 20)) return json(400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "a batch holds 1 to 20 messages" } });
+		// Every tool call in the request pays up front (a batch of N calls costs N calls), or none of it runs.
+		try {
+			gate.take(`replays:${who}`, messages.reduce((n: number, m) => n + costOf(m), 0));
+		} catch (error) {
+			if (!(error instanceof WorkRefused)) throw error;
+			for (const m of messages) {
+				const tool = toolOf(m);
+				if (tool) deps.audit?.(caller, { tool: tool.name, ok: false, ms: 0, status: 429 });
+			}
+			return json(429, { jsonrpc: "2.0", id: null, error: { code: -32000, message: error.message } }, { "retry-after": String(error.retryAfter) });
+		}
 		if (Array.isArray(body)) {
-			if (body.length > 20) return json(400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "at most 20 messages in a batch" } });
-			const answers = (await Promise.all(body.map((m) => rpc(m as RpcMessage, caller)))).filter((a) => a !== null);
-			return answers.length ? json(200, answers) : new Response(null, { status: 202 });
+			// in order, two at a time (the heavy ones wait for a slot anyway)
+			const answers: (Record<string, unknown> | null)[] = new Array(messages.length).fill(null);
+			let next = 0;
+			const worker = async () => {
+				while (next < messages.length) {
+					const at = next++;
+					answers[at] = await rpc(messages[at] as RpcMessage, caller);
+				}
+			};
+			await Promise.all([worker(), worker()]);
+			const out = answers.filter((a) => a !== null);
+			return out.length ? json(200, out) : new Response(null, { status: 202 });
 		}
 		const answer = await rpc(body as RpcMessage, caller);
 		return answer ? json(200, answer) : new Response(null, { status: 202 });
