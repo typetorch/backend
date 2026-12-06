@@ -552,6 +552,18 @@ describe("the player detail's Bans view", () => {
 		expect(within(region).getByRole("alertdialog")).toBeTruthy();
 	});
 
+	it("reading again shows why it failed", async () => {
+		const read = vi.spyOn(api, "playerBans").mockResolvedValue(free);
+		mount(`?pid=${ALPHA}&view=bans`);
+		const region = await detail();
+		const button = await within(region).findByRole("button", { name: "Read again from Roblox" });
+		read.mockRejectedValueOnce(new ApiError(502, "Roblox didn't answer", "/x"));
+		fireEvent.click(button);
+		expect((await within(region).findByRole("alert")).textContent).toContain("Roblox didn't answer");
+		fireEvent.click(button);
+		await waitFor(() => expect(within(region).queryByRole("alert")).toBeNull());
+	});
+
 	it("admins unban after a confirmation", async () => {
 		vi.spyOn(api, "playerBans").mockResolvedValue(banned(true));
 		const unban = vi.spyOn(api, "unbanPlayer").mockResolvedValue({ ok: true, pid: ALPHA, uid: 4242, current: null });

@@ -5,7 +5,7 @@
  * Admins ban and unban here (BanControls).
  */
 import type { UseQueryResult } from "@tanstack/react-query";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Ban, RefreshCw } from "lucide-react";
 import { EmptyState, QueryState } from "@/components/common";
 import { UserIdLink } from "@/components/Identity";
@@ -135,10 +135,11 @@ export function BansView({ pid, name }: { pid: string; /** The player's Roblox n
 	const mayBan = useAuth()?.role === "admin";
 	const q = usePlayerBans(pid);
 	const client = useQueryClient();
-	const refresh = async () => {
-		const fresh = await api.playerBans(pid, true);
-		client.setQueryData(["player-bans", pid], fresh);
-	};
+	const refresh = useMutation({
+		mutationFn: (of: string) => api.playerBans(of, true),
+		onSuccess: (fresh, of) => client.setQueryData(["player-bans", of], fresh),
+	});
+	const failed = refresh.isError && refresh.variables === pid ? refresh.error.message : undefined;
 	return (
 		<QueryState query={q} loadingRows={3}>
 			{(b) =>
@@ -152,10 +153,15 @@ export function BansView({ pid, name }: { pid: string; /** The player's Roblox n
 							<div className="flex items-center gap-2">
 								<h3 className="text-xs font-medium text-muted-foreground">Now</h3>
 								<span className="ml-auto text-xs text-muted-foreground">read {fmtAgo(b.readAt)}{b.stale ? " (Roblox busy: older answer)" : ""}</span>
-								<Button variant="ghost" size="sm" onClick={() => void refresh()} aria-label="Read again from Roblox">
-									<RefreshCw />
+								<Button variant="ghost" size="sm" onClick={() => refresh.mutate(pid)} disabled={refresh.isPending} aria-label="Read again from Roblox">
+									<RefreshCw className={refresh.isPending ? "animate-spin" : undefined} />
 								</Button>
 							</div>
+							{failed ? (
+								<p role="alert" className="text-sm text-destructive">
+									{failed}
+								</p>
+							) : null}
 							<Current current={b.current} now={Date.now()} />
 							{mayBan && b.uid !== undefined ? <BanControls key={`${pid}:${b.uid}`} pid={pid} uid={b.uid} name={name} banned={isBannedNow(b.current)} /> : null}
 						</section>
