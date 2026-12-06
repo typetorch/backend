@@ -16,7 +16,10 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 
-export class UnsafeUrl extends Error {}
+export class UnsafeUrl extends Error {
+	/** Refused before anything was sent. */
+	readonly code = "UnsafeUrl";
+}
 
 /** IPv4 dotted quad -> 32-bit number, or null. */
 function v4(ip: string): number | null {
