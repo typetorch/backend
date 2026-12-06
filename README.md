@@ -114,8 +114,8 @@ See [Runtime settings](#runtime-settings-the-settings-page).
 | `TYPETORCH_API_KEY` | no | The fleet key, [saved as an API key](#api-keys-and-the-environment) "fleet (from env)" (role **fleet**): game servers write events, heartbeats, deploy reports, alerts and error logs with it. 32+ characters. It reads nothing. Required on an ingest node. |
 | `TYPETORCH_ADMIN_TOKEN` | no | The first admin key, [saved as an API key](#api-keys-and-the-environment) "admin (from env)" (role **admin**): the CLI (Bearer) and the explorer's API key login. Set it to get in the first time, or to recover. 32+ characters; every key in the environment must be **different**. Required on an ingest node. |
 | `TYPETORCH_WEB_VIEWERS` | removed | No longer read. Its UserIds became users with the viewer role once, at the first start of this version (with the Settings page's Viewers list); after that it is ignored with a warning: remove it. See [Read-only access](#read-only-access-the-viewer-role). |
-| `TYPETORCH_LOOKUP_TOKEN` | no | Saved as the API key "lookup (from env)" (role **lookup**), for scripts and LLM agents: it reaches `GET /v1/identity/resolve` (pid <-> UserId) and nothing else. 32+ characters, different from the other keys. See [The lookup token](#the-lookup-token-for-scripts-and-llm-agents). |
-| `TYPETORCH_API_KEY_PREVIOUS` | no | The previous fleet key, for a rotation without downtime (saved as "fleet previous (from env)"; needs `TYPETORCH_API_KEY`): put the old key here, update the games, then revoke it on the Access page and remove the variable. The server prints a reminder at every start while it is set. |
+| `TYPETORCH_LOOKUP_TOKEN` | no | Saved as the API key "lookup (from env)" (role **lookup**), for scripts and LLM agents: it reaches `GET /v1/identity/resolve` (pid <-> UserId) and nothing else. 32+ characters, different from the other keys. See [The lookup key](#the-lookup-key-for-scripts-and-llm-agents). |
+| `TYPETORCH_API_KEY_PREVIOUS` | no | The previous fleet key, for a rotation without downtime (saved as "fleet previous (from env)"; needs `TYPETORCH_API_KEY`): put the old key here and the new one in `TYPETORCH_API_KEY`, then revoke it once the games use the new one. To rotate with the CLI, use `typetorch backend setup --new-key` instead. The server prints a reminder at every start while it is set. |
 | `TYPETORCH_DATA_DIR` | no | Where the data lives. `/data` in Docker, `./data` otherwise. |
 | `PORT`, `HOST` | no | Listen address (8787; `127.0.0.1`, `0.0.0.0` in Docker). |
 | `TYPETORCH_PUBLIC_URL` | no | The public https address, no trailing slash. Used for the Roblox sign-in redirect, `Secure` cookies and origin checks. |
@@ -559,7 +559,8 @@ keys again once the previous one lets go, so a key made or a user removed on the
 ### Named keys: details
 
 - Keys in the admin role all act alike, whether made here or saved from the environment, with two differences for the one
-  saved from `TYPETORCH_ADMIN_TOKEN`: it is never a game key, and it has no per-key rate limit.
+  saved from `TYPETORCH_ADMIN_TOKEN`: it is never a game key, and, like every key saved from the
+  environment, it has no per-key rate limit.
 - The export API (`/v1/admin/export/*`) takes an API key with `data:manage` as a Bearer, never a session or an app token.
 - The CLI's key commands (`typetorch apikeys`) are built against these routes; the routes work today.
 - Rate limit: runtime setting `keys.ratePerMinute` (`TYPETORCH_KEYS_RATE_PER_MINUTE`, default 120) per key, `429 { error: "rate_limited" }` + Retry-After;
@@ -574,7 +575,7 @@ keys again once the previous one lets go, so a key made or a user removed on the
   (DuckDB and Basin). Every call writes a `players.read` audit row (key id and name, role, route template, status, IP, a
   pid count; never the UserId). The admin allow list doesn't apply to these two routes (the key is the gate).
 
-### The lookup token (for scripts and LLM agents)
+### The lookup key (for scripts and LLM agents)
 
 An agent that only needs to turn a pid from a query into a Roblox UserId (or back) should not hold an admin key, which
 reads everything and manages the server. Make it a key with the lookup role (or set `TYPETORCH_LOOKUP_TOKEN`, `openssl rand -hex 32`)
@@ -589,12 +590,12 @@ curl -H "Authorization: Bearer $TYPETORCH_LOOKUP_TOKEN" "https://backend.example
 - `pid` and `uid` take comma-separated lists (or repeat the parameter), at most 100 ids in all; either or both. An unknown
   or erased pid comes back as `uid: null`, an unknown UserId as `pids: []`, in the order asked.
 - The answer holds ids only: no names, avatars or play history.
-- Every other route answers the lookup token `403` before any handler runs, without counting it as a failed login. It
+- Every other route answers a lookup key `403` before any handler runs, without counting it as a failed login. It
   can't read the explorer's data, run SQL, open a server's debug view or erase anyone. `GET /v1/auth/check` answers
   `role: "lookup"` for it.
 - Anyone whose roles give `identity:resolve` can call the route too (a key or user in the admin role); the viewer role can't.
 - `TYPETORCH_ADMIN_ALLOW_IPS` and the 5-failure lockout apply as on admin routes; 60 requests a minute per address.
-- Each call is logged as `identity resolve: <n> pid(s), <m> UserId(s) by <lookup token | admin token | user <UserId>> from <address>`,
+- Each call is logged as `identity resolve: <n> pid(s), <m> UserId(s) by <key <name> | member <UserId>> from <address>`,
   with counts only, never the ids.
 - To revoke it, revoke "lookup (from env)" on the Access page; to rotate it, change the variable and restart.
 
@@ -875,7 +876,7 @@ scope, and a key outside its role's scopes gets `403 { error: "forbidden", need 
 | `GET /v1/admin/users`, `POST /v1/admin/users`, `PATCH /v1/admin/users/<userId>`, `DELETE /v1/admin/users/<userId>` | admin (`access:manage`) | users: Roblox users and their roles; a removal ends their sessions, app tokens and push registrations (`sessionsEnded`) |
 | `GET /v1/admin/permissions` | admin (`access:manage`) | the permission list with descriptions, the roles, the route table |
 | `GET /v1/auth/me` | open | the same as `GET /v1/auth/check`: who the caller is, its `permissions` and `roles` |
-| `GET /v1/identity/resolve` | admin, lookup | `?pid=a,b&uid=1,2` (<= 100): `{ byPid: [{ pid, uid \| null }], byUid: [{ uid, pids }] }`; the [lookup token](#the-lookup-token-for-scripts-and-llm-agents)'s only route |
+| `GET /v1/identity/resolve` | admin, lookup | `?pid=a,b&uid=1,2` (<= 100): `{ byPid: [{ pid, uid \| null }], byUid: [{ uid, pids }] }`; the [lookup key](#the-lookup-key-for-scripts-and-llm-agents)'s only route |
 | `GET /v1/identity/<pid>/profile` | admin, web | the pid's UserId and its Roblox username, display name and headshot, looked up by the server (see [Player profiles](#player-profiles)) |
 | `GET /v1/errors`, `GET /v1/errors/<fp>`, `GET /v1/errors/<fp>/players` | admin, web | error kinds with counts; one kind; the players who hit it |
 | `GET /v1/errors/drop-rules`, `POST /v1/errors/drop-rules/preview` | admin, web / admin | the [drop rules](#error-logs) with drops per rule; a preview of what one expression would drop (owners) |
@@ -919,7 +920,7 @@ scope, and a key outside its role's scopes gets `403 { error: "forbidden", need 
 | `GET /v1/notify/recent?limit=&kind=` | admin | the newest sends of everyone (1..500, default 100), with the cached name, the player's opt-in state and the send's params |
 | `GET /v1/notify/users?state=&q=&limit=&cursor=&format=csv` | admin | the opt-in list: `state` subscribed (default) \| not_subscribed \| unknown \| muted, one keyset page (1..200, default 50, `next` cursor) and the counts of every state (+ subscribed this week, cached 15 s); `q` a UserId or a cached name; `format=csv` the whole state, at most 10 000 rows (`x-truncated: 1` past that), 6 a minute, audited as `notify.users.export` (counts only) |
 | `POST /v1/erasure` | Roblox signature, or admin | Right to Erasure |
-| `GET /v1/auth/check` | open (rate limited) | `{ ok, role: "game" \| "admin" \| "web", via, user?, service, version, parts: { analytics, fleet }, dashboard? }`; the lookup token gets `{ ok, role: "lookup", via, routes }`; `401 { login: { token, roblox, typetorch?, dashboard? } }` without valid credentials (`dashboard`: the typetorch.dev issuer's origin, only while that login is on) |
+| `GET /v1/auth/check` | open (rate limited) | `{ ok, role: "game" \| "admin" \| "web", via, user?, service, version, parts: { analytics, fleet }, dashboard? }`; a lookup key gets `{ ok, role: "lookup", via, routes }`; `401 { login: { token, roblox, typetorch?, dashboard? } }` without valid credentials (`dashboard`: the typetorch.dev issuer's origin, only while that login is on) |
 | `POST /v1/auth/login`, `POST /v1/auth/logout` | open / session | explorer session |
 | `GET /v1/auth/roblox/start`, `/callback` | open (rate limited) | Sign in with Roblox |
 | `GET /auth/typetorch/start`, `/callback` | open (rate limited, lockout) | [Sign in with typetorch.dev](#sign-in-with-typetorchdev); 404 while `TYPETORCH_CENTRAL_LOGIN` is off (so are the next rows) |
@@ -946,7 +947,7 @@ the route table in `src/server/openapi.ts`; `GET /docs` is Swagger UI over it (t
 with SRI, under its own CSP; "Authorize" takes an API key, or uses your explorer session);
 `GET /llms.txt` tells an LLM agent what this server is and links the spec, this README, the
 [TypeTorch docs](https://github.com/typetorch/docs) and the source. Point an agent at `https://<backend>/llms.txt` (and give it
-the [lookup token](#the-lookup-token-for-scripts-and-llm-agents) rather than an admin key when that is all it needs). The
+the [lookup key](#the-lookup-key-for-scripts-and-llm-agents) rather than an admin key when that is all it needs). The
 links are absolute when `TYPETORCH_PUBLIC_URL` is set, relative otherwise; under the explorer's prefix (`/api/docs`) the spec's
 server is `/api`. They hold no data or settings, and answer `404` outside `TYPETORCH_ADMIN_ALLOW_IPS` like the explorer.
 A new route goes into `ROUTES` in `src/server/openapi.ts`: `test/openapi.test.ts` fails when `app.ts` answers a path the
@@ -992,9 +993,8 @@ Things to know: the container runs as the non-root `bun` user (uid 1000), so a *
 it (`chown 1000:1000`; a named volume just works). On `SIGTERM` the server closes DuckDB and SQLite and exits within
 seconds (below). Give the container at least 1 GB; DuckDB takes `TYPETORCH_MEMORY_LIMIT` (400 MB) of it. Back up the volume
 (`events/`, `recordings/`, `rollups/`, `raw/archive/`, `fleet.sqlite`, `notify.db`, `access.json`, `notify-keys.json`, `runtime-settings.json`: it holds the alert webhook URL,
-so keep the backup as secret as the env), or use the built-in [backups](#backups-and-restore), which are safe while the server runs. Rotating the API key: put the new one in
-`TYPETORCH_API_KEY`, the old in `TYPETORCH_API_KEY_PREVIOUS`, update the games (`typetorch backend setup`), then revoke
-"fleet previous (from env)" and remove the variable. Locally, `docker compose -f compose.yaml -f compose.local.yaml up --build` publishes 127.0.0.1:8787.
+so keep the backup as secret as the env), or use the built-in [backups](#backups-and-restore), which are safe while the server runs. Rotating the games' key: `typetorch backend setup --new-key`
+(a plain `backend setup` keeps a key that still works), then revoke the old one on the Access page once no server uses it. Locally, `docker compose -f compose.yaml -f compose.local.yaml up --build` publishes 127.0.0.1:8787.
 
 ### Deploys on Coolify (rolling updates)
 
@@ -1145,7 +1145,7 @@ version (the per-day hash is DuckDB's `hash()`; one backend version pins one Duc
 5. When the report is all `match`: keep a last [backup](#backups-and-restore) of the old server, then turn it off. The public
    domain can move to the new server later.
 
-Not moved: the raw archives (the same rows again), the API keys made here (make them again; the ones in the environment are saved again),
+Not moved: users and custom roles (add them again), the raw archives (the same rows again), the API keys made here (make them again; the ones in the environment are saved again),
 `instance.key` (the new server has its own: Sign in with typetorch.dev needs **Add project** again for the new fingerprint),
 the alert webhook URL (enter it again on the Settings page), the admin allow list and API key login (guarded settings: set
 them again on purpose), notifications (`notify.db`).
@@ -3131,7 +3131,7 @@ username on the row: the explorer resolves pid -> user through `identities`.
   player (support) and answer Right to Erasure without a DataStore read. It is never part of the events, Parquet files,
   rollups, raw archives or Basin, and goes to one place only: Roblox itself, when an admin opens a player's detail (the
   server asks Roblox's public APIs for that UserId's name and headshot, without the pid; the answer stays in memory, see
-  [Player profiles](#player-profiles)). The [lookup token](#the-lookup-token-for-scripts-and-llm-agents), when set, also
+  [Player profiles](#player-profiles)). The [lookup key](#the-lookup-key-for-scripts-and-llm-agents), when set, also
   hands the bare pid <-> UserId link to whoever holds it (an agent of the dev's own); that is still the dev's own tooling
   only while the agent keeps it there.
 - **Erasure removes them**: the webhook (or `POST /v1/erasure` by pid) deletes the pid's rows everywhere, then the

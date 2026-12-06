@@ -193,7 +193,7 @@ describe("Access panel", { timeout: 20_000 }, () => {
 		const add = vi.spyOn(api, "addUser").mockResolvedValue(users[0] as AccessUser);
 		const remove = vi.spyOn(api, "removeUser").mockResolvedValue({ ok: true, userId: 4004, sessionsEnded: 1 });
 		mount({ url: "/settings?tab=access&access=users" });
-		expect(await screen.findByText("CLI owner sync")).toBeTruthy();
+		expect(await screen.findByText("CLI (owner)")).toBeTruthy();
 		expect(screen.getByText("migrated")).toBeTruthy();
 		expect(screen.getByText("explorer")).toBeTruthy();
 		expect(screen.getByText("(you)")).toBeTruthy();

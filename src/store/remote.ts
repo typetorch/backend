@@ -42,7 +42,7 @@ export class RemoteStore implements Store {
 
 	constructor(private readonly config: RemoteStoreConfig) {
 		this.base = baseUrl(config.url);
-		if (!config.token) throw new Error("the analytics server's admin token is required");
+		if (!config.token) throw new Error("an API key of the analytics server is required");
 	}
 
 	async query<N extends QueryName>(name: N, filters?: Filters, options?: QueryOptions<N>): Promise<QueryResult<N>> {

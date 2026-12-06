@@ -305,9 +305,9 @@ const ERRORS_MAX_BODY = 512 * 1024;
 const ERRORS_MAX_INFLATE = 2 * 1024 * 1024;
 /** The OAuth state cookie. */
 /** The answer to the web role on a route that changes something or is for owners. */
-const READ_ONLY = "read-only access: this needs the admin token or an owner's session";
+const READ_ONLY = "read-only access: your roles don't allow this";
 /** The answer to the lookup token anywhere but GET /v1/identity/resolve. */
-const LOOKUP_ONLY = "the lookup token only reaches GET /v1/identity/resolve";
+const LOOKUP_ONLY = "a lookup key only reaches GET /v1/identity/resolve";
 /** GET /v1/identity/resolve: pids and UserIds per request, and requests per address per minute. */
 const RESOLVE_MAX = 100;
 const RESOLVE_PER_MINUTE = 60;
@@ -1560,10 +1560,10 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	async function resolveIdentity(req: Request, url: URL, ip: string): Promise<Response> {
 		// The gate let an identity:resolve caller through (permissions.ts ROUTES).
 		const principal = gatedPrincipals.get(req);
-		if (!principal) return json(401, { error: "admin token required" });
+		if (!principal) return json(401, { error: "not signed in: this needs an API key or a session" });
 		const user = "user" in principal ? principal.user : undefined;
 		const key = principal.via === "bearer" ? principal.key : undefined;
-		const caller = user?.kind === "roblox" ? `member ${user.userId}` : key?.origin === "env:admin" ? "admin token" : key?.origin === "env:lookup" ? "lookup token" : key ? `key ${key.name}` : "admin token";
+		const caller = user?.kind === "roblox" ? `member ${user.userId}` : key ? `key ${key.name}` : "session";
 		if (req.method !== "GET") return json(405, { error: "GET only" });
 		if (!resolveLimiter.take(ip)) return tooMany(resolveLimiter.retryAfter(ip));
 		const list = (name: string) => [...new Set(url.searchParams.getAll(name).flatMap((v) => v.split(",")).map((v) => v.trim()).filter(Boolean))];
@@ -2199,7 +2199,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		} else if (!pids.length) {
 			logErasure(w.layout.erasure, { source: "webhook", notification: request.notificationId, outcome: "no identity row and no Open Cloud key for the DataStore lookup" });
 			webhook("pending: no pid known");
-			return json(202, { ok: true, pending: "no pid known for this UserId: configure OPENCLOUD_API_KEY and TYPETORCH_UNIVERSE_ID, or erase by pid with the admin token" });
+			return json(202, { ok: true, pending: "no pid known for this UserId: configure OPENCLOUD_API_KEY and TYPETORCH_UNIVERSE_ID, or erase by pid with an admin API key" });
 		}
 		if (!pids.length) {
 			logErasure(w.layout.erasure, { source: "webhook", notification: request.notificationId, outcome: "no pid link (already anonymous)" });
@@ -3676,7 +3676,7 @@ ${goesTo}
 		// The gate let a players:read caller through. One who reads the explorer sees every event there anyway, so the
 		// support allow-list binds only the others (support keys).
 		const principal = gatedPrincipals.get(req);
-		if (!principal) return json(401, { error: "admin token required" });
+		if (!principal) return json(401, { error: "not signed in: this needs an API key or a session" });
 		const named = principal.via === "bearer" && principal.key && !principal.key.builtIn ? principal.key : undefined;
 		const caller: { key?: CallerKey; admin: boolean; principal: Principal } = { ...(named ? { key: named } : {}), admin: can(principal, "explorer:read"), principal };
 		let pidCount = 0;
@@ -3927,7 +3927,7 @@ ${goesTo}
 	/** The answer to a caller without the permission: the legacy words for the env tokens and sessions, else forbidden. */
 	function refusal(principal: Principal, need: Permission | "admin"): Response {
 		const origin = principal.via === "bearer" ? principal.key?.origin : undefined;
-		if (origin !== undefined && ENV_FLEET_ORIGINS.has(origin)) return json(401, { error: "admin token required (the API key can write, not read)", need });
+		if (origin !== undefined && ENV_FLEET_ORIGINS.has(origin)) return json(401, { error: "this API key can write game data, not read: use a key or a session whose roles allow it", need });
 		if (origin === "env:lookup") return json(403, { error: LOOKUP_ONLY, need });
 		if (principal.via === "cookie" || (principal.via === "bearer" && "mobile" in principal && principal.mobile)) return json(403, { error: READ_ONLY, need });
 		return json(403, { error: "forbidden", need });
@@ -3969,7 +3969,7 @@ ${goesTo}
 				}
 				failedAuth(ip, "admin request", "bearer");
 			}
-			return json(401, { error: "admin token required" });
+			return json(401, { error: "not signed in: this needs an API key or a session" });
 		}
 		// Who called, for the audit entry `handle` writes after the route (a write by this caller is recorded).
 		if (principal.role !== "game") noteAudit(req, { principal });
@@ -4008,7 +4008,7 @@ ${goesTo}
 	/** The principal the gate let through for this request (every gated handler has one). */
 	function gated(req: Request): { principal: SignedIn } | { response: Response } {
 		const principal = gatedPrincipals.get(req);
-		if (!principal || (principal.role !== "admin" && principal.role !== "web")) return { response: json(401, { error: "admin token required" }) };
+		if (!principal || (principal.role !== "admin" && principal.role !== "web")) return { response: json(401, { error: "not signed in: this needs an API key or a session" }) };
 		return { principal: principal as SignedIn };
 	}
 

@@ -109,7 +109,7 @@ describe("MigrationCard", () => {
 		const button = screen.getByRole("button", { name: /Start the move/ });
 		expect((button as HTMLButtonElement).disabled).toBe(true);
 		fireEvent.change(screen.getByLabelText("Old server URL"), { target: { value: "https://old.example.com" } });
-		const token = screen.getByLabelText("Old server's admin token") as HTMLInputElement;
+		const token = screen.getByLabelText("Old server's admin API key") as HTMLInputElement;
 		expect(token.type).toBe("password");
 		fireEvent.change(token, { target: { value: "fake-old-token" } });
 		fireEvent.change(screen.getByLabelText("Rows per second"), { target: { value: "5000" } });

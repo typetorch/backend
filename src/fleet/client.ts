@@ -113,7 +113,7 @@ export function createFleetClient(config: FleetClientConfig): FleetClient {
 			}
 		},
 		stream(onEvent, options = {}) {
-			if (!config.token) throw new Error("the fleet API admin token is required for the stream");
+			if (!config.token) throw new Error("an API key is required for the fleet stream");
 			const controller = new AbortController();
 			const path = `/v1/fleet/stream${qs({ branch: options.branch, types: options.types?.join(",") })}`;
 			const done = (async () => {

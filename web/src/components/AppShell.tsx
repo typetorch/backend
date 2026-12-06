@@ -41,7 +41,7 @@ function ServerStatus() {
 		const e = health.error;
 		text =
 			e instanceof ApiError && e.status === 503
-				? "no admin token"
+				? "no API key"
 				: e instanceof ApiError && (e.status === 502 || e.status === 504 || e.status === 0)
 					? "server down"
 					: "error";

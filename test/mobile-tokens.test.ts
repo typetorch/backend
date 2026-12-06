@@ -113,7 +113,7 @@ describe("mobile app tokens", () => {
 		// Listed (no hash, no secret), audited without the token.
 		const list = await asJson(await h.call("/v1/auth/mobile/tokens", { headers: bearer(ADMIN) }));
 		expect(list.tokens.find((t: { id: string }) => t.id === body.id)).toMatchObject({ device: "My phone", role: "admin", user: { kind: "key", name: "admin (from env)" } });
-		expect(JSON.stringify(list)).not.toContain(body.token.split("_")[2]);
+		expect(JSON.stringify(list)).not.toContain(body.token.split("_").slice(2).join("_"));
 		expect(JSON.stringify(list)).not.toMatch(/hash/);
 		const audit = await asJson(await h.call("/v1/admin/audit?action=mobile.*", { headers: bearer(ADMIN) }));
 		expect(audit.entries.some((e: { action: string; details: { mobile?: string } }) => e.action === "mobile.token.mint" && e.details?.mobile === body.id)).toBe(true);

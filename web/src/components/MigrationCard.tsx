@@ -152,7 +152,7 @@ function StartForm() {
 					<Input id="migrate-url" className="h-8" inputMode="url" autoComplete="off" spellCheck={false} placeholder="https://old.example.com" value={url} aria-invalid={urlBad || undefined} onChange={(e) => setUrl(e.target.value)} />
 				</div>
 				<div className="min-w-0 space-y-1.5">
-					<Label htmlFor="migrate-token">Old server's admin token</Label>
+					<Label htmlFor="migrate-token">Old server's admin API key</Label>
 					<Input id="migrate-token" className="h-8" type="password" autoComplete="off" spellCheck={false} placeholder="sent once, never shown again" value={token} onChange={(e) => setToken(e.target.value)} />
 				</div>
 				<div className="min-w-0 space-y-1.5">

@@ -168,7 +168,7 @@ describe("Backend stats page", () => {
 	});
 
 	it("shows the server's error when the stats can't load", async () => {
-		vi.spyOn(api, "backendStats").mockRejectedValue(new ApiError(403, "read-only access: this needs the admin token or an owner's session", "/v1/admin/stats"));
+		vi.spyOn(api, "backendStats").mockRejectedValue(new ApiError(403, "read-only access: your roles don't allow this", "/v1/admin/stats"));
 		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 		render(
 			<QueryClientProvider client={client}>

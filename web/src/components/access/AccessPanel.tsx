@@ -36,10 +36,10 @@ export type AccessTab = (typeof ACCESS_TABS)[number];
 const TAB_TITLES: Record<AccessTab, string> = { keys: "API keys", roles: "Roles", users: "Users", devices: "Devices" };
 
 /** Where a user row came from, in plain words. */
-export const SOURCE_TEXT: Record<AccessUserSource, string> = { explorer: "explorer", cli: "CLI owner sync", migrated: "migrated" };
+export const SOURCE_TEXT: Record<AccessUserSource, string> = { explorer: "explorer", cli: "CLI (owner)", migrated: "migrated" };
 const SOURCE_TITLE: Record<AccessUserSource, string> = {
 	explorer: "Added in the explorer (or the CLI's users add)",
-	cli: "Added by the CLI's owner sync (typetorch settings)",
+	cli: "Added by the CLI as a project owner",
 	migrated: "Carried over once from the old sign-in lists",
 };
 

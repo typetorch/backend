@@ -191,7 +191,7 @@ export class BackendSource implements MigrationSource {
 			}
 			if (res.ok) return res;
 			const text = clean(await res.text().catch(() => ""));
-			if (res.status === 401 || res.status === 403) throw new MigrateHttpError(`the old server refused the token (${res.status}): give its admin token (a Bearer, not a browser session)`, res.status, true);
+			if (res.status === 401 || res.status === 403) throw new MigrateHttpError(`the old server refused the token (${res.status}): give an admin API key of it (a Bearer, not a browser session)`, res.status, true);
 			if (res.status === 404) throw new MigrateHttpError(`the old server has no ${path.split("?")[0]} (404): update it to a backend with the export API first`, 404, true);
 			if (res.status === 429 && throttled < 10_000) {
 				throttled++;
@@ -708,7 +708,7 @@ export class Migration {
 		}
 		if (from.kind !== "backend") throw new MigrateError('from.kind is "backend" or "basin"', 400);
 		const url = checkSourceUrl(from.url);
-		if (typeof from.token !== "string" || from.token.length < 32 || from.token.length > 4096 || /\s/.test(from.token)) throw new MigrateError("from.token is the old server's admin token (32+ characters)", 400);
+		if (typeof from.token !== "string" || from.token.length < 32 || from.token.length > 4096 || /\s/.test(from.token)) throw new MigrateError("from.token is an admin API key of the old server (32+ characters)", 400);
 		return { direction: "from-backend", source: { kind: "backend", url }, token: from.token };
 	}
 
