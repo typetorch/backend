@@ -19,6 +19,7 @@ import { alertEnvNames, alertSettingsFromEnv, BACKEND_ALERTS_ENV, type BackendAl
 import { FLEET_NEW_JOBS_PER_MINUTE } from "../fleet/http.ts";
 import { applyLegacyEnv } from "../legacy-env.ts";
 import { parseIpRules, type IpRule } from "./ipfilter.ts";
+import { staticUrlProblem } from "./safe-fetch.ts";
 
 export type ServerPart = "analytics" | "fleet";
 
@@ -147,6 +148,11 @@ export interface ServerConfig {
 	 * goes to Expo Go never gets the admin role.
 	 */
 	mobileDevRedirects: false | MobileDevRedirects;
+	/**
+	 * TYPETORCH_MIGRATE_ALLOW_PRIVATE: a migration may read from (or send to) a loopback or private address. Off in
+	 * production (NODE_ENV=production) unless set to 1; on elsewhere (tests and local runs migrate between local servers).
+	 */
+	migrateAllowPrivate: boolean;
 	/** Failed logins per IP before a 429 and the window they count in, ms. */
 	loginMaxFailures: number;
 	loginWindowMs: number;
@@ -509,6 +515,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2), realEnv: Reco
 	if (role === "main" && !parts.has("analytics")) throw new Error("TYPETORCH_ROLE=main loads the ingest nodes' files into DuckDB: it needs the analytics part (TYPETORCH_PARTS unset, or analytics,fleet)");
 	const universe = env.TYPETORCH_UNIVERSE_ID;
 	if (env.TYPETORCH_ALERT_WEBHOOK_URL && !isHttpsUrl(env.TYPETORCH_ALERT_WEBHOOK_URL)) throw new Error("TYPETORCH_ALERT_WEBHOOK_URL must be an https:// URL");
+	if (env.TYPETORCH_ALERT_WEBHOOK_URL && staticUrlProblem(env.TYPETORCH_ALERT_WEBHOOK_URL)) throw new Error("TYPETORCH_ALERT_WEBHOOK_URL must be a public https:// address (not a private, loopback or link-local one)");
 	const format = env.TYPETORCH_ALERT_WEBHOOK_FORMAT;
 	if (format && !["discord", "slack", "json"].includes(format)) throw new Error("TYPETORCH_ALERT_WEBHOOK_FORMAT is discord, slack or json");
 	const levels = new Set(
@@ -637,6 +644,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2), realEnv: Reco
 		mobileTokenDays: Math.min(90, Math.max(30, Math.round(num(env, "TYPETORCH_MOBILE_TOKEN_DAYS", 60, 1, 3650)))),
 		mobileTokenMaxDays: 180,
 		mobileDevRedirects: parseMobileDevRedirects(env.TYPETORCH_MOBILE_DEV_REDIRECTS),
+		migrateAllowPrivate: env.TYPETORCH_MIGRATE_ALLOW_PRIVATE !== undefined && env.TYPETORCH_MIGRATE_ALLOW_PRIVATE !== "" ? /^(1|on|true|yes)$/i.test(env.TYPETORCH_MIGRATE_ALLOW_PRIVATE) : env.NODE_ENV !== "production",
 		loginMaxFailures: num(env, "TYPETORCH_LOGIN_MAX_FAILURES", 5, 1, 1000),
 		loginWindowMs: num(env, "TYPETORCH_LOGIN_WINDOW_MINUTES", 15, 0.01, 24 * 60) * 60_000,
 		liveMaxClients: num(env, "TYPETORCH_LIVE_MAX_CLIENTS", 20, 1, 1000),
@@ -826,7 +834,10 @@ function dropRulesFromEnv(raw: string | undefined, warnings: string[]): ErrorDro
 	try {
 		const parsed = JSON.parse(raw) as unknown;
 		const list = Array.isArray(parsed) ? parsed.map((r, i) => (typeof r === "string" ? { id: `env${i + 1}`, expr: r, on: true } : r)) : parsed;
-		return checkDropRules(list);
+		const disabled: { id: string; why: string }[] = [];
+		const rules = checkDropRules(list, { disabled });
+		for (const d of disabled) warnings.push(`TYPETORCH_ERROR_DROP_RULES: rule ${d.id} is switched off: ${d.why}`);
+		return rules;
 	} catch (error) {
 		warnings.push(`TYPETORCH_ERROR_DROP_RULES is ignored: ${(error as Error).message.slice(0, 200)}`);
 		return [];

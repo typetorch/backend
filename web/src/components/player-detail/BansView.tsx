@@ -2,18 +2,20 @@
  * The player's Roblox bans (GET /v1/players/<pid>/bans: Open Cloud user restrictions, read by the backend): the current
  * experience-wide ban on top, then every ban and unban Roblox logged (the whole experience or one place; by a person or a
  * game server script such as the anti-cheat). Sessions with sensitive:read also see the private reason and who banned; the viewer role doesn't.
- * Read only: banning stays in Creator Hub or the mobile app.
+ * Sessions with players:ban ban and unban here (BanControls).
  */
 import type { UseQueryResult } from "@tanstack/react-query";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Ban, RefreshCw } from "lucide-react";
 import { EmptyState, QueryState } from "@/components/common";
 import { UserIdLink } from "@/components/Identity";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
+import { allows, useAuth } from "@/lib/auth";
 import { fmtAgo, fmtTime } from "@/lib/format";
 import type { BanLog, BanState, PlayerBans } from "@/lib/types";
+import { BanControls } from "./BanControls";
 
 /** "1 h", "3 d", "permanent". */
 export function fmtBanLength(seconds: number | null | undefined): string {
@@ -129,13 +131,15 @@ function History({ history, owner }: { history: BanLog[]; owner: boolean }) {
 	);
 }
 
-export function BansView({ pid }: { pid: string }) {
+export function BansView({ pid, name }: { pid: string; /** The player's Roblox name, when known. */ name?: string | undefined }) {
+	const mayBan = allows(useAuth(), "players:ban");
 	const q = usePlayerBans(pid);
 	const client = useQueryClient();
-	const refresh = async () => {
-		const fresh = await api.playerBans(pid, true);
-		client.setQueryData(["player-bans", pid], fresh);
-	};
+	const refresh = useMutation({
+		mutationFn: (of: string) => api.playerBans(of, true),
+		onSuccess: (fresh, of) => client.setQueryData(["player-bans", of], fresh),
+	});
+	const failed = refresh.isError && refresh.variables === pid ? refresh.error.message : undefined;
 	return (
 		<QueryState query={q} loadingRows={3}>
 			{(b) =>
@@ -149,11 +153,17 @@ export function BansView({ pid }: { pid: string }) {
 							<div className="flex items-center gap-2">
 								<h3 className="text-xs font-medium text-muted-foreground">Now</h3>
 								<span className="ml-auto text-xs text-muted-foreground">read {fmtAgo(b.readAt)}{b.stale ? " (Roblox busy: older answer)" : ""}</span>
-								<Button variant="ghost" size="sm" onClick={() => void refresh()} aria-label="Read again from Roblox">
-									<RefreshCw />
+								<Button variant="ghost" size="sm" onClick={() => refresh.mutate(pid)} disabled={refresh.isPending} aria-label="Read again from Roblox">
+									<RefreshCw className={refresh.isPending ? "animate-spin" : undefined} />
 								</Button>
 							</div>
+							{failed ? (
+								<p role="alert" className="text-sm text-destructive">
+									{failed}
+								</p>
+							) : null}
 							<Current current={b.current} now={Date.now()} />
+							{mayBan && b.uid !== undefined ? <BanControls key={`${pid}:${b.uid}`} pid={pid} uid={b.uid} name={name} banned={isBannedNow(b.current)} /> : null}
 						</section>
 						<section aria-label="History" className="space-y-2">
 							<h3 className="text-xs font-medium text-muted-foreground">History</h3>

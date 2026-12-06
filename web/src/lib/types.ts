@@ -918,6 +918,27 @@ export interface BanLog {
 	privateReason?: string | null;
 }
 
+/** POST /v1/players/<pid>/ban. */
+export interface BanRequest {
+	/** null = permanent. */
+	durationSeconds: number | null;
+	/** Shown to the player. */
+	displayReason: string;
+	privateReason?: string;
+	/** true = their alt accounts are left alone. */
+	excludeAltAccounts: boolean;
+	/** The UserId the confirmation named. */
+	uid: number;
+}
+
+/** The answer of a ban or unban: the new state, without the private reason. */
+export interface BanChanged {
+	ok: true;
+	pid: string;
+	uid: number;
+	current: BanState | null;
+}
+
 export interface PlayerBans {
 	pid: string;
 	linked: boolean;
@@ -2376,6 +2397,7 @@ export type Permission =
 	| "ingest:write"
 	| "identity:resolve"
 	| "players:read"
+	| "players:ban"
 	| "explorer:read"
 	| "analytics:sql"
 	| "sensitive:read"

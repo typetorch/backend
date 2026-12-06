@@ -63,23 +63,45 @@ interface Row {
 const identityOf = (r: Row): Identity => ({ pid: r.pid, uid: Number(r.uid), firstSeen: new Date(Number(r.first_seen)).toISOString(), lastSeen: new Date(Number(r.last_seen)).toISOString() });
 
 export class IdentityStore {
-	private constructor(private readonly db: FleetDb) {}
+	/** Rows refused since the process started because their pid already belongs to another UserId. */
+	conflicts = 0;
+	private lastConflictLog = -Infinity;
 
-	static async open(db: FleetDb): Promise<IdentityStore> {
+	private constructor(
+		private readonly db: FleetDb,
+		private readonly log?: (line: string) => void,
+	) {}
+
+	static async open(db: FleetDb, o: { log?: (line: string) => void } = {}): Promise<IdentityStore> {
 		await db.exec(SCHEMA);
-		return new IdentityStore(db);
+		return new IdentityStore(db, o.log);
 	}
 
-	/** Adds or refreshes rows (a pid keeps its first_seen; the newest UserId wins). Returns rows written. */
+	/**
+	 * Adds or refreshes rows (a pid keeps its first_seen). A pid's UserId never changes once written: a row naming another
+	 * UserId for a known pid (a forged or buggy sender) is refused and counted, so an erasure by UserId still finds every
+	 * pid of that player. Returns rows written.
+	 */
 	async upsert(rows: IdentityRow[]): Promise<number> {
 		let written = 0;
+		let refused = 0;
 		for (const r of rows) {
-			await this.db.run(
+			const changed = await this.db.run(
 				"INSERT INTO identities (pid, uid, first_seen, last_seen) VALUES (?, ?, ?, ?) " +
-					"ON CONFLICT(pid) DO UPDATE SET uid = excluded.uid, first_seen = MIN(first_seen, excluded.first_seen), last_seen = MAX(last_seen, excluded.last_seen)",
+					"ON CONFLICT(pid) DO UPDATE SET first_seen = MIN(first_seen, excluded.first_seen), last_seen = MAX(last_seen, excluded.last_seen) WHERE uid = excluded.uid",
 				[r.pid, r.uid, r.t, r.t],
 			);
-			written++;
+			if (changed.changes) written++;
+			else refused++;
+		}
+		if (refused) {
+			this.conflicts += refused;
+			// at most one line a minute (the pid and UserIds are player data: counts only)
+			const now = Date.now();
+			if (now - this.lastConflictLog > 60_000) {
+				this.lastConflictLog = now;
+				this.log?.(`identities: refused ${refused} row(s) naming another UserId for a known pid (${this.conflicts} since start)`);
+			}
 		}
 		return written;
 	}
