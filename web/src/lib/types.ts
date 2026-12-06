@@ -913,7 +913,7 @@ export interface BanLog {
 	durationSeconds: number | null;
 	displayReason: string | null;
 	excludeAltAccounts: boolean;
-	/** Viewers get "hidden". */
+	/** A session without sensitive:read gets "hidden". */
 	by: { kind: "user"; uid: number } | { kind: "script" } | { kind: "unknown" } | { kind: "hidden" };
 	privateReason?: string | null;
 }
@@ -2362,7 +2362,7 @@ export interface DiskStatus {
 
 // Sign-in (GET /v1/auth/check) -----------------------------------------------------------------------------------------
 
-/** Who is signed in: the admin token, a Roblox member, or a pasted key (plans/38). */
+/** Who is signed in: the admin token, a Roblox user, or a pasted key (plans/38). */
 export type AuthUser = { kind: "token" } | { kind: "roblox"; userId: number; name: string; displayName?: string; avatar?: string; login?: "typetorch.dev" } | { kind: "key"; id: string; name: string };
 
 /** "admin" holds every permission; "web" reads (and maybe more, see permissions); "game" is the fleet key (no explorer). */
@@ -2388,10 +2388,10 @@ export type Permission =
 export interface AuthInfo {
 	ok: true;
 	role: AuthRole;
-	/** What this caller may do (plans/38). Absent from a backend before groups: the role decides then. */
+	/** What this caller may do (plans/38). Absent from an older backend: the role decides then. */
 	permissions?: Permission[];
-	/** The caller's groups (plans/38). */
-	groups?: string[];
+	/** The caller's roles (plans/38). */
+	roles?: string[];
 	/** "cookie" = an explorer session; "bearer" = a token in the request (the dev proxy adds one). */
 	via: "bearer" | "cookie";
 	user?: AuthUser;
@@ -2588,7 +2588,7 @@ export interface SavedQueryInput {
 
 /** "dashboard" = saved on the Settings page; "env" = the environment; "default" = neither (the built-in default). */
 export type SettingSource = "env" | "dashboard" | "default";
-export type SettingKind = "secret" | "choice" | "levels" | "ips" | "users" | "switch" | "number" | "alertRules" | "kindSwitches" | "names" | "dropRules";
+export type SettingKind = "secret" | "choice" | "levels" | "ips" | "switch" | "number" | "alertRules" | "kindSwitches" | "names" | "dropRules";
 
 /** One error drop rule (backend src/errors/drop-rules.ts). */
 export interface ErrorDropRule {
@@ -2729,6 +2729,9 @@ export interface SettingsView {
 	changed?: string[];
 	sessionsEnded?: number;
 }
+
+/** PATCH /v1/admin/settings: the full view, or only what changed for a caller without sensitive:read. */
+export type SettingsSaved = SettingsView | { settings?: undefined; changed: string[]; sessionsEnded?: number };
 
 export interface TestAlertResult {
 	ok: boolean;
@@ -3129,13 +3132,13 @@ export interface ExplainResult {
 	dimensions: { dimension: ExplainDimension; segments: ExplainSegment[]; total: number }[];
 }
 
-// Access: keys, groups, members (plans/38) -----------------------------------------------------------------------------
+// Access: API keys, roles, users (plans/38) ---------------------------------------------------------------------------
 
 /** A key (GET /v1/admin/keys): never its secret or hash. Built-in keys are the environment's tokens. */
 export interface AccessKey {
 	id: string;
 	name: string;
-	groups: string[];
+	roles: string[];
 	permissions: Permission[];
 	/** The old role (plans/31), kept for older clients; "none" when no old role fits. */
 	role: string;
@@ -3154,20 +3157,22 @@ export interface CreatedKey {
 	id: string;
 	key: string;
 	name: string;
-	groups: string[];
+	roles: string[];
 	permissions: Permission[];
 	createdAt: string;
 	expiresAt: string | null;
 }
 
-export interface AccessGroup {
+export interface AccessRole {
 	name: string;
 	description: string;
 	permissions: Permission[];
 	builtIn: boolean;
-	/** Active keys and explorer members in it. */
+	/** false for the fixed built-in roles (admin, fleet); the other built-ins have an editable permission set. */
+	editable: boolean;
+	/** Active keys and users in it. */
 	keys: number;
-	members: number;
+	users: number;
 	createdAt: string | null;
 	createdBy: string | null;
 	updatedAt: string | null;
@@ -3178,19 +3183,21 @@ export interface PermissionInfo {
 	description: string;
 }
 
-export interface GroupList {
-	groups: AccessGroup[];
+/** GET /v1/admin/roles. */
+export interface RoleList {
+	roles: AccessRole[];
 	permissions: PermissionInfo[];
 }
 
-export interface AccessMember {
+/** Where a user row came from: added in the explorer (or the CLI's `users add`), the CLI's owner sync, or migrated once. */
+export type AccessUserSource = "explorer" | "cli" | "migrated";
+
+export interface AccessUser {
 	userId: number;
-	groups: string[];
+	roles: string[];
 	permissions: Permission[];
-	/** explorer: added on this page; settings: the CLI's owner list; env: the Viewers setting. */
-	source: "explorer" | "settings" | "env";
+	source: AccessUserSource;
 	note: string;
 	addedAt: string | null;
 	addedBy: string | null;
-	readOnly: boolean;
 }

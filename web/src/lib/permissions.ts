@@ -4,12 +4,12 @@
  */
 import type { AuthInfo, Permission } from "./types";
 
-/** What a read-only ("web") session holds on a backend from before permissions (plans/38): the viewer group. */
+/** What a read-only ("web") session holds on a backend from before permissions (plans/38): the viewer role. */
 const WEB_PERMISSIONS: readonly Permission[] = ["explorer:read", "analytics:sql"];
 
 /**
  * Whether the session holds a permission (plans/38). The backend says which in `permissions`; an older backend has none,
- * so the role decides: admin holds everything, web what a viewer holds.
+ * so the role decides: admin holds everything, web what the viewer role holds.
  */
 export function can(auth: Pick<AuthInfo, "role" | "permissions"> | null | undefined, permission: Permission): boolean {
 	if (!auth) return false;
@@ -19,7 +19,7 @@ export function can(auth: Pick<AuthInfo, "role" | "permissions"> | null | undefi
 }
 
 /**
- * The session only reads: it holds nothing beyond what a viewer holds (the pages that change something hide their
+ * The session only reads: it holds nothing beyond what the viewer role holds (the pages that change something hide their
  * controls). Pages that need one permission ask `can` instead.
  */
 export function isReadOnly(auth: Pick<AuthInfo, "role" | "permissions"> | null | undefined): boolean {

@@ -1,7 +1,7 @@
 /**
  * The Settings page's Sign in with typetorch.dev section: a read-only line saying whether it is on (it is set in the
  * environment only), this backend's fingerprint, and the browsers trusted for full admin through it, with a revoke
- * button each and a form that trusts this browser with the admin token once. Owners only (the page is).
+ * button each and a form that trusts this browser with the admin token once. access:manage only (the Access tab is).
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ShieldCheck, Trash2 } from "lucide-react";
@@ -124,7 +124,7 @@ export function CentralLoginSection({ info }: { info: CentralLoginInfo | undefin
 						<p className="text-xs text-muted-foreground">
 							{info?.unblessed === "web" || info?.unblessed === "refuse"
 								? `Owners get full admin only on a trusted browser; elsewhere they get ${info.unblessed === "refuse" ? "no access" : "read-only access"} (TYPETORCH_CENTRAL_LOGIN_UNBLESSED=${info.unblessed}).`
-								: "Owners get full admin on any browser (TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin): anyone who controls an owner's Roblox account can administer this backend. Set it to web or refuse to require a trusted browser."}
+								: "Owners get full admin on any browser (TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin): anyone who controls an owner's Roblox account can administer this backend. Set it to viewer or refuse to require a trusted browser."}
 						</p>
 						<Devices />
 					</>

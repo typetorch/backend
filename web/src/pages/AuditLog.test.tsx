@@ -52,11 +52,11 @@ describe("auditSummary", () => {
 					changes: [
 						{ key: "alertWebhookUrl", from: "not set", to: "set" },
 						{ key: "ipPerMinute", from: 6000, to: 8000 },
-						{ key: "webViewers", added: [9], removed: [1] },
+						{ key: "adminAllowIps", added: ["203.0.113.9"], removed: ["203.0.113.1"] },
 					],
 				},
 			}),
-		).toBe("alertWebhookUrl: not set -> set; ipPerMinute: 6000 -> 8000; webViewers: +9 -1");
+		).toBe("alertWebhookUrl: not set -> set; ipPerMinute: 6000 -> 8000; adminAllowIps: +203.0.113.9 -203.0.113.1");
 		expect(auditSummary({ action: "access.owners", details: { seq: 2, added: [7], removed: [] } })).toBe("seq 2; added 7");
 		expect(auditSummary({ action: "sign-in", details: null })).toBe("");
 		expect(auditSummary({ action: "sign-in", details: { method: "token" } })).toContain("token");

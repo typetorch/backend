@@ -3,7 +3,7 @@
  * (the auth check's `untrustedOwner`): why the session is read-only, and a form that trusts this browser with the admin
  * token once (POST /auth/device, as on the Settings page). Trusting upgrades this browser's session to admin in place,
  * so the banner re-checks who is signed in and goes away. Only when the backend could not upgrade it (the link opened
- * from another site, which leaves the session cookie behind) does it ask to sign in again. Viewers never see it.
+ * from another site, which leaves the session cookie behind) does it ask to sign in again. Other read-only users (the viewer role) never see it.
  */
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { LogIn, ShieldAlert, ShieldCheck } from "lucide-react";

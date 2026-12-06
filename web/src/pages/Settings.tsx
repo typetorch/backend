@@ -5,8 +5,11 @@
  *             to env" goes back to the environment's value. The alert webhook is a secret: the page only knows whether
  *             one is set. A new one goes into a password field that empties after the save, and the backend never sends
  *             it back. Backups and the migration are here too.
- *   Access  - keys, groups, members, devices (components/access/AccessPanel.tsx), with access:manage.
- *   Audit   - who changed which settings, and the access changes (keys, groups, members, the owner list).
+ *   Access  - API keys, roles, users, devices (components/access/AccessPanel.tsx), with access:manage.
+ *   Audit   - who changed which settings, and the access changes (API keys, roles, users).
+ *
+ * Each setting needs its own permission to change (the backend's settingPermission): a field the session can't change
+ * is off and says which permission it needs.
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, RotateCcw, Save, Send, Undo2 } from "lucide-react";
@@ -29,14 +32,14 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api, ApiError } from "@/lib/api";
 import { allows, useAuth } from "@/lib/auth";
 import { fmtAgo, fmtBytes, fmtInt, fmtTime, plural } from "@/lib/format";
-import type { AuditEntry, RuntimeSetting, SecretSetting, SettingSource, SettingsAuditEntry, SettingsView, ValueSetting } from "@/lib/types";
+import type { AuditEntry, Permission, RuntimeSetting, SecretSetting, SettingSource, SettingsAuditEntry, SettingsView, ValueSetting } from "@/lib/types";
 
 export const SETTINGS_KEY = ["admin-settings"] as const;
 
 const GROUPS: { id: RuntimeSetting["group"]; title: string; description: string }[] = [
 	{ id: "alerts", title: "Alerts", description: "Where fleet alerts go, and which ones." },
 	{ id: "backendAlerts", title: "Backend alerts", description: "Alerts the backend raises from its own data, checked once a minute. They show on the Fleet page and go to the webhook like the game's." },
-	{ id: "access", title: "Sign-in and viewers", description: "Who may reach the explorer and how people sign in. Keys, groups and members are on the Access tab." },
+	{ id: "access", title: "Sign-in", description: "How people sign in: the token login and the admin allow list. Users, roles and API keys are on the Access tab." },
 	{ id: "limits", title: "Rate limits", description: "Per minute, and when ingest counts as busy. Game servers past a limit get 429 (503 when busy), keep the batch and retry." },
 	{ id: "retention", title: "Retention and error budgets", description: "How long data is kept, and how much error data is stored." },
 	{ id: "keys", title: "API keys", description: "Named keys (Access tab, or typetorch apikeys): the requests a minute per key, and the events a support key may read per player." },
@@ -49,6 +52,18 @@ const SOURCE_TITLE: Record<SettingSource, string> = {
 	env: "From the environment (Coolify)",
 	default: "The built-in default (not set in the environment)",
 };
+
+/**
+ * The permission that changing a setting needs (the backend's settingPermission, src/server/runtime-settings.ts): the
+ * sign-in settings and the API key limits are access:manage, notifications notify:manage, retention data:manage (the
+ * error drop rules aside), the rest settings:write.
+ */
+export function settingPermission(setting: Pick<RuntimeSetting, "key" | "group">): Permission {
+	if (setting.group === "access" || setting.group === "keys") return "access:manage";
+	if (setting.group === "notify") return "notify:manage";
+	if (setting.group === "retention" && setting.key !== "errorDropRules") return "data:manage";
+	return "settings:write";
+}
 
 /** The picked option of a toggle stands out (the value is the point here). */
 const PICKED = "data-[state=on]:bg-primary data-[state=on]:text-primary-foreground";
@@ -101,7 +116,7 @@ export function buildChanges(settings: RuntimeSetting[], draft: Draft, newSecret
 			const result = alertRulesChange(setting.rules, value as AlertRulesDraft);
 			if ("problem" in result) problems[key] = `a valid value (${result.problem})`;
 			else changes[key] = result.value;
-		} else if (setting.kind === "ips" || setting.kind === "users" || setting.kind === "names") changes[key] = splitList(String(value));
+		} else if (setting.kind === "ips" || setting.kind === "names") changes[key] = splitList(String(value));
 		else changes[key] = value;
 	}
 	const secret = newSecret.trim();
@@ -132,6 +147,7 @@ function Field({
 	children,
 	note,
 	typed = false,
+	needs,
 }: {
 	setting: RuntimeSetting;
 	draft: Draft;
@@ -143,6 +159,8 @@ function Field({
 	note?: ReactNode;
 	/** A new secret is typed (not in the draft: it lives in its own field). */
 	typed?: boolean;
+	/** The permission this session lacks to change it (the field is off). */
+	needs?: Permission | undefined;
 }) {
 	const pending = Object.hasOwn(draft, setting.key);
 	const resetting = pending && draft[setting.key] === null;
@@ -165,6 +183,7 @@ function Field({
 					{bounds ? <span className="tabular-nums"> ({bounds})</span> : null}
 				</p>
 				{note}
+				{needs ? <p className="text-xs text-muted-foreground">Changing it needs <span className="font-mono">{needs}</span>.</p> : null}
 				{problem ? <p className="text-xs text-destructive">Must be {problem}.</p> : null}
 				{resetting ? <p className="text-xs text-muted-foreground">Goes back to the environment's value when you save.</p> : null}
 				<div className="flex flex-wrap gap-1">
@@ -284,8 +303,8 @@ function AuditList({ entries }: { entries: SettingsAuditEntry[] }) {
 	);
 }
 
-/** The access changes (keys, groups, members, the owner list) from the audit log, newest first. */
-const ACCESS_ACTIONS = ["keys.*", "groups.*", "members.*", "access.*"] as const;
+/** The access changes (API keys, roles, users) from the audit log, newest first. */
+const ACCESS_ACTIONS = ["keys.*", "roles.*", "users.*", "access.*"] as const;
 
 const ACCESS_AUDIT_COLUMNS: DataColumn<AuditEntry>[] = [
 	{ id: "at", header: "When", type: "date", accessor: (e) => e.at, cell: (e) => <span title={fmtTime(e.at)}>{fmtAgo(e.at)}</span>, format: (_v, e) => fmtAgo(e.at), className: "text-xs" },
@@ -309,7 +328,7 @@ function AccessAudit() {
 				entries.length ? (
 					<DataTable id="access-audit" label="Access changes" columns={ACCESS_AUDIT_COLUMNS} data={entries} defaultSort={[{ id: "at", desc: true }]} urlSync={false} />
 				) : (
-					<EmptyState>No access changes yet. Each key, group and member change is listed here (never a key).</EmptyState>
+					<EmptyState>No access changes yet. Each API key, role and user change is listed here (never a key).</EmptyState>
 				)
 			}
 		</QueryState>
@@ -342,6 +361,8 @@ function SettingsForm({ data }: { data: SettingsView }) {
 	const [secret, setSecret] = useState("");
 	const [notice, setNotice] = useState<string | null>(null);
 	const disabled = !data.enabled;
+	/** Whether this session may change a setting (the backend refuses the rest with 403 and the permission it needs). */
+	const mayChange = (setting: Pick<RuntimeSetting, "key" | "group">) => allows(auth, settingPermission(setting));
 
 	const { changes, problems } = buildChanges(data.settings, draft, secret);
 	const dirty = Object.keys(changes).length > 0 || Object.keys(problems).length > 0;
@@ -359,7 +380,9 @@ function SettingsForm({ data }: { data: SettingsView }) {
 	const save = useMutation({
 		mutationFn: (body: Record<string, unknown>) => api.saveSettings(body),
 		onSuccess: (view) => {
-			client.setQueryData(SETTINGS_KEY, view);
+			// A caller without sensitive:read gets only what changed: read the settings again instead.
+			if (view.settings) client.setQueryData(SETTINGS_KEY, view);
+			else void client.invalidateQueries({ queryKey: SETTINGS_KEY });
 			setDraft({});
 			setSecret("");
 			const n = view.changed?.length ?? 0;
@@ -373,7 +396,7 @@ function SettingsForm({ data }: { data: SettingsView }) {
 		onSettled: () => void client.invalidateQueries({ queryKey: SETTINGS_KEY }),
 	});
 
-	const dashboardKeys = data.settings.filter((s) => s.source === "dashboard").map((s) => s.key);
+	const dashboardKeys = data.settings.filter((s) => s.source === "dashboard" && mayChange(s)).map((s) => s.key);
 	const resetAll = () => {
 		setNotice(null);
 		setSecret("");
@@ -384,6 +407,7 @@ function SettingsForm({ data }: { data: SettingsView }) {
 
 	function control(setting: RuntimeSetting): ReactNode {
 		const id = `setting-${setting.key}`;
+		const off = disabled || !mayChange(setting);
 		if (setting.kind === "secret")
 			return (
 				<WebhookControl
@@ -399,13 +423,13 @@ function SettingsForm({ data }: { data: SettingsView }) {
 						setSecret("");
 						set(setting.key, "");
 					}}
-					disabled={disabled}
+					disabled={off}
 				/>
 			);
 		const shown = Object.hasOwn(draft, setting.key) ? (draft[setting.key] === null ? setting.fallback : draft[setting.key]) : setting.value;
 		switch (setting.kind) {
 			case "alertRules":
-				return setting.rules ? <BackendAlertRules meta={setting.rules} value={shown as AlertRulesDraft} disabled={disabled} onChange={(v) => set(setting.key, v)} /> : null;
+				return setting.rules ? <BackendAlertRules meta={setting.rules} value={shown as AlertRulesDraft} disabled={off} onChange={(v) => set(setting.key, v)} /> : null;
 			case "number":
 				return (
 					<Input
@@ -414,12 +438,11 @@ function SettingsForm({ data }: { data: SettingsView }) {
 						className="h-8 w-40 tabular-nums"
 						aria-invalid={problems[setting.key] ? true : undefined}
 						value={String(shown ?? "")}
-						disabled={disabled}
+						disabled={off}
 						onChange={(e) => set(setting.key, e.target.value)}
 					/>
 				);
 			case "ips":
-			case "users":
 			case "names": {
 				const text = Array.isArray(shown) ? (shown as (string | number)[]).join("\n") : String(shown ?? "");
 				return (
@@ -427,17 +450,17 @@ function SettingsForm({ data }: { data: SettingsView }) {
 						id={id}
 						className="max-w-md font-mono text-xs"
 						rows={3}
-						placeholder={setting.kind === "users" ? "One Roblox UserId per line (empty: no viewers)" : setting.kind === "names" ? "One event name per line" : "Empty: any address"}
+						placeholder={setting.kind === "names" ? "One event name per line" : "Empty: any address"}
 						spellCheck={false}
 						value={text}
-						disabled={disabled}
+						disabled={off}
 						onChange={(e) => set(setting.key, e.target.value)}
 					/>
 				);
 			}
 			case "choice":
 				return (
-					<ToggleGroup id={id} type="single" variant="outline" size="sm" spacing={0} value={String(shown)} disabled={disabled} onValueChange={(v) => v && set(setting.key, v)} aria-label={setting.label}>
+					<ToggleGroup id={id} type="single" variant="outline" size="sm" spacing={0} value={String(shown)} disabled={off} onValueChange={(v) => v && set(setting.key, v)} aria-label={setting.label}>
 						{(setting.options ?? []).map((o) => (
 							<ToggleGroupItem key={o} value={o} className={PICKED}>
 								{o}
@@ -455,7 +478,7 @@ function SettingsForm({ data }: { data: SettingsView }) {
 						size="sm"
 						spacing={0}
 						value={(shown as string[]) ?? []}
-						disabled={disabled}
+						disabled={off}
 						onValueChange={(v) => v.length && set(setting.key, order.filter((o) => v.includes(o)))}
 						aria-label={setting.label}
 					>
@@ -488,7 +511,7 @@ function SettingsForm({ data }: { data: SettingsView }) {
 				// The backend refuses to turn the token login off unless this is a Roblox session (so a way in still works).
 				const offBlocked = setting.key === "tokenLogin" && setting.value === true && !(data.robloxSignIn && data.you.roblox);
 				return (
-					<ToggleGroup id={id} type="single" variant="outline" size="sm" spacing={0} value={on ? "on" : "off"} disabled={disabled} onValueChange={(v) => v && set(setting.key, v === "on")} aria-label={setting.label}>
+					<ToggleGroup id={id} type="single" variant="outline" size="sm" spacing={0} value={on ? "on" : "off"} disabled={off} onValueChange={(v) => v && set(setting.key, v === "on")} aria-label={setting.label}>
 						<ToggleGroupItem value="on" className={PICKED}>
 							On
 						</ToggleGroupItem>
@@ -538,7 +561,7 @@ function SettingsForm({ data }: { data: SettingsView }) {
 		<div className="space-y-4">
 			<PageHeader
 				title="Settings"
-				description={tab === "general" ? "Changes apply at once, no redeploy. A value saved here wins over the environment." : tab === "access" ? "Who gets in: keys for machines, members for people, groups for what they may do." : "Who changed what, and when. Values and keys are never recorded."}
+				description={tab === "general" ? "Changes apply at once, no redeploy. A value saved here wins over the environment." : tab === "access" ? "Who gets in: API keys for machines, users for people, roles for what they may do." : "Who changed what, and when. Values and keys are never recorded."}
 				actions={
 					tab !== "general" ? null : (
 					<>
@@ -607,7 +630,7 @@ function SettingsForm({ data }: { data: SettingsView }) {
 				return (
 					<Section key={group.id} title={group.title} description={group.description} contentClassName="py-0">
 						{items.map((setting) => (
-							<Field key={setting.key} setting={setting} draft={draft} disabled={disabled} problem={problems[setting.key]} onReset={() => set(setting.key, null)} onUndo={() => undo(setting.key)} note={noteFor(setting)} typed={setting.kind === "secret" && Boolean(secret.trim())}>
+							<Field key={setting.key} setting={setting} draft={draft} disabled={disabled || !mayChange(setting)} needs={mayChange(setting) ? undefined : settingPermission(setting)} problem={problems[setting.key]} onReset={() => set(setting.key, null)} onUndo={() => undo(setting.key)} note={noteFor(setting)} typed={setting.kind === "secret" && Boolean(secret.trim())}>
 								{control(setting)}
 							</Field>
 						))}
@@ -630,7 +653,7 @@ function SettingsForm({ data }: { data: SettingsView }) {
 						<AuditList entries={data.audit} />
 					</Section>
 					{access ? (
-						<Section title="Access changes" description="Keys made, edited and revoked; groups; members; the owner list. Never a key.">
+						<Section title="Access changes" description="API keys made, edited and revoked; roles; users. Never a key.">
 							<AccessAudit />
 						</Section>
 					) : null}
@@ -655,7 +678,7 @@ export default function Settings() {
 	if (accessOnly)
 		return (
 			<div className="space-y-4">
-				<PageHeader title="Settings" description="Who gets in: keys for machines, members for people, groups for what they may do." />
+				<PageHeader title="Settings" description="Who gets in: API keys for machines, users for people, roles for what they may do." />
 				<AccessPanel />
 			</div>
 		);

@@ -58,7 +58,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
 	if (!can(check.data, "explorer:read"))
 		return (
 			<div className="mx-auto max-w-xl p-6">
-				<ErrorState error={new Error("This session can't read the explorer (it needs a group with explorer:read).")} title="No access" />
+				<ErrorState error={new Error("This session can't read the explorer (it needs a role with explorer:read).")} title="No access" />
 			</div>
 		);
 	return (

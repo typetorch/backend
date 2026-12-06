@@ -1,5 +1,5 @@
 /**
- * The login page: Sign in with Roblox (owners, and read-only viewers) first, Sign in with typetorch.dev when the backend
+ * The login page: Sign in with Roblox (the backend's users, whatever their roles) first, Sign in with typetorch.dev when the backend
  * turns it on, the admin token last (hidden when the backend turns it off).
  */
 import { Globe, KeyRound, LayoutDashboard, LogIn } from "lucide-react";

@@ -5,11 +5,11 @@
  * server's own message.
  */
 import type {
-	AccessGroup,
 	AccessKey,
-	AccessMember,
+	AccessRole,
+	AccessUser,
 	CreatedKey,
-	GroupList,
+	RoleList,
 	Permission,
 	AlertRulesStatus,
 	AuditFilters,
@@ -70,6 +70,7 @@ import type {
 	MigrateStartInput,
 	MigrateStatus,
 	ServerStreams,
+	SettingsSaved,
 	SettingsView,
 	SqlResult,
 	StatsWindow,
@@ -282,9 +283,12 @@ export function createApi(options: ApiOptions = {}) {
 		previewDropRule: (expr: string, signal?: AbortSignal) => post<DropPreview>("/v1/errors/drop-rules/preview", { expr }, signal),
 		/** Runtime settings: values, sources, bounds and the audit list (the webhook only as set / not set). */
 		settings: (signal?: AbortSignal) => get<SettingsView>("/v1/admin/settings", signal),
-		/** Saves a partial change: { key: value }, or { key: null } to go back to the environment. Answers the new view. */
+		/**
+		 * Saves a partial change: { key: value }, or { key: null } to go back to the environment. Answers the new view, or
+		 * only what changed when the caller may not read the settings (no sensitive:read).
+		 */
 		saveSettings: (changes: Record<string, unknown>, signal?: AbortSignal) =>
-			request<SettingsView>("/v1/admin/settings", { method: "PATCH", body: JSON.stringify(changes), ...(signal ? { signal } : {}) }),
+			request<SettingsSaved>("/v1/admin/settings", { method: "PATCH", body: JSON.stringify(changes), ...(signal ? { signal } : {}) }),
 		/** One test alert through the saved webhook (the backend allows 3 a minute). */
 		testAlert: (signal?: AbortSignal) => post<TestAlertResult>("/v1/admin/settings/test-alert", {}, signal),
 		/** Experience notifications (plans/29, owners only): switches, the live queue, the token bucket, halted kinds. */
@@ -357,23 +361,25 @@ export function createApi(options: ApiOptions = {}) {
 		revokeAllMobileTokens: (signal?: AbortSignal) => request<MobileTokenList & { ok: boolean; revoked: number }>("/v1/auth/mobile/tokens/revoke-all", { method: "POST", ...(signal ? { signal } : {}) }),
 		/** Keys (plans/38): the built-in env keys first, then named keys; never a secret. */
 		accessKeys: (all = false, signal?: AbortSignal) => get<{ keys: AccessKey[] }>(`/v1/admin/keys${qs({ all: all ? 1 : undefined })}`, signal).then((r) => r.keys),
-		/** A new key in groups: the answer carries the key once. */
-		createKey: (body: { name: string; groups: string[]; expiresDays?: number }, signal?: AbortSignal) => post<CreatedKey>("/v1/admin/keys", body, signal),
-		updateKey: (id: string, groups: string[], signal?: AbortSignal) =>
-			request<{ ok: boolean; key: AccessKey }>(`/v1/admin/keys/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ groups }), ...(signal ? { signal } : {}) }).then((r) => r.key),
+		/** A new key in roles: the answer carries the key once. */
+		createKey: (body: { name: string; roles: string[]; expiresDays?: number }, signal?: AbortSignal) => post<CreatedKey>("/v1/admin/keys", body, signal),
+		updateKey: (id: string, roles: string[], signal?: AbortSignal) =>
+			request<{ ok: boolean; key: AccessKey }>(`/v1/admin/keys/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ roles }), ...(signal ? { signal } : {}) }).then((r) => r.key),
 		revokeKey: (id: string, signal?: AbortSignal) => request<{ ok: boolean; id: string; revokedAt: string }>(`/v1/admin/keys/${encodeURIComponent(id)}`, { method: "DELETE", ...(signal ? { signal } : {}) }),
-		/** Groups (built-in and custom) and the permission list with descriptions. */
-		accessGroups: (signal?: AbortSignal) => get<GroupList>("/v1/admin/groups", signal),
-		createGroup: (body: { name: string; description: string; permissions: Permission[] }, signal?: AbortSignal) => post<{ group: AccessGroup }>("/v1/admin/groups", body, signal).then((r) => r.group),
-		updateGroup: (name: string, body: { description?: string; permissions?: Permission[] }, signal?: AbortSignal) =>
-			request<{ ok: boolean; group: AccessGroup }>(`/v1/admin/groups/${encodeURIComponent(name)}`, { method: "PATCH", body: JSON.stringify(body), ...(signal ? { signal } : {}) }).then((r) => r.group),
-		deleteGroup: (name: string, signal?: AbortSignal) => request<{ ok: boolean }>(`/v1/admin/groups/${encodeURIComponent(name)}`, { method: "DELETE", ...(signal ? { signal } : {}) }),
-		/** Members: Roblox users in groups (owners and viewers come from the CLI and the Viewers setting: read-only here). */
-		accessMembers: (signal?: AbortSignal) => get<{ members: AccessMember[] }>("/v1/admin/members", signal).then((r) => r.members),
-		addMember: (body: { userId: number; groups: string[]; note?: string }, signal?: AbortSignal) => post<{ member: AccessMember }>("/v1/admin/members", body, signal).then((r) => r.member),
-		updateMember: (userId: number, body: { groups?: string[]; note?: string }, signal?: AbortSignal) =>
-			request<{ ok: boolean; member: AccessMember }>(`/v1/admin/members/${userId}`, { method: "PATCH", body: JSON.stringify(body), ...(signal ? { signal } : {}) }).then((r) => r.member),
-		removeMember: (userId: number, signal?: AbortSignal) => request<{ ok: boolean }>(`/v1/admin/members/${userId}`, { method: "DELETE", ...(signal ? { signal } : {}) }),
+		/** Roles (built-in and custom) and the permission list with descriptions. */
+		accessRoles: (signal?: AbortSignal) => get<RoleList>("/v1/admin/roles", signal),
+		createRole: (body: { name: string; description: string; permissions: Permission[] }, signal?: AbortSignal) => post<{ role: AccessRole }>("/v1/admin/roles", body, signal).then((r) => r.role),
+		updateRole: (name: string, body: { description?: string; permissions?: Permission[] }, signal?: AbortSignal) =>
+			request<{ ok: boolean; role: AccessRole }>(`/v1/admin/roles/${encodeURIComponent(name)}`, { method: "PATCH", body: JSON.stringify(body), ...(signal ? { signal } : {}) }).then((r) => r.role),
+		deleteRole: (name: string, signal?: AbortSignal) => request<{ ok: boolean }>(`/v1/admin/roles/${encodeURIComponent(name)}`, { method: "DELETE", ...(signal ? { signal } : {}) }),
+		/** Users: Roblox accounts with one or more roles (Sign in with Roblox: explorer and mobile app). */
+		accessUsers: (signal?: AbortSignal) => get<{ users: AccessUser[] }>("/v1/admin/users", signal).then((r) => r.users),
+		addUser: (body: { userId: number; roles: string[]; note?: string }, signal?: AbortSignal) => post<{ user: AccessUser }>("/v1/admin/users", body, signal).then((r) => r.user),
+		/** roles must be non-empty: to take all access away, remove the user. */
+		updateUser: (userId: number, body: { roles?: string[]; note?: string }, signal?: AbortSignal) =>
+			request<{ ok: boolean; user: AccessUser; sessionsEnded?: number }>(`/v1/admin/users/${userId}`, { method: "PATCH", body: JSON.stringify(body), ...(signal ? { signal } : {}) }).then((r) => r.user),
+		/** Ends the user's explorer sessions, app tokens and push registrations at once. */
+		removeUser: (userId: number, signal?: AbortSignal) => request<{ ok: boolean; userId: number; sessionsEnded?: number }>(`/v1/admin/users/${userId}`, { method: "DELETE", ...(signal ? { signal } : {}) }),
 		/** Sign in with typetorch.dev: the browsers trusted for full admin (owners only). */
 		devices: (signal?: AbortSignal) => get<{ devices: BlessedDevice[] }>("/v1/admin/devices", signal).then((r) => r.devices),
 		revokeDevice: (id: string, signal?: AbortSignal) =>

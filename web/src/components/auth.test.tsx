@@ -72,12 +72,12 @@ describe("login page", () => {
 	it("shows why a Roblox sign-in failed, from the address, once", () => {
 		window.history.replaceState(null, "", "/errors?login_error=not_owner");
 		const text = takeLoginError();
-		expect(text).toBe("That Roblox account is not a member of this game's backend (an owner, a viewer, or a member added in Settings, Access).");
+		expect(text).toBe("That Roblox account is not a user of this game's backend (ask an admin to add it in Settings, Access).");
 		expect(window.location.search).toBe("");
 		expect(window.location.pathname).toBe("/errors");
 		expect(takeLoginError()).toBeNull();
 		render(<LoginPage options={{ roblox: true, token: true }} initialError={text} onSignedIn={() => {}} />);
-		expect(screen.getByText("That Roblox account is not a member of this game's backend (an owner, a viewer, or a member added in Settings, Access).")).toBeTruthy();
+		expect(screen.getByText("That Roblox account is not a user of this game's backend (ask an admin to add it in Settings, Access).")).toBeTruthy();
 		for (const code of ["denied", "state", "failed", "unheard-of"]) expect(loginErrorText(code)).toMatch(/\w/);
 		expect(loginErrorText(null)).toBeNull();
 	});

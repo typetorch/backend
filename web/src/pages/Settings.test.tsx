@@ -5,8 +5,8 @@ import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError } from "@/lib/api";
 import { AuthProvider } from "@/lib/auth";
-import type { RuntimeSetting, SettingsView } from "@/lib/types";
-import Settings, { buildChanges, bytesHint, numberProblem, splitList } from "./Settings";
+import type { AuthInfo, RuntimeSetting, SettingsView } from "@/lib/types";
+import Settings, { buildChanges, bytesHint, numberProblem, settingPermission, splitList } from "./Settings";
 
 afterEach(() => {
 	cleanup();
@@ -38,16 +38,15 @@ const view: SettingsView = {
 	robloxSignIn: true,
 };
 
-function mount(data: SettingsView = view) {
+function mount(data: SettingsView = view, auth?: AuthInfo) {
 	vi.spyOn(api, "settings").mockResolvedValue(data);
 	const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-	return render(
-		<QueryClientProvider client={client}>
-			<MemoryRouter initialEntries={["/settings"]}>
-				<Settings />
-			</MemoryRouter>
-		</QueryClientProvider>,
+	const page = (
+		<MemoryRouter initialEntries={["/settings"]}>
+			<Settings />
+		</MemoryRouter>
 	);
+	return render(<QueryClientProvider client={client}>{auth ? <AuthProvider value={auth}>{page}</AuthProvider> : page}</QueryClientProvider>);
 }
 const row = (key: string) => document.querySelector(`[data-setting="${key}"]`) as HTMLElement;
 const findRow = (key: string) =>
@@ -62,7 +61,7 @@ describe("Settings page", () => {
 	it("groups the settings with their source, shows the webhook only as set, the env-only line and the audit list", async () => {
 		mount();
 		expect(await screen.findByText("Alerts")).toBeTruthy();
-		for (const title of ["Sign-in and viewers", "Rate limits", "Retention and error budgets"]) expect(screen.getByText(title)).toBeTruthy();
+		for (const title of ["Sign-in", "Rate limits", "Retention and error budgets"]) expect(screen.getByText(title)).toBeTruthy();
 		// The tabs: General (open), Access, Audit.
 		expect(screen.getByRole("tab", { name: /General/ }).getAttribute("aria-selected")).toBe("true");
 		expect(screen.getByRole("tab", { name: "Access" })).toBeTruthy();
@@ -249,20 +248,48 @@ describe("settings helpers", () => {
 
 	it("a session that manages access but can't read the server's settings gets the Access panel alone", async () => {
 		const settingsCall = vi.spyOn(api, "settings").mockResolvedValue(view);
-		vi.spyOn(api, "accessGroups").mockResolvedValue({ groups: [], permissions: [] });
+		vi.spyOn(api, "accessRoles").mockResolvedValue({ roles: [], permissions: [] });
 		vi.spyOn(api, "accessKeys").mockResolvedValue([]);
 		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 		render(
 			<QueryClientProvider client={client}>
-				<AuthProvider value={{ ok: true, role: "web", via: "cookie", permissions: ["explorer:read", "access:manage"], groups: ["managers"] }}>
+				<AuthProvider value={{ ok: true, role: "web", via: "cookie", permissions: ["explorer:read", "access:manage"], roles: ["managers"] }}>
 					<MemoryRouter initialEntries={["/settings"]}>
 						<Settings />
 					</MemoryRouter>
 				</AuthProvider>
 			</QueryClientProvider>,
 		);
-		expect(await screen.findByRole("tab", { name: "Keys" })).toBeTruthy();
+		expect(await screen.findByRole("tab", { name: "API keys" })).toBeTruthy();
+		expect(screen.getByText("Who gets in: API keys for machines, users for people, roles for what they may do.")).toBeTruthy();
 		expect(screen.queryByRole("tab", { name: /General/ })).toBeNull();
 		expect(settingsCall).not.toHaveBeenCalled();
+	});
+
+	it("settingPermission mirrors the backend: sign-in and key limits access:manage, notify, retention, the rest settings:write", () => {
+		expect(settingPermission({ key: "tokenLogin", group: "access" })).toBe("access:manage");
+		expect(settingPermission({ key: "adminAllowIps", group: "access" })).toBe("access:manage");
+		expect(settingPermission({ key: "players.supportEvents", group: "keys" })).toBe("access:manage");
+		expect(settingPermission({ key: "notify.enabled", group: "notify" })).toBe("notify:manage");
+		expect(settingPermission({ key: "keepDays", group: "retention" })).toBe("data:manage");
+		expect(settingPermission({ key: "errorDropRules", group: "retention" })).toBe("settings:write");
+		expect(settingPermission({ key: "ipPerMinute", group: "limits" })).toBe("settings:write");
+	});
+
+	it("a field the session can't change is off and names the permission; a save answered without settings keeps the page", async () => {
+		const editor: AuthInfo = { ok: true, role: "web", via: "cookie", permissions: ["explorer:read", "sensitive:read", "settings:write"], roles: ["editors"] };
+		const save = vi.spyOn(api, "saveSettings").mockResolvedValue({ changed: ["jobPerMinute"] });
+		mount(view, editor);
+		const allow = await findRow("adminAllowIps");
+		expect((within(allow).getByRole("textbox") as HTMLTextAreaElement).disabled).toBe(true);
+		expect(within(allow).getByText("access:manage")).toBeTruthy();
+		expect(within(row("keepDays")).getByText("data:manage")).toBeTruthy();
+		const field = within(row("jobPerMinute")).getByRole("textbox") as HTMLInputElement;
+		expect(field.disabled).toBe(false);
+		fireEvent.change(field, { target: { value: "120" } });
+		fireEvent.click(saveButton());
+		await waitFor(() => expect(save).toHaveBeenCalledWith({ jobPerMinute: 120 }));
+		expect(await screen.findByText(/Saved 1 setting/)).toBeTruthy();
+		expect(row("jobPerMinute")).toBeTruthy();
 	});
 });

@@ -2,7 +2,7 @@
  * The Settings page's "Mobile app sessions": the TypeTorch app's tokens on this backend (device, who, role, made, last
  * used, expires) with a Revoke button each, and "Revoke all" (after a confirmation) that signs every phone out: rotating
  * the admin token ends only the tokens made with it, not the Roblox users'. The backend never sends a token back: only
- * its id and what it is for. Owners see every token (the page is theirs); revoking one signs that phone out at its next
+ * its id and what it is for. A session with access:manage sees every token; revoking one signs that phone out at its next
  * request. The table mounts once the list is there, and again when it empties or fills (DataTable's hooks don't survive
  * a switch between rows and its empty state).
  */

@@ -1,11 +1,11 @@
 /**
- * Settings, Access (plans/38): who gets in. Keys (machines: game servers, the CLI, bots and agents), Groups (sets of
- * permissions), Members (Roblox users who sign in) and Devices (trusted browsers, the mobile app's sessions).
+ * Settings, Access (plans/38): who gets in. API keys (machines: game servers, the CLI, bots and agents), Roles (sets of
+ * permissions), Users (Roblox accounts that sign in) and Devices (trusted browsers, the mobile app's sessions).
  *
  * Built-in keys are the backend's environment tokens, explained in plain words; they are rotated on Coolify, never here.
- * Built-in groups are fixed; custom groups are editable. Members from the CLI's owner list and the Viewers setting are
- * shown read-only (they are managed there). A control is off when the session may not give what it would give: the
- * backend refuses granting up either way. A new key is shown once and never again.
+ * Built-in roles can't be deleted; admin and fleet are fixed, the others have an editable permission set. Custom roles
+ * are editable and deletable. Every user row is editable here. A control is off when the session may not give what it
+ * would give: the backend refuses granting up either way. A new key is shown once and never again.
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, Copy, KeyRound, Plus, Trash2, Users } from "lucide-react";
@@ -24,27 +24,32 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, ApiError } from "@/lib/api";
 import { allows, useAuth } from "@/lib/auth";
 import { fmtAgo, fmtTime } from "@/lib/format";
-import type { AccessGroup, AccessKey, AccessMember, AuditEntry, CentralLoginInfo, CreatedKey, GroupList, Permission, PermissionInfo } from "@/lib/types";
+import type { AccessKey, AccessRole, AccessUser, AccessUserSource, AuditEntry, CentralLoginInfo, CreatedKey, Permission, PermissionInfo, RoleList } from "@/lib/types";
 
 export const KEYS_KEY = ["access-keys"] as const;
-export const GROUPS_KEY = ["access-groups"] as const;
-export const MEMBERS_KEY = ["access-members"] as const;
+export const ROLES_KEY = ["access-roles"] as const;
+export const USERS_KEY = ["access-users"] as const;
 
-export const ACCESS_TABS = ["keys", "groups", "members", "devices"] as const;
+export const ACCESS_TABS = ["keys", "roles", "users", "devices"] as const;
 export type AccessTab = (typeof ACCESS_TABS)[number];
-const TAB_TITLES: Record<AccessTab, string> = { keys: "Keys", groups: "Groups", members: "Members", devices: "Devices" };
+const TAB_TITLES: Record<AccessTab, string> = { keys: "API keys", roles: "Roles", users: "Users", devices: "Devices" };
 
-/** Where a member comes from, in plain words. */
-export const SOURCE_TEXT: Record<AccessMember["source"], string> = { explorer: "Added here", settings: "Owner list (CLI)", env: "Viewers setting" };
+/** Where a user row came from, in plain words. */
+export const SOURCE_TEXT: Record<AccessUserSource, string> = { explorer: "explorer", cli: "CLI owner sync", migrated: "migrated" };
+const SOURCE_TITLE: Record<AccessUserSource, string> = {
+	explorer: "Added in the explorer (or the CLI's users add)",
+	cli: "Added by the CLI's owner sync (typetorch settings)",
+	migrated: "Carried over once from the old sign-in lists",
+};
 
 /** Whether the session holds every permission of a set (it can only give what it holds). */
 export function holdsAll(held: readonly Permission[] | undefined, wanted: readonly Permission[]): boolean {
 	return wanted.every((p) => held?.includes(p));
 }
 
-/** The permissions of some groups, in the list's order. */
-export function permissionsOfGroups(groups: readonly AccessGroup[], names: readonly string[], order: readonly PermissionInfo[]): Permission[] {
-	const held = new Set(groups.filter((g) => names.includes(g.name)).flatMap((g) => g.permissions));
+/** The permissions of some roles, in the list's order. */
+export function permissionsOfRoles(roles: readonly AccessRole[], names: readonly string[], order: readonly PermissionInfo[]): Permission[] {
+	const held = new Set(roles.filter((r) => names.includes(r.name)).flatMap((r) => r.permissions));
 	return order.map((p) => p.name).filter((p) => held.has(p));
 }
 
@@ -53,7 +58,7 @@ export function accessWhatFor(e: Pick<AuditEntry, "action" | "details">): string
 	const d = (e.details ?? {}) as Record<string, unknown>;
 	const list = (v: unknown) => (Array.isArray(v) ? v.join(", ") : "");
 	const subject = typeof d.name === "string" ? d.name : typeof d.userId === "number" ? String(d.userId) : typeof d.id === "string" ? d.id : "";
-	const change = d.before !== undefined || d.after !== undefined ? `${list(d.before) || "none"} -> ${list(d.after) || "none"}` : list(d.groups) || list(d.permissions);
+	const change = d.before !== undefined || d.after !== undefined ? `${list(d.before) || "none"} -> ${list(d.after) || "none"}` : list(d.roles) || list(d.permissions);
 	return [subject, change, typeof d.error === "string" ? `(${d.error})` : ""].filter(Boolean).join(" ");
 }
 
@@ -74,32 +79,32 @@ function useHeld(order: readonly PermissionInfo[]): Permission[] {
 	return order.map((p) => p.name).filter((p) => allows(auth, p));
 }
 
-/** Group checkboxes: each with its description; a group the session can't give is off. */
-function GroupPicker({ groups, value, onChange, held, label }: { groups: AccessGroup[]; value: string[]; onChange(next: string[]): void; held: Permission[]; label: string }) {
+/** Role checkboxes: each with its description; a role the session can't give is off. */
+function RolePicker({ roles, value, onChange, held, label }: { roles: AccessRole[]; value: string[]; onChange(next: string[]): void; held: Permission[]; label: string }) {
 	const id = useId();
 	return (
 		<fieldset className="space-y-1.5" aria-label={label}>
 			<legend className="text-sm font-medium">{label}</legend>
 			<div className="grid gap-1.5 sm:grid-cols-2">
-				{groups.map((g) => {
-					const allowed = holdsAll(held, g.permissions);
-					const checked = value.includes(g.name);
+				{roles.map((r) => {
+					const allowed = holdsAll(held, r.permissions);
+					const checked = value.includes(r.name);
 					return (
-						<label key={g.name} htmlFor={`${id}-${g.name}`} className={`flex items-start gap-2 rounded-md border p-2 text-sm ${allowed ? "cursor-pointer" : "opacity-60"}`} title={allowed ? undefined : "You don't hold every permission of this group"}>
+						<label key={r.name} htmlFor={`${id}-${r.name}`} className={`flex items-start gap-2 rounded-md border p-2 text-sm ${allowed ? "cursor-pointer" : "opacity-60"}`} title={allowed ? undefined : "You don't hold every permission of this role"}>
 							<input
-								id={`${id}-${g.name}`}
+								id={`${id}-${r.name}`}
 								type="checkbox"
 								className="mt-0.5 size-4 accent-primary"
 								checked={checked}
 								disabled={!allowed && !checked}
-								onChange={(e) => onChange(e.target.checked ? [...value, g.name] : value.filter((n) => n !== g.name))}
+								onChange={(e) => onChange(e.target.checked ? [...value, r.name] : value.filter((n) => n !== r.name))}
 							/>
 							<span className="min-w-0">
 								<span className="flex flex-wrap items-center gap-1.5 font-medium">
-									{g.name}
-									{g.builtIn ? <Badge variant="outline">built-in</Badge> : null}
+									{r.name}
+									{r.builtIn ? <Badge variant="outline">built-in</Badge> : null}
 								</span>
-								<span className="block text-xs text-muted-foreground">{g.description || g.permissions.join(", ")}</span>
+								<span className="block text-xs text-muted-foreground">{r.description || r.permissions.join(", ")}</span>
 							</span>
 						</label>
 					);
@@ -109,7 +114,7 @@ function GroupPicker({ groups, value, onChange, held, label }: { groups: AccessG
 	);
 }
 
-function GroupBadges({ names }: { names: readonly string[] }) {
+function RoleBadges({ names }: { names: readonly string[] }) {
 	return (
 		<span className="flex flex-wrap gap-1">
 			{names.map((n) => (
@@ -121,7 +126,7 @@ function GroupBadges({ names }: { names: readonly string[] }) {
 	);
 }
 
-// Keys ----------------------------------------------------------------------------------------------------------------
+// API keys ------------------------------------------------------------------------------------------------------------
 
 /** The built-in keys (the backend's environment tokens) in plain words. */
 function BuiltInKeys({ keys }: { keys: AccessKey[] }) {
@@ -134,7 +139,7 @@ function BuiltInKeys({ keys }: { keys: AccessKey[] }) {
 							<div className="flex flex-wrap items-center gap-1.5">
 								<KeyRound className="size-4 text-muted-foreground" aria-hidden />
 								<span className="font-medium">{k.id === "env:admin" ? "Admin key" : k.id === "env:lookup" ? "Lookup key" : k.id === "env:fleet-previous" ? "Previous fleet key" : k.id === "env:fleet" ? "Fleet key" : k.name}</span>
-								<GroupBadges names={k.groups} />
+								<RoleBadges names={k.roles} />
 							</div>
 							<div className="break-all font-mono text-[11px] text-muted-foreground">{k.name}</div>
 						</div>
@@ -185,25 +190,25 @@ const EXPIRY: { label: string; days: number | undefined }[] = [
 	{ label: "1 year", days: 365 },
 ];
 
-function CreateKey({ groups, held, onMade }: { groups: AccessGroup[]; held: Permission[]; onMade(made: CreatedKey): void }) {
+function CreateKey({ roles, held, onMade }: { roles: AccessRole[]; held: Permission[]; onMade(made: CreatedKey): void }) {
 	const client = useQueryClient();
 	const [name, setName] = useState("");
 	const [picked, setPicked] = useState<string[]>([]);
 	const [days, setDays] = useState<number | undefined>(undefined);
 	const create = useMutation({
-		mutationFn: () => api.createKey({ name: name.trim(), groups: picked, ...(days ? { expiresDays: days } : {}) }),
+		mutationFn: () => api.createKey({ name: name.trim(), roles: picked, ...(days ? { expiresDays: days } : {}) }),
 		onSuccess: (made) => {
 			setName("");
 			setPicked([]);
 			setDays(undefined);
 			onMade(made);
 			void client.invalidateQueries({ queryKey: KEYS_KEY });
-			void client.invalidateQueries({ queryKey: GROUPS_KEY });
+			void client.invalidateQueries({ queryKey: ROLES_KEY });
 		},
 	});
 	const nameOk = /^[a-z0-9._-]{1,48}$/.test(name.trim());
 	return (
-		<Section title="New key" description="For a machine: a bot, a CI job, an agent, a script. Give it the smallest group that does the job.">
+		<Section title="New API key" description="For a machine: a bot, a CI job, an agent, a script. Give it the smallest role that does the job.">
 			<form
 				className="space-y-3"
 				onSubmit={(e) => {
@@ -216,7 +221,7 @@ function CreateKey({ groups, held, onMade }: { groups: AccessGroup[]; held: Perm
 					<Input id="new-key-name" className="h-8 max-w-sm" placeholder="standard-bot" value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" spellCheck={false} />
 					<p className="text-xs text-muted-foreground">a-z, 0-9, dot, dash or underscore; unique among keys that are not revoked.</p>
 				</div>
-				<GroupPicker groups={groups} value={picked} onChange={setPicked} held={held} label="Groups" />
+				<RolePicker roles={roles} value={picked} onChange={setPicked} held={held} label="Roles" />
 				<div className="space-y-1">
 					<span className="text-sm font-medium">Expires</span>
 					<div className="flex flex-wrap gap-1" role="radiogroup" aria-label="Expires">
@@ -237,15 +242,35 @@ function CreateKey({ groups, held, onMade }: { groups: AccessGroup[]; held: Perm
 	);
 }
 
-function EditGroups({ title, initial, groups, held, onSave, onCancel, pending, error }: { title: string; initial: string[]; groups: AccessGroup[]; held: Permission[]; onSave(next: string[]): void; onCancel(): void; pending: boolean; error: unknown }) {
+function EditRoles({
+	title,
+	hint,
+	initial,
+	roles,
+	held,
+	onSave,
+	onCancel,
+	pending,
+	error,
+}: {
+	title: string;
+	hint?: string;
+	initial: string[];
+	roles: AccessRole[];
+	held: Permission[];
+	onSave(next: string[]): void;
+	onCancel(): void;
+	pending: boolean;
+	error: unknown;
+}) {
 	const [picked, setPicked] = useState(initial);
 	return (
-		<Section title={title} contentClassName="space-y-3">
-			<GroupPicker groups={groups} value={picked} onChange={setPicked} held={held} label="Groups" />
+		<Section title={title} description={hint} contentClassName="space-y-3">
+			<RolePicker roles={roles} value={picked} onChange={setPicked} held={held} label="Roles" />
 			<ErrorLine error={error} />
 			<div className="flex flex-wrap gap-2">
 				<Button size="sm" disabled={!picked.length || pending} onClick={() => onSave(picked)}>
-					{pending ? "Saving" : "Save groups"}
+					{pending ? "Saving" : "Save roles"}
 				</Button>
 				<Button size="sm" variant="ghost" onClick={onCancel}>
 					Cancel
@@ -255,12 +280,13 @@ function EditGroups({ title, initial, groups, held, onSave, onCancel, pending, e
 	);
 }
 
-/** A button that asks once more before it acts. */
-function ConfirmButton({ label, confirm, onConfirm, disabled }: { label: string; confirm: string; onConfirm(): void; disabled?: boolean }) {
+/** A button that asks once more before it acts (with what it will do, when that needs saying). */
+function ConfirmButton({ label, confirm, warning, onConfirm, disabled }: { label: string; confirm: string; warning?: string; onConfirm(): void; disabled?: boolean }) {
 	const [asking, setAsking] = useState(false);
 	if (asking)
 		return (
-			<span className="flex gap-1">
+			<span className="flex flex-wrap items-center justify-end gap-1">
+				{warning ? <span className="text-xs text-muted-foreground">{warning}</span> : null}
 				<Button
 					variant="destructive"
 					size="xs"
@@ -284,27 +310,27 @@ function ConfirmButton({ label, confirm, onConfirm, disabled }: { label: string;
 	);
 }
 
-function KeysTab({ groupList }: { groupList: GroupList | undefined }) {
+function KeysTab({ roleList }: { roleList: RoleList | undefined }) {
 	const client = useQueryClient();
 	const auth = useAuth();
 	const keys = useQuery({ queryKey: KEYS_KEY, queryFn: ({ signal }) => api.accessKeys(false, signal) });
 	const [made, setMade] = useState<CreatedKey | null>(null);
 	const [editing, setEditing] = useState<AccessKey | null>(null);
-	const held = useHeld(groupList?.permissions ?? []);
+	const held = useHeld(roleList?.permissions ?? []);
 	const ownKey = auth?.user?.kind === "key" ? auth.user.id : undefined;
 	const update = useMutation({
-		mutationFn: ({ id, groups }: { id: string; groups: string[] }) => api.updateKey(id, groups),
+		mutationFn: ({ id, roles }: { id: string; roles: string[] }) => api.updateKey(id, roles),
 		onSuccess: () => {
 			setEditing(null);
 			void client.invalidateQueries({ queryKey: KEYS_KEY });
-			void client.invalidateQueries({ queryKey: GROUPS_KEY });
+			void client.invalidateQueries({ queryKey: ROLES_KEY });
 		},
 	});
 	const revoke = useMutation({
 		mutationFn: (id: string) => api.revokeKey(id),
 		onSettled: () => {
 			void client.invalidateQueries({ queryKey: KEYS_KEY });
-			void client.invalidateQueries({ queryKey: GROUPS_KEY });
+			void client.invalidateQueries({ queryKey: ROLES_KEY });
 		},
 	});
 	const columns: DataColumn<AccessKey>[] = [
@@ -319,7 +345,7 @@ function KeysTab({ groupList }: { groupList: GroupList | undefined }) {
 				</span>
 			),
 		},
-		{ id: "groups", header: "Groups", accessor: (k) => (k.groups ?? [k.role]).join(", "), cell: (k) => <GroupBadges names={k.groups ?? [k.role]} /> },
+		{ id: "roles", header: "Roles", accessor: (k) => (k.roles ?? [k.role]).join(", "), cell: (k) => <RoleBadges names={k.roles ?? [k.role]} /> },
 		{ id: "used", header: "Last used", type: "date", accessor: (k) => k.lastUsedAt ?? "", cell: (k) => (k.lastUsedAt ? <span title={fmtTime(k.lastUsedAt)}>{fmtAgo(k.lastUsedAt)}</span> : <span className="text-muted-foreground">never</span>), className: "text-xs" },
 		{ id: "expires", header: "Expires", type: "date", accessor: (k) => k.expiresAt ?? "", cell: (k) => (k.expiresAt ? <span title={fmtTime(k.expiresAt)}>{fmtTime(k.expiresAt)}</span> : <span className="text-muted-foreground">never</span>), className: "text-xs" },
 		{ id: "created", header: "Created", type: "date", accessor: (k) => k.createdAt, cell: (k) => <span title={`${fmtTime(k.createdAt)} by ${k.createdBy}`}>{fmtAgo(k.createdAt)}</span>, className: "text-xs", defaultHidden: true },
@@ -331,8 +357,8 @@ function KeysTab({ groupList }: { groupList: GroupList | undefined }) {
 				const mayTouch = holdsAll(held, k.permissions ?? []) && k.id !== ownKey;
 				return (
 					<span className="flex flex-wrap justify-end gap-1">
-						<Button variant="ghost" size="xs" disabled={!mayTouch || !groupList} onClick={() => setEditing(k)}>
-							Edit groups
+						<Button variant="ghost" size="xs" disabled={!mayTouch || !roleList} onClick={() => setEditing(k)}>
+							Edit roles
 						</Button>
 						<ConfirmButton label="Revoke" confirm={`Revoke ${k.name}`} disabled={!mayTouch || revoke.isPending} onConfirm={() => revoke.mutate(k.id)} />
 					</span>
@@ -349,28 +375,28 @@ function KeysTab({ groupList }: { groupList: GroupList | undefined }) {
 					<div className="space-y-4">
 						{made ? <NewKeyShown made={made} onDone={() => setMade(null)} /> : null}
 						<BuiltInKeys keys={builtIn} />
-						<Section title="Keys" description="Named keys (ttk_...). A revoked key stops at its next request; so do the explorer sessions made by pasting it.">
+						<Section title="API keys" description="Named keys (ttk_...). A revoked key stops at its next request; so do the explorer sessions made by pasting it.">
 							{named.length ? (
-								<DataTable id="access-keys" label="Keys" columns={columns} data={named} defaultSort={[{ id: "name", desc: false }]} urlSync={false} />
+								<DataTable id="access-keys" label="API keys" columns={columns} data={named} defaultSort={[{ id: "name", desc: false }]} urlSync={false} />
 							) : (
 								<EmptyState>No named keys yet. Make one below for a bot or an agent.</EmptyState>
 							)}
 							<ErrorLine error={revoke.error} />
 						</Section>
-						{editing && groupList ? (
-							<EditGroups
+						{editing && roleList ? (
+							<EditRoles
 								key={editing.id}
-								title={`Groups of ${editing.name}`}
-								initial={editing.groups ?? []}
-								groups={groupList.groups}
+								title={`Roles of ${editing.name}`}
+								initial={editing.roles ?? []}
+								roles={roleList.roles}
 								held={held}
 								pending={update.isPending}
 								error={update.error}
 								onCancel={() => setEditing(null)}
-								onSave={(groups) => update.mutate({ id: editing.id, groups })}
+								onSave={(roles) => update.mutate({ id: editing.id, roles })}
 							/>
 						) : null}
-						{groupList ? <CreateKey groups={groupList.groups} held={held} onMade={setMade} /> : null}
+						{roleList ? <CreateKey roles={roleList.roles} held={held} onMade={setMade} /> : null}
 					</div>
 				);
 			}}
@@ -378,7 +404,7 @@ function KeysTab({ groupList }: { groupList: GroupList | undefined }) {
 	);
 }
 
-// Groups --------------------------------------------------------------------------------------------------------------
+// Roles ---------------------------------------------------------------------------------------------------------------
 
 function PermissionChecklist({ order, value, onChange, held }: { order: PermissionInfo[]; value: Permission[]; onChange(next: Permission[]): void; held: Permission[] }) {
 	const id = useId();
@@ -411,23 +437,29 @@ function PermissionChecklist({ order, value, onChange, held }: { order: Permissi
 	);
 }
 
-function GroupForm({ order, held, editing, onDone }: { order: PermissionInfo[]; held: Permission[]; editing: AccessGroup | null; onDone(): void }) {
+function RoleForm({ order, held, editing, onDone }: { order: PermissionInfo[]; held: Permission[]; editing: AccessRole | null; onDone(): void }) {
 	const client = useQueryClient();
 	const [name, setName] = useState(editing?.name ?? "");
 	const [description, setDescription] = useState(editing?.description ?? "");
 	const [permissions, setPermissions] = useState<Permission[]>(editing?.permissions ?? []);
+	// A built-in role keeps its name and description: only its permission set changes.
+	const builtIn = editing?.builtIn === true;
 	const save = useMutation({
-		mutationFn: () => (editing ? api.updateGroup(editing.name, { description, permissions }) : api.createGroup({ name: name.trim(), description, permissions })),
+		mutationFn: () =>
+			editing ? api.updateRole(editing.name, builtIn ? { permissions } : { description, permissions }) : api.createRole({ name: name.trim(), description, permissions }),
 		onSuccess: () => {
-			void client.invalidateQueries({ queryKey: GROUPS_KEY });
+			void client.invalidateQueries({ queryKey: ROLES_KEY });
 			void client.invalidateQueries({ queryKey: KEYS_KEY });
-			void client.invalidateQueries({ queryKey: MEMBERS_KEY });
+			void client.invalidateQueries({ queryKey: USERS_KEY });
 			onDone();
 		},
 	});
 	const nameOk = editing !== null || /^[a-z0-9][a-z0-9._-]{0,31}$/.test(name.trim());
 	return (
-		<Section title={editing ? `Edit group ${editing.name}` : "New group"} description={editing ? "Every key and member in it gets the change on their next request." : "A custom set of permissions. Built-in group names are taken."}>
+		<Section
+			title={editing ? `Edit role ${editing.name}` : "New role"}
+			description={editing ? "Every key and user in it gets the change on their next request." : "A custom set of permissions. Built-in role names are taken."}
+		>
 			<form
 				className="space-y-3"
 				onSubmit={(e) => {
@@ -437,19 +469,23 @@ function GroupForm({ order, held, editing, onDone }: { order: PermissionInfo[]; 
 			>
 				{editing ? null : (
 					<div className="space-y-1">
-						<Label htmlFor="new-group-name">Name</Label>
-						<Input id="new-group-name" className="h-8 max-w-sm" placeholder="deployers" value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" spellCheck={false} />
+						<Label htmlFor="new-role-name">Name</Label>
+						<Input id="new-role-name" className="h-8 max-w-sm" placeholder="deployers" value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" spellCheck={false} />
 					</div>
 				)}
-				<div className="space-y-1">
-					<Label htmlFor="group-description">Description</Label>
-					<Input id="group-description" className="h-8 max-w-xl" placeholder="What it is for" value={description} onChange={(e) => setDescription(e.target.value)} maxLength={200} />
-				</div>
+				{builtIn ? (
+					<p className="text-sm text-muted-foreground">{editing?.description} (a built-in role: its name and description stay.)</p>
+				) : (
+					<div className="space-y-1">
+						<Label htmlFor="role-description">Description</Label>
+						<Input id="role-description" className="h-8 max-w-xl" placeholder="What it is for" value={description} onChange={(e) => setDescription(e.target.value)} maxLength={200} />
+					</div>
+				)}
 				<PermissionChecklist order={order} value={permissions} onChange={setPermissions} held={held} />
 				<ErrorLine error={save.error} />
 				<div className="flex flex-wrap gap-2">
 					<Button type="submit" size="sm" disabled={!nameOk || save.isPending}>
-						{save.isPending ? "Saving" : editing ? "Save group" : "Create group"}
+						{save.isPending ? "Saving" : editing ? "Save role" : "Create role"}
 					</Button>
 					{editing ? (
 						<Button type="button" size="sm" variant="ghost" onClick={onDone}>
@@ -462,43 +498,54 @@ function GroupForm({ order, held, editing, onDone }: { order: PermissionInfo[]; 
 	);
 }
 
-function GroupsTab({ groupList, error }: { groupList: GroupList | undefined; error: unknown }) {
+function RolesTab({ roleList, error }: { roleList: RoleList | undefined; error: unknown }) {
 	const client = useQueryClient();
-	const [editing, setEditing] = useState<AccessGroup | null>(null);
-	const held = useHeld(groupList?.permissions ?? []);
+	const [editing, setEditing] = useState<AccessRole | null>(null);
+	const held = useHeld(roleList?.permissions ?? []);
 	const remove = useMutation({
-		mutationFn: (name: string) => api.deleteGroup(name),
-		onSettled: () => void client.invalidateQueries({ queryKey: GROUPS_KEY }),
+		mutationFn: (name: string) => api.deleteRole(name),
+		onSettled: () => void client.invalidateQueries({ queryKey: ROLES_KEY }),
 	});
-	if (!groupList) return error ? <OlderBackend error={error} /> : <EmptyState>Loading the groups...</EmptyState>;
+	if (!roleList) return error ? <OlderBackend error={error} /> : <EmptyState>Loading the roles...</EmptyState>;
 	return (
 		<div className="space-y-4">
-			<Section title="Groups" description="A key or a member holds every permission of every group it is in. Built-in groups are the same on every backend and can't change.">
+			<Section
+				title="Roles"
+				description="A key or a user holds every permission of every role it is in. admin and fleet are fixed; the other built-in roles keep their name but their permissions can change. Custom roles can be edited and deleted."
+			>
 				<ul className="divide-y">
-					{groupList.groups.map((g) => {
-						const mayTouch = !g.builtIn && holdsAll(held, g.permissions);
+					{roleList.roles.map((r) => {
+						const mayTouch = r.editable && holdsAll(held, r.permissions);
 						return (
-							<li key={g.name} className="space-y-1.5 py-3 first:pt-0 last:pb-0" data-group={g.name}>
+							<li key={r.name} className="space-y-1.5 py-3 first:pt-0 last:pb-0" data-role={r.name}>
 								<div className="flex flex-wrap items-center gap-2">
-									<span className="font-medium">{g.name}</span>
-									{g.builtIn ? <Badge variant="outline">built-in</Badge> : <Badge variant="secondary">custom</Badge>}
+									<span className="font-medium">{r.name}</span>
+									{r.builtIn ? <Badge variant="outline">built-in</Badge> : <Badge variant="secondary">custom</Badge>}
+									{r.editable ? null : <Badge variant="outline">fixed</Badge>}
 									<span className="text-xs text-muted-foreground">
-										{g.keys} key{g.keys === 1 ? "" : "s"}, {g.members} member{g.members === 1 ? "" : "s"} added here
+										{r.keys} key{r.keys === 1 ? "" : "s"}, {r.users} user{r.users === 1 ? "" : "s"}
 									</span>
-									{g.builtIn ? null : (
+									{r.editable ? (
 										<span className="ml-auto flex gap-1">
-											<Button variant="ghost" size="xs" disabled={!mayTouch} onClick={() => setEditing(g)}>
+											<Button variant="ghost" size="xs" disabled={!mayTouch} onClick={() => setEditing(r)}>
 												Edit
 											</Button>
-											<ConfirmButton label="Delete" confirm={`Delete ${g.name}`} disabled={!mayTouch || g.keys + g.members > 0 || remove.isPending} onConfirm={() => remove.mutate(g.name)} />
+											{r.builtIn ? null : (
+												<ConfirmButton
+													label="Delete"
+													confirm={`Delete ${r.name}`}
+													disabled={!mayTouch || r.keys + r.users > 0 || remove.isPending}
+													onConfirm={() => remove.mutate(r.name)}
+												/>
+											)}
 										</span>
-									)}
+									) : null}
 								</div>
-								{g.description ? <p className="text-sm text-muted-foreground">{g.description}</p> : null}
+								{r.description ? <p className="text-sm text-muted-foreground">{r.description}</p> : null}
 								<div className="flex flex-wrap gap-1">
-									{g.permissions.length ? (
-										g.permissions.map((p) => (
-											<Badge key={p} variant="outline" className="font-mono" title={groupList.permissions.find((i) => i.name === p)?.description}>
+									{r.permissions.length ? (
+										r.permissions.map((p) => (
+											<Badge key={p} variant="outline" className="font-mono" title={roleList.permissions.find((i) => i.name === p)?.description}>
 												{p}
 											</Badge>
 										))
@@ -512,15 +559,15 @@ function GroupsTab({ groupList, error }: { groupList: GroupList | undefined; err
 				</ul>
 				<ErrorLine error={remove.error} />
 			</Section>
-			<GroupForm key={editing?.name ?? "new"} order={groupList.permissions} held={held} editing={editing} onDone={() => setEditing(null)} />
+			<RoleForm key={editing?.name ?? "new"} order={roleList.permissions} held={held} editing={editing} onDone={() => setEditing(null)} />
 		</div>
 	);
 }
 
-// Members -------------------------------------------------------------------------------------------------------------
+// Users ---------------------------------------------------------------------------------------------------------------
 
 /** A plain avatar: the backend has no avatar lookup by UserId yet, so the UserId links to the Roblox profile instead. */
-function MemberAvatar() {
+function UserAvatar() {
 	return (
 		<span aria-hidden className="flex size-7 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
 			<Users className="size-3.5" />
@@ -528,24 +575,24 @@ function MemberAvatar() {
 	);
 }
 
-function AddMember({ groups, held }: { groups: AccessGroup[]; held: Permission[] }) {
+function AddUser({ roles, held }: { roles: AccessRole[]; held: Permission[] }) {
 	const client = useQueryClient();
 	const [userId, setUserId] = useState("");
 	const [picked, setPicked] = useState<string[]>([]);
 	const [note, setNote] = useState("");
 	const add = useMutation({
-		mutationFn: () => api.addMember({ userId: Number(userId.trim()), groups: picked, ...(note.trim() ? { note: note.trim() } : {}) }),
+		mutationFn: () => api.addUser({ userId: Number(userId.trim()), roles: picked, ...(note.trim() ? { note: note.trim() } : {}) }),
 		onSuccess: () => {
 			setUserId("");
 			setPicked([]);
 			setNote("");
-			void client.invalidateQueries({ queryKey: MEMBERS_KEY });
-			void client.invalidateQueries({ queryKey: GROUPS_KEY });
+			void client.invalidateQueries({ queryKey: USERS_KEY });
+			void client.invalidateQueries({ queryKey: ROLES_KEY });
 		},
 	});
 	const idOk = /^\d{1,16}$/.test(userId.trim()) && Number(userId.trim()) > 0;
 	return (
-		<Section title="Add a member" description="A Roblox user who may sign in to the explorer and the TypeTorch app with these groups' permissions.">
+		<Section title="Add a user" description="A Roblox account that may sign in to the explorer and the TypeTorch app with these roles' permissions.">
 			<form
 				className="space-y-3"
 				onSubmit={(e) => {
@@ -555,110 +602,121 @@ function AddMember({ groups, held }: { groups: AccessGroup[]; held: Permission[]
 			>
 				<div className="grid gap-3 sm:grid-cols-2">
 					<div className="space-y-1">
-						<Label htmlFor="new-member-id">Roblox UserId</Label>
-						<Input id="new-member-id" inputMode="numeric" className="h-8 max-w-xs tabular-nums" placeholder="123456789" value={userId} onChange={(e) => setUserId(e.target.value)} />
+						<Label htmlFor="new-user-id">Roblox UserId</Label>
+						<Input id="new-user-id" inputMode="numeric" className="h-8 max-w-xs tabular-nums" placeholder="123456789" value={userId} onChange={(e) => setUserId(e.target.value)} />
 					</div>
 					<div className="space-y-1">
-						<Label htmlFor="new-member-note">Note</Label>
-						<Input id="new-member-note" className="h-8" placeholder="Who this is (optional)" value={note} onChange={(e) => setNote(e.target.value)} maxLength={200} />
+						<Label htmlFor="new-user-note">Note</Label>
+						<Input id="new-user-note" className="h-8" placeholder="Who this is (optional)" value={note} onChange={(e) => setNote(e.target.value)} maxLength={200} />
 					</div>
 				</div>
-				<GroupPicker groups={groups} value={picked} onChange={setPicked} held={held} label="Groups" />
+				<RolePicker roles={roles} value={picked} onChange={setPicked} held={held} label="Roles" />
 				<ErrorLine error={add.error} />
 				<Button type="submit" size="sm" disabled={!idOk || !picked.length || add.isPending}>
 					<Plus />
-					{add.isPending ? "Adding" : "Add member"}
+					{add.isPending ? "Adding" : "Add user"}
 				</Button>
 			</form>
 		</Section>
 	);
 }
 
-function MembersTab({ groupList }: { groupList: GroupList | undefined }) {
+const ENDS_AT_ONCE = "Ends their explorer sessions, app tokens and pushes at once.";
+
+function UsersTab({ roleList }: { roleList: RoleList | undefined }) {
 	const client = useQueryClient();
 	const auth = useAuth();
-	const members = useQuery({ queryKey: MEMBERS_KEY, queryFn: ({ signal }) => api.accessMembers(signal) });
-	const [editing, setEditing] = useState<AccessMember | null>(null);
-	const held = useHeld(groupList?.permissions ?? []);
+	const users = useQuery({ queryKey: USERS_KEY, queryFn: ({ signal }) => api.accessUsers(signal) });
+	const [editing, setEditing] = useState<AccessUser | null>(null);
+	const held = useHeld(roleList?.permissions ?? []);
 	const me = auth?.user?.kind === "roblox" ? auth.user.userId : undefined;
 	const update = useMutation({
-		mutationFn: ({ userId, groups }: { userId: number; groups: string[] }) => api.updateMember(userId, { groups }),
+		mutationFn: ({ userId, roles }: { userId: number; roles: string[] }) => api.updateUser(userId, { roles }),
 		onSuccess: () => {
 			setEditing(null);
-			void client.invalidateQueries({ queryKey: MEMBERS_KEY });
+			void client.invalidateQueries({ queryKey: USERS_KEY });
+			void client.invalidateQueries({ queryKey: ROLES_KEY });
 		},
 	});
 	const remove = useMutation({
-		mutationFn: (userId: number) => api.removeMember(userId),
+		mutationFn: (userId: number) => api.removeUser(userId),
 		onSettled: () => {
-			void client.invalidateQueries({ queryKey: MEMBERS_KEY });
-			void client.invalidateQueries({ queryKey: GROUPS_KEY });
+			void client.invalidateQueries({ queryKey: USERS_KEY });
+			void client.invalidateQueries({ queryKey: ROLES_KEY });
 		},
 	});
-	const columns: DataColumn<AccessMember>[] = [
+	const columns: DataColumn<AccessUser>[] = [
 		{
 			id: "user",
 			header: "Roblox user",
-			accessor: (m) => String(m.userId),
-			cell: (m) => (
+			accessor: (u) => String(u.userId),
+			cell: (u) => (
 				<span className="flex items-center gap-2">
-					<MemberAvatar />
+					<UserAvatar />
 					<span className="min-w-0">
-						<a className="font-mono text-xs underline underline-offset-2" href={`https://www.roblox.com/users/${m.userId}/profile`} target="_blank" rel="noreferrer noopener">
-							{m.userId}
+						<a className="font-mono text-xs underline underline-offset-2" href={`https://www.roblox.com/users/${u.userId}/profile`} target="_blank" rel="noreferrer noopener">
+							{u.userId}
 						</a>
-						{m.userId === me ? <span className="ml-1.5 text-xs text-muted-foreground">(you)</span> : null}
-						{m.note ? <span className="block max-w-56 truncate text-xs text-muted-foreground">{m.note}</span> : null}
+						{u.userId === me ? <span className="ml-1.5 text-xs text-muted-foreground">(you)</span> : null}
+						{u.note ? <span className="block max-w-56 truncate text-xs text-muted-foreground">{u.note}</span> : null}
 					</span>
 				</span>
 			),
 		},
-		{ id: "groups", header: "Groups", accessor: (m) => m.groups.join(", "), cell: (m) => <GroupBadges names={m.groups} /> },
-		{ id: "source", header: "From", type: "enum", accessor: (m) => SOURCE_TEXT[m.source], cell: (m) => <Badge variant={m.readOnly ? "outline" : "secondary"}>{SOURCE_TEXT[m.source]}</Badge>, className: "text-xs" },
-		{ id: "added", header: "Added", type: "date", accessor: (m) => m.addedAt ?? "", cell: (m) => (m.addedAt ? <span title={`${fmtTime(m.addedAt)} by ${m.addedBy ?? ""}`}>{fmtAgo(m.addedAt)}</span> : <span className="text-muted-foreground">–</span>), className: "text-xs" },
+		{ id: "roles", header: "Roles", accessor: (u) => u.roles.join(", "), cell: (u) => <RoleBadges names={u.roles} /> },
+		{
+			id: "source",
+			header: "Source",
+			type: "enum",
+			accessor: (u) => SOURCE_TEXT[u.source] ?? u.source,
+			cell: (u) => (
+				<Badge variant="outline" className="text-[11px]" title={SOURCE_TITLE[u.source]}>
+					{SOURCE_TEXT[u.source] ?? u.source}
+				</Badge>
+			),
+			className: "text-xs",
+		},
+		{ id: "added", header: "Added", type: "date", accessor: (u) => u.addedAt ?? "", cell: (u) => (u.addedAt ? <span title={`${fmtTime(u.addedAt)} by ${u.addedBy ?? ""}`}>{fmtAgo(u.addedAt)}</span> : <span className="text-muted-foreground">–</span>), className: "text-xs" },
 		{
 			id: "actions",
 			header: "",
 			accessor: () => "",
-			cell: (m) => {
-				if (m.readOnly) return <span className="text-xs text-muted-foreground">{m.source === "settings" ? "typetorch settings" : "General tab"}</span>;
-				const mayTouch = holdsAll(held, m.permissions);
+			cell: (u) => {
+				const mayTouch = holdsAll(held, u.permissions);
 				return (
 					<span className="flex flex-wrap justify-end gap-1">
-						<Button variant="ghost" size="xs" disabled={!mayTouch || !groupList} onClick={() => setEditing(m)}>
-							Edit groups
+						<Button variant="ghost" size="xs" disabled={!mayTouch || !roleList} onClick={() => setEditing(u)}>
+							Edit roles
 						</Button>
-						<ConfirmButton label="Remove" confirm={`Remove ${m.userId}`} disabled={!mayTouch || m.userId === me || remove.isPending} onConfirm={() => remove.mutate(m.userId)} />
+						<ConfirmButton label="Remove" confirm={`Remove ${u.userId}`} warning={ENDS_AT_ONCE} disabled={!mayTouch || u.userId === me || remove.isPending} onConfirm={() => remove.mutate(u.userId)} />
 					</span>
 				);
 			},
 		},
 	];
 	return (
-		<QueryState query={members}>
+		<QueryState query={users}>
 			{(list) => (
 				<div className="space-y-4">
-					<Section
-						title="Members"
-						description="Roblox users who sign in, and their groups. Owners come from the CLI's owner list (typetorch settings) and viewers from the Viewers setting on the General tab: change them there. Removing someone ends their access on their next request."
-					>
-						{list.length ? <DataTable id="access-members" label="Members" columns={columns} data={list} urlSync={false} /> : <EmptyState>No members yet.</EmptyState>}
+					<Section title="Users" description={`Roblox accounts that sign in (explorer and app), and their roles. Removing a user takes all their access away: ${ENDS_AT_ONCE.toLowerCase()}`}>
+						{list.length ? <DataTable id="access-users" label="Users" columns={columns} data={list} urlSync={false} /> : <EmptyState>No users yet.</EmptyState>}
 						<ErrorLine error={remove.error} />
 					</Section>
-					{editing && groupList ? (
-						<EditGroups
+					{editing && roleList ? (
+						<EditRoles
 							key={editing.userId}
-							title={`Groups of ${editing.userId}`}
-							initial={editing.groups}
-							groups={groupList.groups}
+							title={`Roles of ${editing.userId}`}
+							hint="A user keeps at least one role: to take all access away, remove the user."
+							initial={editing.roles}
+							roles={roleList.roles}
 							held={held}
 							pending={update.isPending}
 							error={update.error}
 							onCancel={() => setEditing(null)}
-							onSave={(groups) => update.mutate({ userId: editing.userId, groups })}
+							onSave={(roles) => update.mutate({ userId: editing.userId, roles })}
 						/>
 					) : null}
-					{groupList ? <AddMember groups={groupList.groups} held={held} /> : null}
+					{roleList ? <AddUser roles={roleList.roles} held={held} /> : null}
 				</div>
 			)}
 		</QueryState>
@@ -671,8 +729,8 @@ function OlderBackend({ error }: { error: unknown }) {
 	return (
 		<Alert>
 			<CircleAlert />
-			<AlertTitle>Groups need a newer backend</AlertTitle>
-			<AlertDescription>{error instanceof ApiError && error.status === 404 ? "This backend has no groups yet (it predates them): update it, then keys and members get groups here." : message(error)}</AlertDescription>
+			<AlertTitle>Roles need a newer backend</AlertTitle>
+			<AlertDescription>{error instanceof ApiError && error.status === 404 ? "This backend has no roles yet (it predates them): update it, then API keys and users get roles here." : message(error)}</AlertDescription>
 		</Alert>
 	);
 }
@@ -681,7 +739,7 @@ export function AccessPanel({ centralLogin }: { centralLogin?: CentralLoginInfo 
 	const [params, setParams] = useSearchParams();
 	const raw = params.get("access") as AccessTab | null;
 	const tab: AccessTab = raw && ACCESS_TABS.includes(raw) ? raw : "keys";
-	const groups = useQuery({ queryKey: GROUPS_KEY, queryFn: ({ signal }) => api.accessGroups(signal), retry: false });
+	const roles = useQuery({ queryKey: ROLES_KEY, queryFn: ({ signal }) => api.accessRoles(signal), retry: false });
 	const go = (next: string) =>
 		setParams(
 			(p) => {
@@ -693,9 +751,9 @@ export function AccessPanel({ centralLogin }: { centralLogin?: CentralLoginInfo 
 			{ replace: true },
 		);
 	const content: Record<AccessTab, ReactNode> = {
-		keys: <KeysTab groupList={groups.data} />,
-		groups: <GroupsTab groupList={groups.data} error={groups.error} />,
-		members: <MembersTab groupList={groups.data} />,
+		keys: <KeysTab roleList={roles.data} />,
+		roles: <RolesTab roleList={roles.data} error={roles.error} />,
+		users: <UsersTab roleList={roles.data} />,
 		devices: (
 			<div className="space-y-4">
 				{centralLogin ? <CentralLoginSection info={centralLogin} /> : null}
@@ -714,7 +772,7 @@ export function AccessPanel({ centralLogin }: { centralLogin?: CentralLoginInfo 
 					))}
 				</TabsList>
 			</div>
-			{groups.isError && tab !== "groups" ? <OlderBackend error={groups.error} /> : null}
+			{roles.isError && tab !== "roles" ? <OlderBackend error={roles.error} /> : null}
 			{ACCESS_TABS.map((id) => (
 				<TabsContent key={id} value={id} className="mt-2 space-y-4">
 					{content[id]}
