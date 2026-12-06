@@ -414,7 +414,7 @@ needs a key, a session or an app token whose roles give its permission. `GET /v1
 ### Read-only access (the viewer role)
 
 To let someone look at the explorer without letting them change anything, add them as a **user** with the built-in
-**viewer** role (Settings, Access, Users; or `typetorch users add <UserId> --role viewer`; see
+**viewer** role (Settings, Users; or `typetorch users add <UserId> --role viewer`; see
 [Permissions, roles and users](#permissions-roles-and-users)). With the viewer role's default permissions they see the
 game's data (the queries, the SQL page, the rollups, error logs, the live stream, the fleet lists and streams, a server's
 page with its heartbeats and its location) and nothing about the server itself. Game servers' IP addresses need
@@ -430,7 +430,7 @@ the fleet stream). Two rules, both enforced in the backend before any handler ru
   remote debug audit with its addresses and a command's answer, and `/healthz`'s admin view need more than the viewer
   role. No route reads `.env` or the environment for anyone; secrets are never returned to the admin either.
 
-The viewer role is an ordinary role: its permissions may be edited (Settings, Access, Roles). The read-only cap of a
+The viewer role is an ordinary role: its permissions may be edited (Settings, Roles). The read-only cap of a
 typetorch.dev sign-in on a browser that was never trusted is fixed in code (`explorer:read`, `analytics:sql`), whatever
 the viewer role holds. Removing a user ends their sessions, app tokens and pushes at once.
 

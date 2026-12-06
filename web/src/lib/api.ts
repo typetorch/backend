@@ -9,6 +9,7 @@ import type {
 	AccessRole,
 	AccessUser,
 	CreatedKey,
+	RegeneratedKey,
 	RoleList,
 	Permission,
 	AlertRulesStatus,
@@ -364,6 +365,8 @@ export function createApi(options: ApiOptions = {}) {
 		createKey: (body: { name: string; roles: string[]; expiresDays?: number }, signal?: AbortSignal) => post<CreatedKey>("/v1/admin/keys", body, signal),
 		updateKey: (id: string, roles: string[], signal?: AbortSignal) =>
 			request<{ ok: boolean; key: AccessKey }>(`/v1/admin/keys/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ roles }), ...(signal ? { signal } : {}) }).then((r) => r.key),
+		/** A new secret for a key (same roles and expiry), shown once; the old one works `keepOldHours` more. */
+		regenerateKey: (id: string, body: { keepOldHours?: number }, signal?: AbortSignal) => post<RegeneratedKey>(`/v1/admin/keys/${encodeURIComponent(id)}/regenerate`, body, signal),
 		revokeKey: (id: string, signal?: AbortSignal) => request<{ ok: boolean; id: string; revokedAt: string }>(`/v1/admin/keys/${encodeURIComponent(id)}`, { method: "DELETE", ...(signal ? { signal } : {}) }),
 		/** Roles (built-in and custom) and the permission list with descriptions. */
 		accessRoles: (signal?: AbortSignal) => get<RoleList>("/v1/admin/roles", signal),
@@ -372,8 +375,8 @@ export function createApi(options: ApiOptions = {}) {
 			request<{ ok: boolean; role: AccessRole }>(`/v1/admin/roles/${encodeURIComponent(name)}`, { method: "PATCH", body: JSON.stringify(body), ...(signal ? { signal } : {}) }).then((r) => r.role),
 		deleteRole: (name: string, signal?: AbortSignal) => request<{ ok: boolean }>(`/v1/admin/roles/${encodeURIComponent(name)}`, { method: "DELETE", ...(signal ? { signal } : {}) }),
 		/** Users: Roblox accounts with one or more roles (Sign in with Roblox: explorer and mobile app). */
-		accessUsers: (signal?: AbortSignal) => get<{ users: AccessUser[] }>("/v1/admin/users", signal).then((r) => r.users),
-		addUser: (body: { userId: number; roles: string[]; note?: string }, signal?: AbortSignal) => post<{ user: AccessUser }>("/v1/admin/users", body, signal).then((r) => r.user),
+		accessUsers: (signal?: AbortSignal) => get<{ users: AccessUser[] }>("/v1/admin/users?names=1", signal).then((r) => r.users),
+		addUser: (body: ({ userId: number } | { username: string }) & { roles: string[]; note?: string }, signal?: AbortSignal) => post<{ user: AccessUser }>("/v1/admin/users", body, signal).then((r) => r.user),
 		/** roles must be non-empty: to take all access away, remove the user. */
 		updateUser: (userId: number, body: { roles?: string[]; note?: string }, signal?: AbortSignal) =>
 			request<{ ok: boolean; user: AccessUser; sessionsEnded?: number }>(`/v1/admin/users/${userId}`, { method: "PATCH", body: JSON.stringify(body), ...(signal ? { signal } : {}) }).then((r) => r.user),

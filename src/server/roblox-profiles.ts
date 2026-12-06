@@ -151,6 +151,33 @@ export class RobloxProfiles {
 		return hit ? { profile: hit.answer.profile, fresh: hit.expires > this.clock() } : undefined;
 	}
 
+	/** Profiles of many users, for a list: waits at most `waitMs` for the missing ones (they go on in the background), never fails. */
+	async getMany(userIds: readonly number[], waitMs: number): Promise<Map<number, RobloxProfile>> {
+		const missing = userIds.filter((id) => !this.peek(id)?.fresh);
+		if (missing.length) {
+			const queue = [...missing];
+			let over = false;
+			const worker = async () => {
+				for (let id = queue.shift(); id !== undefined && !over; id = queue.shift()) await this.get(id).catch(() => undefined);
+			};
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const limit = new Promise<void>((done) => {
+				timer = setTimeout(() => {
+					over = true;
+					done();
+				}, waitMs);
+			});
+			await Promise.race([Promise.all(Array.from({ length: Math.min(4, missing.length) }, worker)), limit]);
+			clearTimeout(timer);
+		}
+		const out = new Map<number, RobloxProfile>();
+		for (const id of userIds) {
+			const hit = this.peek(id);
+			if (hit) out.set(id, hit.profile);
+		}
+		return out;
+	}
+
 	async get(userId: number): Promise<ProfileAnswer> {
 		if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error("userId must be a positive integer");
 		const now = this.clock();

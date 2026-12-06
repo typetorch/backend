@@ -22,6 +22,41 @@ const MEMBER = 7007;
 const call = (method: string, token: string, body?: unknown): RequestInit => ({ method, headers: { "content-type": "application/json", ...bearer(token) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
 const XT = { "x-typetorch": "1", "content-type": "application/json" };
 
+test("users by name: the list adds usernames and avatars when asked, a user can be added by username; Roblox down changes neither", async () => {
+	let down = false;
+	const asked: string[] = [];
+	const fake = (async (input: string | URL | Request) => {
+		const url = String(input instanceof Request ? input.url : input);
+		asked.push(url);
+		if (down) return new Response("no", { status: 503 });
+		if (url.startsWith("https://users.roblox.com/v1/usernames/users")) return Response.json({ data: [{ requestedUsername: "Some_Builder", id: 7007, name: "Some_Builder", displayName: "Builder" }] });
+		const id = Number(url.match(/users\.roblox\.com\/v1\/users\/(\d+)/)?.[1]);
+		if (id) return Response.json({ id, name: `Player_${id}`, displayName: "Shown", description: "", created: "2020-01-01T00:00:00Z", isBanned: false });
+		return Response.json({ data: [{ targetId: 7007, state: "Completed", imageUrl: "https://tr.rbxcdn.com/made-up/150/150/AvatarHeadshot/Png" }] });
+	}) as unknown as typeof fetch;
+	const h = await harness({}, { fetch: fake });
+	try {
+		const add = await h.call("/v1/admin/users", call("POST", ADMIN, { username: "Some_Builder", roles: ["viewer"] }));
+		expect(add.status).toBe(201);
+		expect((await asJson(add)).user).toMatchObject({ userId: 7007, roles: ["viewer"] });
+		asked.length = 0;
+		const plain = (await asJson(await h.call("/v1/admin/users", { headers: bearer(ADMIN) }))).users;
+		expect(plain[0].name).toBeUndefined();
+		expect(asked).toEqual([]);
+		const named = (await asJson(await h.call("/v1/admin/users?names=1", { headers: bearer(ADMIN) }))).users;
+		expect(named[0]).toMatchObject({ userId: 7007, name: "Player_7007", displayName: "Shown", avatar: "https://tr.rbxcdn.com/made-up/150/150/AvatarHeadshot/Png" });
+		down = true;
+		expect((await h.call("/v1/admin/users", call("POST", ADMIN, { userId: 8008, roles: ["viewer"] }))).status).toBe(201);
+		const missing = await h.call("/v1/admin/users", call("POST", ADMIN, { username: "Nobody_Here", roles: ["viewer"] }));
+		expect(missing.status).toBeGreaterThanOrEqual(400);
+		const list = (await asJson(await h.call("/v1/admin/users?names=1", { headers: bearer(ADMIN) }))).users as { userId: number; name: string | null }[];
+		expect(list.find((u) => u.userId === 8008)?.name).toBeNull();
+		expect(list.find((u) => u.userId === 7007)?.name).toBe("Player_7007");
+	} finally {
+		await h.close();
+	}
+});
+
 describe("permissions: users, roles, API keys, escalation", () => {
 	let h: Harness;
 	let n = 0;

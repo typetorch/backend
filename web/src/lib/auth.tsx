@@ -37,7 +37,7 @@ export function dashboardUrl(value: unknown): string | undefined {
 
 /** The plain sentences for the `login_error` the backend puts in the address after a failed Roblox or typetorch.dev sign-in. */
 export const LOGIN_ERRORS: Record<string, string> = {
-	not_owner: "That Roblox account is not a user of this game's backend (ask an admin to add it in Settings, Access).",
+	not_owner: "That Roblox account is not a user of this game's backend (ask an admin to add it in Settings, Users).",
 	denied: "Sign-in was cancelled.",
 	state: "That sign-in link expired or was already used. Try again.",
 	failed: "Sign-in did not work. Try again in a moment.",

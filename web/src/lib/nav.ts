@@ -61,7 +61,7 @@ export interface NavItem {
 	ownerOnly?: boolean;
 	/** Plans/38: only for a session holding this permission (the page's data needs it). Wins over `ownerOnly`. */
 	permission?: Permission;
-	/** Or this one (Settings: its Access tab is for access:manage alone). */
+	/** Or this one (Settings: its access tabs are for access:manage alone). */
 	orPermission?: Permission;
 }
 

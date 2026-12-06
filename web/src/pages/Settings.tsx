@@ -1,692 +1,404 @@
 /**
- * Settings, in tabs (plans/38; URL `?tab=`):
- *   General - the runtime settings (the backend README's "Runtime settings"): what an admin may change without a
- *             redeploy, grouped and explained. A value saved here wins over the environment and applies at once; "Reset
- *             to env" goes back to the environment's value. The alert webhook is a secret: the page only knows whether
- *             one is set. A new one goes into a password field that empties after the save, and the backend never sends
- *             it back. Backups and the migration are here too.
- *   Access  - API keys, roles, users, devices (components/access/AccessPanel.tsx), with access:manage.
- *   Audit   - who changed which settings, and the access changes (API keys, roles, users).
+ * Settings, in tabs (URL `?tab=`): people and access (Users, Roles, API keys, Sign-in), the server (Server config, Alerts,
+ * Notifications, Backups) and the history (Activity). A tab shows when the session may use it; one that only manages
+ * access (no sensitive:read) gets the first group alone and never reads the server's settings.
  *
- * Each setting needs its own permission to change (the backend's settingPermission): a field the session can't change
- * is off and says which permission it needs.
+ * The unsaved settings and a key shown once live here, above the tabs, so switching tabs loses neither. A bar at the
+ * bottom lists what isn't saved.
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CircleAlert, RotateCcw, Save, Send, Undo2 } from "lucide-react";
-import { useState, type ReactNode } from "react";
-import { Link, useSearchParams } from "react-router";
-import { AccessPanel, accessWhatFor } from "@/components/access/AccessPanel";
-import { alertRulesChange, BackendAlertRules, type AlertRulesDraft } from "@/components/BackendAlertRules";
-import { BackupCard } from "@/components/BackupCard";
-import { MigrationCard } from "@/components/MigrationCard";
-import { EmptyState, PageHeader, QueryState, Section } from "@/components/common";
-import { DataTable, type DataColumn } from "@/components/data-table";
+import { CircleAlert, Search } from "lucide-react";
+import { Tabs } from "radix-ui";
+import { useEffect, useState, type ReactNode } from "react";
+import { useSearchParams } from "react-router";
+import { KeysTab, type MadeKey } from "@/components/access/KeysTab";
+import { RolesTab } from "@/components/access/RolesTab";
+import { UsersTab } from "@/components/access/UsersTab";
+import { PageHeader, QueryState } from "@/components/common";
+import { ActivityTab } from "@/components/settings/ActivityTab";
+import { AlertsTab } from "@/components/settings/AlertsTab";
+import { BackupsTab } from "@/components/settings/BackupsTab";
+import { buildChanges, labelOf, placeOf, sameAsSaved, settingPermission, valueText, type Draft, type SettingsForm } from "@/components/settings/form";
+import { NotifyTab } from "@/components/settings/NotifyTab";
+import { ServerTab } from "@/components/settings/ServerTab";
+import { SignInTab } from "@/components/settings/SignInTab";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { api, ApiError } from "@/lib/api";
+import { api } from "@/lib/api";
 import { allows, useAuth } from "@/lib/auth";
-import { fmtAgo, fmtBytes, fmtInt, fmtTime, plural } from "@/lib/format";
-import type { AuditEntry, Permission, RuntimeSetting, SecretSetting, SettingSource, SettingsAuditEntry, SettingsView, ValueSetting } from "@/lib/types";
+import { plural } from "@/lib/format";
+import type { AuthInfo, RuntimeSetting, SettingsView } from "@/lib/types";
 
 export const SETTINGS_KEY = ["admin-settings"] as const;
 
-const GROUPS: { id: RuntimeSetting["group"]; title: string; description: string }[] = [
-	{ id: "alerts", title: "Alerts", description: "Where fleet alerts go, and which ones." },
-	{ id: "backendAlerts", title: "Backend alerts", description: "Alerts the backend raises from its own data, checked once a minute. They show on the Fleet page and go to the webhook like the game's." },
-	{ id: "access", title: "Sign-in", description: "How people sign in: API key login and the admin allow list. Users, roles and API keys are on the Access tab." },
-	{ id: "limits", title: "Rate limits", description: "Per minute, and when ingest counts as busy. Game servers past a limit get 429 (503 when busy), keep the batch and retry." },
-	{ id: "retention", title: "Retention and error budgets", description: "How long data is kept, and how much error data is stored." },
-	{ id: "keys", title: "API keys", description: "Named keys (Access tab, or typetorch apikeys): the requests a minute per key, and the events a support key may read per player." },
-	{ id: "notify", title: "Notifications", description: "Experience notifications: pause, dry run, the send rate ceiling and the day clock. The Notifications page has the per-kind switches." },
+const NAV_GROUPS = [
+	{
+		title: "People and access",
+		tabs: [
+			{ id: "users", title: "Users" },
+			{ id: "roles", title: "Roles" },
+			{ id: "keys", title: "API keys" },
+			{ id: "signin", title: "Sign-in" },
+		],
+	},
+	{
+		title: "Server",
+		tabs: [
+			{ id: "server", title: "Server config" },
+			{ id: "alerts", title: "Alerts" },
+			{ id: "notify", title: "Notifications" },
+			{ id: "backups", title: "Backups" },
+		],
+	},
+	{ title: "History", tabs: [{ id: "activity", title: "Activity" }] },
+] as const;
+type Tab = (typeof NAV_GROUPS)[number]["tabs"][number]["id"];
+
+/** Other things "Find a setting" knows. */
+const FIND: { tab: Tab; title: string }[] = [
+	{ tab: "users", title: "Add a user" },
+	{ tab: "roles", title: "Permissions" },
+	{ tab: "keys", title: "Create an API key" },
+	{ tab: "keys", title: "Regenerate an API key" },
+	{ tab: "signin", title: "Signed-in phones" },
+	{ tab: "alerts", title: "Send a test alert" },
+	{ tab: "backups", title: "Back up now" },
+	{ tab: "backups", title: "Move from another server" },
+	{ tab: "server", title: "Environment variables" },
+	{ tab: "activity", title: "Who changed what" },
 ];
 
-const SOURCE_TEXT: Record<SettingSource, string> = { dashboard: "Dashboard", env: "Env", default: "Default" };
-const SOURCE_TITLE: Record<SettingSource, string> = {
-	dashboard: "Saved on this page: wins over the environment",
-	env: "From the environment (Coolify)",
-	default: "The built-in default (not set in the environment)",
-};
-
-/**
- * The permission that changing a setting needs (the backend's settingPermission, src/server/runtime-settings.ts): the
- * sign-in settings and the API key limits are access:manage, notifications notify:manage, retention data:manage (the
- * error drop rules aside), the rest settings:write.
- */
-export function settingPermission(setting: Pick<RuntimeSetting, "key" | "group">): Permission {
-	if (setting.group === "access" || setting.group === "keys") return "access:manage";
-	if (setting.group === "notify") return "notify:manage";
-	if (setting.group === "retention" && setting.key !== "errorDropRules") return "data:manage";
-	return "settings:write";
+function tabVisible(tab: Tab, auth: AuthInfo | null, hasSettings: boolean): boolean {
+	if (tab === "users" || tab === "roles" || tab === "keys") return allows(auth, "access:manage");
+	if (tab === "signin") return hasSettings || allows(auth, "access:manage");
+	return hasSettings && (tab !== "backups" || allows(auth, "data:manage"));
 }
 
-/** The picked option of a toggle stands out (the value is the point here). */
-const PICKED = "data-[state=on]:bg-primary data-[state=on]:text-primary-foreground";
-
-/** Unsaved changes per key: null = back to the environment; numbers and lists as typed text; the rest as values. */
-export type Draft = Record<string, unknown>;
-
-/** Why a typed number can't be saved, or null. */
-export function numberProblem(setting: Pick<ValueSetting, "min" | "max" | "zero">, text: string): string | null {
-	const t = text.trim();
-	const range = `${fmtInt(setting.min ?? 0)} to ${fmtInt(setting.max ?? 0)}${setting.zero ? ` (or 0 = ${setting.zero})` : ""}`;
-	if (!/^-?\d+$/.test(t)) return `a whole number from ${range}`;
-	const n = Number(t);
-	if (setting.zero && n === 0) return null;
-	if (n < (setting.min ?? -Infinity) || n > (setting.max ?? Infinity)) return `from ${range}`;
-	return null;
+/** The tab the address names, the old addresses too (?tab=access&access=roles, ?tab=general, ?tab=audit). */
+export function tabOf(params: URLSearchParams): string | null {
+	const tab = params.get("tab");
+	if (tab === "general") return "server";
+	if (tab === "audit") return "activity";
+	if (tab !== "access") return tab;
+	const sub = params.get("access");
+	return sub === "devices" ? "signin" : sub === "users" || sub === "roles" ? sub : "keys";
 }
 
-/** A number of bytes as typed, readable ("= 64 MB"); empty for 0 (the bounds say what 0 means) or a typo. */
-export function bytesHint(text: string): string {
-	const t = text.trim();
-	if (!/^\d+$/.test(t) || Number(t) === 0) return "";
-	return `= ${fmtBytes(Number(t))}`;
+interface Hit {
+	tab: Tab;
+	title: string;
+	/** What to scroll to on the tab. */
+	selector?: string;
 }
 
-/** "10.0.0.0/8, 203.0.113.7" or one per line -> the list the backend takes. */
-export function splitList(text: string): string[] {
-	return text
-		.split(/[\s,]+/)
-		.map((t) => t.trim())
-		.filter(Boolean);
+function hitsFor(query: string, visible: readonly Tab[], settings: readonly RuntimeSetting[]): Hit[] {
+	const q = query.trim().toLowerCase();
+	if (!q) return [];
+	const all: (Hit & { words: string })[] = [
+		...NAV_GROUPS.flatMap((g) => g.tabs.map((t) => ({ tab: t.id as Tab, title: t.title as string, words: "" }))),
+		...FIND.map((f) => ({ ...f, words: "" })),
+		...settings.map((s) => ({ tab: placeOf(s).tab, title: labelOf(s), selector: `[data-setting="${s.key}"]`, words: `${s.label} ${s.env} ${s.help}` })),
+		...settings.flatMap((s) => (s.rules?.rules ?? []).map((r) => ({ tab: "alerts" as const, title: r.label, selector: `[data-rule="${r.id}"]`, words: `alert ${r.env}` }))),
+	];
+	const open = all.filter((h) => visible.includes(h.tab));
+	const byTitle = open.filter((h) => h.title.toLowerCase().includes(q));
+	return [...byTitle, ...open.filter((h) => !byTitle.includes(h) && h.words.toLowerCase().includes(q))].slice(0, 7);
 }
 
-/** The PATCH body for a draft (plus a newly typed webhook URL), and what blocks saving. */
-export function buildChanges(settings: RuntimeSetting[], draft: Draft, newSecret: string): { changes: Record<string, unknown>; problems: Record<string, string> } {
-	const changes: Record<string, unknown> = {};
-	const problems: Record<string, string> = {};
-	for (const [key, value] of Object.entries(draft)) {
-		const setting = settings.find((s) => s.key === key);
-		if (!setting) continue;
-		if (value === null) {
-			changes[key] = null;
-			continue;
-		}
-		if (setting.kind === "number") {
-			const problem = numberProblem(setting, String(value));
-			if (problem) problems[key] = problem;
-			else changes[key] = Number(String(value).trim());
-		} else if (setting.kind === "alertRules" && setting.rules) {
-			const result = alertRulesChange(setting.rules, value as AlertRulesDraft);
-			if ("problem" in result) problems[key] = `a valid value (${result.problem})`;
-			else changes[key] = result.value;
-		} else if (setting.kind === "ips" || setting.kind === "names") changes[key] = splitList(String(value));
-		else changes[key] = value;
-	}
-	const secret = newSecret.trim();
-	const webhook = settings.find((s) => s.kind === "secret");
-	if (secret && webhook) {
-		if (!/^https:\/\/\S+$/i.test(secret)) problems[webhook.key] = "an https:// URL";
-		else changes[webhook.key] = secret;
-	}
-	return { changes, problems };
-}
+const TAB_TITLE = Object.fromEntries(NAV_GROUPS.flatMap((g) => g.tabs.map((t) => [t.id, t.title]))) as Record<Tab, string>;
 
-function SourceBadge({ source }: { source: SettingSource }) {
+function FindSetting({ visible, settings, onPick }: { visible: readonly Tab[]; settings: readonly RuntimeSetting[]; onPick(hit: Hit): void }) {
+	const [query, setQuery] = useState("");
+	const hits = hitsFor(query, visible, settings);
+	const pick = (hit: Hit) => {
+		setQuery("");
+		onPick(hit);
+	};
 	return (
-		<Badge variant={source === "dashboard" ? "default" : source === "env" ? "secondary" : "outline"} title={SOURCE_TITLE[source]}>
-			{SOURCE_TEXT[source]}
-		</Badge>
-	);
-}
-
-/** One setting: its name, env variable and source on the left; the control, help and state on the right. */
-function Field({
-	setting,
-	draft,
-	onReset,
-	onUndo,
-	disabled,
-	problem,
-	children,
-	note,
-	typed = false,
-	needs,
-}: {
-	setting: RuntimeSetting;
-	draft: Draft;
-	onReset(): void;
-	onUndo(): void;
-	disabled: boolean;
-	problem?: string | undefined;
-	children: ReactNode;
-	note?: ReactNode;
-	/** A new secret is typed (not in the draft: it lives in its own field). */
-	typed?: boolean;
-	/** The permission this session lacks to change it (the field is off). */
-	needs?: Permission | undefined;
-}) {
-	const pending = Object.hasOwn(draft, setting.key);
-	const resetting = pending && draft[setting.key] === null;
-	const bounds =
-		setting.kind === "number" ? `${fmtInt(setting.min ?? 0)} to ${fmtInt(setting.max ?? 0)} ${setting.unit ?? ""}${setting.zero ? `; 0 = ${setting.zero}` : ""}`.trim() : null;
-	return (
-		<div className="grid gap-2 border-b py-3 last:border-b-0 md:grid-cols-[15rem_1fr]" data-setting={setting.key}>
-			<div className="min-w-0 space-y-1">
-				<div className="flex flex-wrap items-center gap-2">
-					<Label htmlFor={`setting-${setting.key}`}>{setting.label}</Label>
-					<SourceBadge source={setting.source} />
-					{pending || typed ? <Badge variant="outline">Unsaved</Badge> : null}
+		<div
+			className="relative w-full sm:w-64"
+			onBlur={(e) => {
+				if (!e.currentTarget.contains(e.relatedTarget)) setQuery("");
+			}}
+		>
+			<Search aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+			<Input
+				type="search"
+				className="h-8 pl-8"
+				placeholder="Find a setting"
+				aria-label="Find a setting"
+				value={query}
+				onChange={(e) => setQuery(e.target.value)}
+				onKeyDown={(e) => {
+					if (e.key === "Escape") setQuery("");
+					if (e.key === "Enter" && hits[0]) pick(hits[0]);
+				}}
+			/>
+			{query.trim() ? (
+				<div className="absolute inset-x-0 top-full z-30 mt-1 rounded-lg border bg-popover p-1 text-sm text-popover-foreground shadow-md">
+					{hits.map((h) => (
+						<button key={`${h.tab}-${h.title}`} type="button" className="flex w-full cursor-pointer justify-between gap-3 rounded-md px-2 py-1.5 text-left hover:bg-muted focus-visible:bg-muted" onClick={() => pick(h)}>
+							{h.title}
+							<span className="text-xs leading-5 text-muted-foreground">{TAB_TITLE[h.tab]}</span>
+						</button>
+					))}
+					{hits.length ? null : <p className="px-2 py-1.5 text-muted-foreground">No setting matches.</p>}
 				</div>
-				<div className="break-all font-mono text-[11px] text-muted-foreground">{setting.env}</div>
-			</div>
-			<div className="min-w-0 space-y-1.5">
-				{children}
-				<p className="text-xs text-muted-foreground">
-					{setting.help}
-					{bounds ? <span className="tabular-nums"> ({bounds})</span> : null}
-				</p>
-				{note}
-				{needs ? <p className="text-xs text-muted-foreground">Changing it needs <span className="font-mono">{needs}</span>.</p> : null}
-				{problem ? <p className="text-xs text-destructive">Must be {problem}.</p> : null}
-				{resetting ? <p className="text-xs text-muted-foreground">Goes back to the environment's value when you save.</p> : null}
-				<div className="flex flex-wrap gap-1">
-					{pending ? (
-						<Button variant="ghost" size="xs" onClick={onUndo} disabled={disabled}>
-							<Undo2 />
-							Undo
-						</Button>
-					) : null}
-					{setting.source === "dashboard" && !resetting ? (
-						<Button variant="ghost" size="xs" onClick={onReset} disabled={disabled}>
-							<RotateCcw />
-							Reset to env
-						</Button>
-					) : null}
-				</div>
-			</div>
+			) : null}
 		</div>
 	);
 }
 
-function WebhookControl({
-	setting,
-	draft,
-	secret,
-	setSecret,
-	clear,
-	disabled,
-}: {
-	setting: SecretSetting;
-	draft: Draft;
-	secret: string;
-	setSecret(v: string): void;
-	clear(): void;
-	disabled: boolean;
-}) {
-	const pending = Object.hasOwn(draft, setting.key) ? draft[setting.key] : undefined;
-	return (
-		<div className="space-y-1.5">
-			<div className="flex flex-wrap items-center gap-2 text-sm">
-				<Badge variant={setting.set ? "secondary" : "outline"}>{setting.set ? "Set" : "Not set"}</Badge>
-				{pending === "" ? <span className="text-xs text-muted-foreground">Cleared when you save: no alerts go out.</span> : null}
-				{pending === null ? <span className="text-xs text-muted-foreground">{setting.fallbackSet ? "The environment's webhook again when you save." : "None when you save (the environment has none)."}</span> : null}
-			</div>
-			<div className="flex flex-wrap items-center gap-2">
-				<Input
-					id={`setting-${setting.key}`}
-					type="password"
-					autoComplete="off"
-					spellCheck={false}
-					className="h-8 max-w-md"
-					placeholder={setting.set ? "Paste a new URL to replace it" : "https://discord.com/api/webhooks/..."}
-					value={secret}
-					disabled={disabled}
-					onChange={(e) => setSecret(e.target.value)}
-				/>
-				{setting.set && pending !== "" ? (
-					<Button variant="outline" size="sm" onClick={clear} disabled={disabled}>
-						Clear
-					</Button>
-				) : null}
-			</div>
-		</div>
-	);
+/** Opens the folds around an element and brings it into view. */
+function reveal(selector: string): boolean {
+	const el = document.querySelector<HTMLElement>(selector);
+	if (!el) return false;
+	const fold = el.closest("details");
+	if (fold) fold.open = true;
+	el.scrollIntoView?.({ block: "center" });
+	el.querySelector<HTMLElement>("input, textarea, button[role=switch]")?.focus({ preventScroll: true });
+	return true;
 }
 
-/** What a change did, as plain text (the search and the CSV use it; the cell shows the same words). */
-function auditWhat(e: SettingsAuditEntry): string {
-	if (e.action === "test-alert") return `Test alert: ${e.result ?? ""}`;
-	return [e.set?.length ? `Set ${e.set.join(", ")}` : "", e.reset?.length ? `Reset ${e.reset.join(", ")}` : ""].filter(Boolean).join("; ");
-}
-
-const AUDIT_COLUMNS: DataColumn<SettingsAuditEntry>[] = [
-	{ id: "at", header: "When", type: "date", accessor: (e) => e.at, cell: (e) => <span title={fmtTime(e.at)}>{fmtAgo(e.at)}</span>, format: (_v, e) => fmtAgo(e.at), className: "text-xs" },
-	{
-		id: "who",
-		header: "Who",
-		accessor: (e) => e.who,
-		cell: (e) => (
-			<>
-				{e.who}
-				<span className="text-muted-foreground"> ({e.via === "bearer" ? "CLI token" : "explorer"})</span>
-			</>
-		),
-		className: "text-xs",
-	},
-	{ id: "via", header: "Via", type: "enum", accessor: (e) => (e.via === "bearer" ? "CLI token" : "explorer"), defaultHidden: true },
-	{ id: "action", header: "Action", type: "enum", accessor: (e) => e.action, defaultHidden: true },
-	{
-		id: "what",
-		header: "What",
-		accessor: auditWhat,
-		cell: (e) =>
-			e.action === "test-alert" ? (
-				<>Test alert: {e.result}</>
-			) : (
-				<>
-					{e.set?.length ? <span>Set {e.set.join(", ")}</span> : null}
-					{e.set?.length && e.reset?.length ? "; " : null}
-					{e.reset?.length ? <span>Reset {e.reset.join(", ")}</span> : null}
-				</>
-			),
-		className: "text-xs whitespace-normal",
-	},
-];
-
-function AuditList({ entries }: { entries: SettingsAuditEntry[] }) {
-	return (
-		<DataTable
-			id="settings-audit"
-			label="Settings changes"
-			columns={AUDIT_COLUMNS}
-			data={entries}
-			defaultSort={[{ id: "at", desc: true }]}
-			empty={<EmptyState>No changes yet. Each save and test alert is listed here (who and which settings, never the values).</EmptyState>}
-		/>
-	);
-}
-
-/** The access changes (API keys, roles, users) from the audit log, newest first. */
-const ACCESS_ACTIONS = ["keys.*", "roles.*", "users.*", "access.*"] as const;
-
-const ACCESS_AUDIT_COLUMNS: DataColumn<AuditEntry>[] = [
-	{ id: "at", header: "When", type: "date", accessor: (e) => e.at, cell: (e) => <span title={fmtTime(e.at)}>{fmtAgo(e.at)}</span>, format: (_v, e) => fmtAgo(e.at), className: "text-xs" },
-	{ id: "who", header: "Who", accessor: (e) => e.actor, className: "text-xs" },
-	{ id: "action", header: "Action", type: "enum", accessor: (e) => e.action, cell: (e) => <span className="font-mono text-xs">{e.action}</span> },
-	{ id: "outcome", header: "Outcome", type: "enum", accessor: (e) => e.outcome, cell: (e) => <Badge variant={e.outcome === "ok" ? "secondary" : "outline"}>{e.outcome}</Badge> },
-	{ id: "what", header: "What", accessor: accessWhatFor, className: "text-xs whitespace-normal" },
-];
-
-function AccessAudit() {
-	const query = useQuery({
-		queryKey: ["access-audit"],
-		queryFn: async ({ signal }) => {
-			const pages = await Promise.all(ACCESS_ACTIONS.map((action) => api.audit({ action, limit: 50 }, signal)));
-			return pages.flatMap((p) => p.entries).sort((a, b) => b.id - a.id);
-		},
-	});
-	return (
-		<QueryState query={query}>
-			{(entries) =>
-				entries.length ? (
-					<DataTable id="access-audit" label="Access changes" columns={ACCESS_AUDIT_COLUMNS} data={entries} defaultSort={[{ id: "at", desc: true }]} urlSync={false} />
-				) : (
-					<EmptyState>No access changes yet. Each API key, role and user change is listed here (never a key).</EmptyState>
-				)
-			}
-		</QueryState>
-	);
-}
-
-const SETTINGS_TABS = ["general", "access", "audit"] as const;
-type SettingsTab = (typeof SETTINGS_TABS)[number];
-const SETTINGS_TAB_TITLES: Record<SettingsTab, string> = { general: "General", access: "Access", audit: "Audit" };
-
-function SettingsForm({ data }: { data: SettingsView }) {
+function SettingsTabs({ data }: { data: SettingsView | null }) {
 	const auth = useAuth();
+	const client = useQueryClient();
 	const [params, setParams] = useSearchParams();
-	const access = allows(auth, "access:manage");
-	const raw = params.get("tab") as SettingsTab | null;
-	const tab: SettingsTab = raw && SETTINGS_TABS.includes(raw) && (raw !== "access" || access) ? raw : "general";
-	const goTab = (next: string) =>
+	const visible = NAV_GROUPS.flatMap((g) => g.tabs.map((t) => t.id as Tab)).filter((t) => tabVisible(t, auth, data !== null));
+	const wanted = tabOf(params) as Tab | null;
+	const tab = wanted && visible.includes(wanted) ? wanted : (visible[0] ?? "users");
+
+	const [made, setMade] = useState<MadeKey | null>(null);
+	const [draft, setDraft] = useState<Draft>({});
+	const [secret, setSecretText] = useState("");
+	const [version, setVersion] = useState(0);
+	const [notice, setNotice] = useState<string | null>(null);
+	const [review, setReview] = useState(false);
+	const [jump, setJump] = useState<{ selector: string } | null>(null);
+
+	useEffect(() => {
+		// The tab may render a moment after the jump: wait for its row.
+		if (jump && reveal(jump.selector)) setJump(null);
+	}, [jump, tab]);
+
+	const goTab = (next: string) => {
+		setNotice(null);
 		setParams(
 			(p) => {
 				const copy = new URLSearchParams(p);
 				copy.delete("access");
-				if (next === "general") copy.delete("tab");
-				else copy.set("tab", next);
+				copy.set("tab", next);
 				return copy;
 			},
 			{ replace: true },
 		);
-	const client = useQueryClient();
-	const [draft, setDraft] = useState<Draft>({});
-	const [secret, setSecret] = useState("");
-	const [notice, setNotice] = useState<string | null>(null);
-	const disabled = !data.enabled;
-	/** Whether this session may change a setting (the backend refuses the rest with 403 and the permission it needs). */
-	// PATCH /v1/admin/settings itself needs settings:write; then each setting its own permission.
-	const mayChange = (setting: Pick<RuntimeSetting, "key" | "group">) => allows(auth, "settings:write") && allows(auth, settingPermission(setting));
-
-	const { changes, problems } = buildChanges(data.settings, draft, secret);
-	const dirty = Object.keys(changes).length > 0 || Object.keys(problems).length > 0;
-	const set = (key: string, value: unknown) => {
-		setNotice(null);
-		setDraft((d) => ({ ...d, [key]: value }));
 	};
-	const undo = (key: string) =>
-		setDraft((d) => {
-			const next = { ...d };
-			delete next[key];
-			return next;
-		});
 
+	const settings = data?.settings ?? [];
+	const { changes, problems } = buildChanges(settings, draft, secret);
+	const pendingKeys = [...new Set([...Object.keys(changes), ...Object.keys(problems)])];
+	const pending = settings.filter((s) => pendingKeys.includes(s.key));
+	const blocked = Object.keys(problems).length > 0;
+
+	const clear = () => {
+		setDraft({});
+		setSecretText("");
+		setReview(false);
+		setVersion((v) => v + 1);
+	};
 	const save = useMutation({
 		mutationFn: (body: Record<string, unknown>) => api.saveSettings(body),
 		onSuccess: (view) => {
 			// A caller without sensitive:read gets only what changed: read the settings again instead.
 			if (view.settings) client.setQueryData(SETTINGS_KEY, view);
 			else void client.invalidateQueries({ queryKey: SETTINGS_KEY });
-			setDraft({});
-			setSecret("");
+			clear();
 			const n = view.changed?.length ?? 0;
-			setNotice(
-				`${n ? `Saved ${plural(n, "setting")}; in effect now.` : "Nothing changed."}${view.sessionsEnded ? ` ${plural(view.sessionsEnded, "browser session")} made with an API key signed out.` : ""}`,
-			);
+			setNotice(`${n ? `Saved ${plural(n, "setting")}; in effect now.` : "Nothing changed."}${view.sessionsEnded ? ` ${plural(view.sessionsEnded, "browser session")} made with an API key signed out.` : ""}`);
 		},
 	});
-	const test = useMutation({
-		mutationFn: () => api.testAlert(),
-		onSettled: () => void client.invalidateQueries({ queryKey: SETTINGS_KEY }),
-	});
 
-	const dashboardKeys = data.settings.filter((s) => s.source === "dashboard" && mayChange(s)).map((s) => s.key);
-	const resetAll = () => {
+	const undo = (key: string) =>
+		setDraft((d) => {
+			const next = { ...d };
+			delete next[key];
+			return next;
+		});
+	const touched = () => {
 		setNotice(null);
-		setSecret("");
-		setDraft(Object.fromEntries(dashboardKeys.map((k) => [k, null])));
+		if (save.isError) save.reset();
 	};
-	const webhook = data.settings.find((s): s is SecretSetting => s.kind === "secret");
-	const webhookPending = Boolean(secret.trim()) || (webhook ? Object.hasOwn(draft, webhook.key) : false);
+	const form: SettingsForm | null = data && {
+		data,
+		draft,
+		secret,
+		problems,
+		version,
+		webhookPending: settings.some((s) => s.kind === "secret" && pendingKeys.includes(s.key)),
+		set(key, value) {
+			touched();
+			const setting = settings.find((s) => s.key === key);
+			if (setting?.kind === "secret") setSecretText("");
+			if (setting && sameAsSaved(setting, value)) undo(key);
+			else setDraft((d) => ({ ...d, [key]: value }));
+		},
+		undo,
+		setSecret(text) {
+			touched();
+			setSecretText(text);
+			const webhook = settings.find((s) => s.kind === "secret");
+			if (text && webhook) undo(webhook.key);
+		},
+		// PATCH /v1/admin/settings itself needs settings:write; then each setting its own permission.
+		needs(setting) {
+			if (!allows(auth, "settings:write")) return "settings:write";
+			const permission = settingPermission(setting);
+			return allows(auth, permission) ? null : permission;
+		},
+	};
 
-	function control(setting: RuntimeSetting): ReactNode {
-		const id = `setting-${setting.key}`;
-		const off = disabled || !mayChange(setting);
-		if (setting.kind === "secret")
-			return (
-				<WebhookControl
-					setting={setting}
-					draft={draft}
-					secret={secret}
-					setSecret={(v) => {
-						setNotice(null);
-						setSecret(v);
-						if (v) undo(setting.key);
-					}}
-					clear={() => {
-						setSecret("");
-						set(setting.key, "");
-					}}
-					disabled={off}
-				/>
-			);
-		const shown = Object.hasOwn(draft, setting.key) ? (draft[setting.key] === null ? setting.fallback : draft[setting.key]) : setting.value;
-		switch (setting.kind) {
-			case "alertRules":
-				return setting.rules ? <BackendAlertRules meta={setting.rules} value={shown as AlertRulesDraft} disabled={off} onChange={(v) => set(setting.key, v)} /> : null;
-			case "number":
-				return (
-					<Input
-						id={id}
-						inputMode="numeric"
-						className="h-8 w-40 tabular-nums"
-						aria-invalid={problems[setting.key] ? true : undefined}
-						value={String(shown ?? "")}
-						disabled={off}
-						onChange={(e) => set(setting.key, e.target.value)}
-					/>
-				);
-			case "ips":
-			case "names": {
-				const text = Array.isArray(shown) ? (shown as (string | number)[]).join("\n") : String(shown ?? "");
-				return (
-					<Textarea
-						id={id}
-						className="max-w-md font-mono text-xs"
-						rows={3}
-						placeholder={setting.kind === "names" ? "One event name per line" : "Empty: any address"}
-						spellCheck={false}
-						value={text}
-						disabled={off}
-						onChange={(e) => set(setting.key, e.target.value)}
-					/>
-				);
-			}
-			case "choice":
-				return (
-					<ToggleGroup id={id} type="single" variant="outline" size="sm" spacing={0} value={String(shown)} disabled={off} onValueChange={(v) => v && set(setting.key, v)} aria-label={setting.label}>
-						{(setting.options ?? []).map((o) => (
-							<ToggleGroupItem key={o} value={o} className={PICKED}>
-								{o}
-							</ToggleGroupItem>
-						))}
-					</ToggleGroup>
-				);
-			case "levels": {
-				const order = setting.options ?? [];
-				return (
-					<ToggleGroup
-						id={id}
-						type="multiple"
-						variant="outline"
-						size="sm"
-						spacing={0}
-						value={(shown as string[]) ?? []}
-						disabled={off}
-						onValueChange={(v) => v.length && set(setting.key, order.filter((o) => v.includes(o)))}
-						aria-label={setting.label}
-					>
-						{order.map((o) => (
-							<ToggleGroupItem key={o} value={o} className={PICKED}>
-								{o}
-							</ToggleGroupItem>
-						))}
-					</ToggleGroup>
-				);
-			}
-			case "dropRules": {
-				const rules = Array.isArray(shown) ? (shown as { on: boolean }[]) : [];
-				return (
-					<span className="text-sm text-muted-foreground">
-						{rules.length ? `${rules.filter((r) => r.on).length} on, ${rules.length} in all` : "None"} ·{" "}
-						<a href="/errors?drop=1" className="underline underline-offset-2">
-							edit on the Errors page
-						</a>
-					</span>
-				);
-			}
-			case "kindSwitches": {
-				// Per kind on / off lives on the Notifications page; here only which kinds are off.
-				const off = Object.entries((shown ?? {}) as Record<string, boolean>).filter(([, v]) => v === false).map(([k]) => k);
-				return <span className="text-sm text-muted-foreground">{off.length ? `Off: ${off.join(", ")}` : "All kinds on"}</span>;
-			}
-			case "switch": {
-				const on = shown === true;
-				// The backend refuses to turn API key login off unless this is a Roblox session (so a way in still works).
-				const offBlocked = setting.key === "tokenLogin" && setting.value === true && !(data.robloxSignIn && data.you.roblox);
-				return (
-					<ToggleGroup id={id} type="single" variant="outline" size="sm" spacing={0} value={on ? "on" : "off"} disabled={off} onValueChange={(v) => v && set(setting.key, v === "on")} aria-label={setting.label}>
-						<ToggleGroupItem value="on" className={PICKED}>
-							On
-						</ToggleGroupItem>
-						<ToggleGroupItem value="off" disabled={offBlocked} className={PICKED}>
-							Off
-						</ToggleGroupItem>
-					</ToggleGroup>
-				);
-			}
-		}
-	}
-
-	function noteFor(setting: RuntimeSetting): ReactNode {
-		if (setting.kind === "number" && setting.unit === "bytes") {
-			const shown = Object.hasOwn(draft, setting.key) ? (draft[setting.key] === null ? setting.fallback : draft[setting.key]) : setting.value;
-			const hint = bytesHint(String(shown ?? ""));
-			return hint ? <p className="text-xs text-muted-foreground tabular-nums">{hint}</p> : null;
-		}
-		if (setting.key === "adminAllowIps")
-			return (
-				<p className="text-xs text-muted-foreground">
-					Your address as the backend sees it: <span className="font-mono text-foreground">{data.you.ip || "unknown"}</span>. A list without it is refused.
-				</p>
-			);
-		if (setting.key === "tokenLogin" && setting.kind === "switch" && setting.value === true && !(data.robloxSignIn && data.you.roblox))
-			return <p className="text-xs text-muted-foreground">{data.robloxSignIn ? "To turn it off, sign in with Roblox first." : "Turning it off needs Sign in with Roblox on this backend."}</p>;
-		if (setting.kind === "secret" && setting.set)
-			return (
-				<div className="flex flex-wrap items-center gap-2 pt-1">
-					<Button variant="outline" size="sm" onClick={() => test.mutate()} disabled={test.isPending || webhookPending}>
-						<Send />
-						Send test alert
-					</Button>
-					{webhookPending ? <span className="text-xs text-muted-foreground">Save first: the test uses the saved webhook.</span> : null}
-					{test.isSuccess ? <span className="text-xs">Test alert sent{test.data.status ? ` (HTTP ${test.data.status})` : ""}.</span> : null}
-					{test.isError ? (
-						<span className="text-xs text-destructive">
-							{test.error instanceof ApiError && test.error.status === 429 ? "Too many test alerts: wait a minute." : test.error.message}
-						</span>
-					) : null}
-				</div>
-			);
-		return null;
-	}
+	const content: Record<Tab, () => ReactNode> = {
+		users: () => <UsersTab />,
+		roles: () => <RolesTab />,
+		keys: () => <KeysTab made={made} setMade={setMade} />,
+		signin: () => <SignInTab form={form} />,
+		server: () => form && <ServerTab form={form} />,
+		alerts: () => form && <AlertsTab form={form} settingsKey={SETTINGS_KEY} />,
+		notify: () => form && <NotifyTab form={form} />,
+		backups: () => <BackupsTab />,
+		activity: () => form && <ActivityTab form={form} />,
+	};
 
 	return (
-		<div className="space-y-4">
+		<div className="space-y-5">
 			<PageHeader
 				title="Settings"
-				description={tab === "general" ? "Changes apply at once, no redeploy. A value saved here wins over the environment." : tab === "access" ? "Who gets in: API keys for machines, users for people, roles for what they may do." : "Who changed what, and when. Values and keys are never recorded."}
 				actions={
-					tab !== "general" ? null : (
-					<>
-						{dirty ? (
-							<Button
-								variant="ghost"
-								size="sm"
-								onClick={() => {
-									setDraft({});
-									setSecret("");
-								}}
-							>
-								Discard
-							</Button>
-						) : null}
-						{dashboardKeys.length ? (
-							<Button variant="outline" size="sm" onClick={resetAll} disabled={disabled}>
-								<RotateCcw />
-								Reset all to env
-							</Button>
-						) : null}
-						<Button size="sm" onClick={() => save.mutate(changes)} disabled={disabled || !dirty || Object.keys(problems).length > 0 || save.isPending}>
-							<Save />
-							{save.isPending ? "Saving" : "Save"}
-						</Button>
-					</>
-					)
+					<FindSetting
+						visible={visible}
+						settings={settings}
+						onPick={(hit) => {
+							goTab(hit.tab);
+							if (hit.selector) setJump({ selector: hit.selector });
+						}}
+					/>
 				}
 			/>
-			<Tabs value={tab} onValueChange={goTab}>
-				<div className="overflow-x-auto">
-					<TabsList aria-label="Settings sections">
-						{SETTINGS_TABS.filter((t) => t !== "access" || access).map((t) => (
-							<TabsTrigger key={t} value={t} className="flex-none px-2.5">
-								{SETTINGS_TAB_TITLES[t]}
-								{t === "general" && dirty ? <span className="ml-1 text-xs text-muted-foreground">(unsaved)</span> : null}
-							</TabsTrigger>
-						))}
-					</TabsList>
+			<Tabs.Root value={tab} onValueChange={goTab} orientation="vertical" className="flex flex-col gap-x-10 gap-y-5 md:flex-row">
+				<Tabs.List aria-label="Settings sections" className="-mx-1 flex shrink-0 gap-x-1 overflow-x-auto px-1 md:sticky md:top-16 md:w-37 md:flex-col md:self-start md:overflow-visible">
+					{NAV_GROUPS.map((g) => {
+						const tabs = g.tabs.filter((t) => visible.includes(t.id));
+						if (!tabs.length) return null;
+						return (
+							<div key={g.title} role="presentation" className="flex shrink-0 gap-x-1 md:mb-4 md:flex-col">
+								<div aria-hidden className="hidden px-2 pb-1 text-xs text-muted-foreground md:block">
+									{g.title}
+								</div>
+								{tabs.map((t) => (
+									<Tabs.Trigger
+										key={t.id}
+										value={t.id}
+										className="flex cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm whitespace-nowrap text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 data-[state=active]:bg-muted data-[state=active]:font-medium data-[state=active]:text-foreground"
+									>
+										{t.title}
+										{pending.some((s) => placeOf(s).tab === t.id) ? (
+											<>
+												<span aria-hidden title="Unsaved changes" className="size-1.5 rounded-full bg-status-warning" />
+												<span className="sr-only"> (unsaved)</span>
+											</>
+										) : null}
+									</Tabs.Trigger>
+								))}
+							</div>
+						);
+					})}
+				</Tabs.List>
+				<Tabs.Content value={tab} className="min-w-0 max-w-3xl flex-1 outline-none">
+					{data && !data.enabled && ["signin", "server", "alerts", "notify"].includes(tab) ? (
+						<Alert className="mb-4">
+							<CircleAlert />
+							<AlertTitle>Read only</AlertTitle>
+							<AlertDescription>TYPETORCH_RUNTIME_SETTINGS=off on this backend: the environment's values apply and nothing here can be changed.</AlertDescription>
+						</Alert>
+					) : null}
+					{content[tab]()}
+				</Tabs.Content>
+			</Tabs.Root>
+			{pending.length ? (
+				<div role="region" aria-label="Unsaved changes" className="sticky bottom-3 z-20 rounded-lg border bg-popover p-3 text-popover-foreground shadow-md">
+					{save.isError ? (
+						<Alert variant="destructive" className="mb-3">
+							<CircleAlert />
+							<AlertTitle>Not saved</AlertTitle>
+							<AlertDescription>
+								<p className="break-words">{save.error.message}</p>
+							</AlertDescription>
+						</Alert>
+					) : null}
+					<div className="flex flex-wrap items-center gap-2">
+						<span className="mr-auto text-sm font-medium">{plural(pending.length, "unsaved change")}</span>
+						<Button variant="ghost" size="sm" aria-expanded={review} onClick={() => setReview(!review)}>
+							{review ? "Hide" : "Review"}
+						</Button>
+						<Button
+							variant="ghost"
+							size="sm"
+							disabled={save.isPending}
+							onClick={() => {
+								touched();
+								clear();
+							}}
+						>
+							Discard
+						</Button>
+						<Button size="sm" onClick={() => save.mutate(changes)} disabled={!data?.enabled || blocked || save.isPending}>
+							{save.isPending ? "Saving" : "Save changes"}
+						</Button>
+					</div>
+					{review ? (
+						<ul className="mt-2 max-h-56 space-y-1 overflow-y-auto border-t pt-2 text-sm">
+							{pending.map((s) => (
+								<li key={s.key} className="flex flex-wrap justify-between gap-x-4">
+									<span>{labelOf(s)}</span>
+									<span className="break-all">
+										{s.kind === "secret" ? (
+											<>
+												<span className="text-muted-foreground">{s.set ? "Connected" : "Not connected"}</span> → {draft[s.key] === null ? "The environment's" : valueText(s, draft[s.key])}
+											</>
+										) : s.kind === "alertRules" ? (
+											valueText(s, null)
+										) : (
+											<>
+												<span className="text-muted-foreground">{valueText(s, s.value)}</span> → {valueText(s, draft[s.key] === null ? s.fallback : draft[s.key])}
+											</>
+										)}
+										{problems[s.key] ? <span className="text-destructive"> (can't be saved)</span> : null}
+									</span>
+								</li>
+							))}
+						</ul>
+					) : null}
 				</div>
-				<TabsContent value="general" className="mt-2 space-y-4">
-			{disabled ? (
-				<Alert>
-					<CircleAlert />
-					<AlertTitle>Read only</AlertTitle>
-					<AlertDescription>TYPETORCH_RUNTIME_SETTINGS=off on this backend: the environment's values apply and nothing here can be changed.</AlertDescription>
-				</Alert>
-			) : null}
-			{save.isError ? (
-				<Alert variant="destructive">
-					<CircleAlert />
-					<AlertTitle>Not saved</AlertTitle>
-					<AlertDescription>
-						<p className="break-words">{save.error.message}</p>
-					</AlertDescription>
-				</Alert>
-			) : null}
-			{notice ? (
-				<p role="status" className="text-sm text-muted-foreground">
+			) : notice ? (
+				<p role="status" className="sticky bottom-3 z-20 rounded-lg border bg-popover p-3 text-sm text-popover-foreground shadow-md">
 					{notice}
 				</p>
 			) : null}
-			{GROUPS.map((group) => {
-				const items = data.settings.filter((s) => s.group === group.id);
-				if (!items.length) return null;
-				return (
-					<Section key={group.id} title={group.title} description={group.description} contentClassName="py-0">
-						{items.map((setting) => (
-							<Field key={setting.key} setting={setting} draft={draft} disabled={disabled || !mayChange(setting)} needs={mayChange(setting) ? undefined : allows(auth, "settings:write") ? settingPermission(setting) : "settings:write"} problem={problems[setting.key]} onReset={() => set(setting.key, null)} onUndo={() => undo(setting.key)} note={noteFor(setting)} typed={setting.kind === "secret" && Boolean(secret.trim())}>
-								{control(setting)}
-							</Field>
-						))}
-					</Section>
-				);
-			})}
-			<BackupCard />
-			<MigrationCard />
-			<p className="text-xs text-muted-foreground">
-				Environment only (change these on Coolify and redeploy): <span className="font-mono">{data.envOnly.join(", ")}</span>.
-			</p>
-				</TabsContent>
-				{access ? (
-					<TabsContent value="access" className="mt-2 space-y-4">
-						<AccessPanel centralLogin={data.centralLogin} />
-					</TabsContent>
-				) : null}
-				<TabsContent value="audit" className="mt-2 space-y-4">
-					<Section title="Recent changes" description="Who changed which settings, and test alerts. Values are never recorded.">
-						<AuditList entries={data.audit} />
-					</Section>
-					{access ? (
-						<Section title="Access changes" description="API keys made, edited and revoked; roles; users. Never a key.">
-							<AccessAudit />
-						</Section>
-					) : null}
-					<p className="text-xs text-muted-foreground">
-						Everything else (sign-ins, erasures, backups, alerts) is in the{" "}
-						<Link to="/audit" className="underline underline-offset-2">
-							audit log
-						</Link>
-						.
-					</p>
-				</TabsContent>
-			</Tabs>
 		</div>
 	);
 }
 
 export default function Settings() {
 	const auth = useAuth();
-	// Plans/38: a session that manages access but can't read the server's settings gets the Access panel alone.
+	// Plans/38: a session that manages access but can't read the server's settings gets the access tabs alone.
 	const accessOnly = auth !== null && !allows(auth, "sensitive:read") && allows(auth, "access:manage");
 	const query = useQuery({ queryKey: SETTINGS_KEY, queryFn: ({ signal }) => api.settings(signal), staleTime: 0, enabled: !accessOnly });
-	if (accessOnly)
-		return (
-			<div className="space-y-4">
-				<PageHeader title="Settings" description="Who gets in: API keys for machines, users for people, roles for what they may do." />
-				<AccessPanel />
-			</div>
-		);
-	if (query.data) return <SettingsForm data={query.data} />;
+	if (accessOnly) return <SettingsTabs data={null} />;
+	if (query.data) return <SettingsTabs data={query.data} />;
 	return (
 		<div className="space-y-4">
-			<PageHeader title="Settings" description="Changes apply at once, no redeploy. A value saved here wins over the environment." />
+			<PageHeader title="Settings" />
 			<QueryState query={query}>{() => null}</QueryState>
 		</div>
 	);
