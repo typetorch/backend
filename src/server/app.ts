@@ -922,7 +922,8 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		// arguments (they can hold sids, names, UI text).
 		audit(caller, entry) {
 			const principal = auth.principal(caller.req);
-			const signedIn = principal && principal.role !== "game" ? principal : undefined;
+			// A caller with a user (session, app token, named or env key); a lookup or fleet env key has none.
+			const signedIn = principal && "user" in principal ? principal : undefined;
 			auditNow({
 				actor: signedIn ? actorOfUser(signedIn.user) : ANONYMOUS,
 				role: (signedIn?.role as AuditRole | undefined) ?? "none",
