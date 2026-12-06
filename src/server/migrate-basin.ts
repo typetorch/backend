@@ -144,7 +144,7 @@ const MINUTE_MS = 60_000;
 const HEX32 = /^[0-9a-f]{32}$/;
 const STRING_MAX = 1024 * 1024;
 /** Bun / Node codes of a connection that never opened: the request was not sent, a retry can't double anything. */
-const NOT_SENT = new Set(["ConnectionRefused", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "FailedToOpenSocket", "ConnectionClosed_BeforeSend", "UNABLE_TO_GET_ISSUER_CERT", "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "ERR_TLS_CERT_ALTNAME_INVALID", "UNABLE_TO_VERIFY_LEAF_SIGNATURE"]);
+const NOT_SENT = new Set(["UnsafeUrl", "ConnectionRefused", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "FailedToOpenSocket", "ConnectionClosed_BeforeSend", "UNABLE_TO_GET_ISSUER_CERT", "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "ERR_TLS_CERT_ALTNAME_INVALID", "UNABLE_TO_VERIFY_LEAF_SIGNATURE"]);
 
 /** One line, no control characters, at most 300 characters. */
 function oneLine(text: string): string {
