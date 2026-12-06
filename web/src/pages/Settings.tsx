@@ -39,7 +39,7 @@ export const SETTINGS_KEY = ["admin-settings"] as const;
 const GROUPS: { id: RuntimeSetting["group"]; title: string; description: string }[] = [
 	{ id: "alerts", title: "Alerts", description: "Where fleet alerts go, and which ones." },
 	{ id: "backendAlerts", title: "Backend alerts", description: "Alerts the backend raises from its own data, checked once a minute. They show on the Fleet page and go to the webhook like the game's." },
-	{ id: "access", title: "Sign-in", description: "How people sign in: the token login and the admin allow list. Users, roles and API keys are on the Access tab." },
+	{ id: "access", title: "Sign-in", description: "How people sign in: API key login and the admin allow list. Users, roles and API keys are on the Access tab." },
 	{ id: "limits", title: "Rate limits", description: "Per minute, and when ingest counts as busy. Game servers past a limit get 429 (503 when busy), keep the batch and retry." },
 	{ id: "retention", title: "Retention and error budgets", description: "How long data is kept, and how much error data is stored." },
 	{ id: "keys", title: "API keys", description: "Named keys (Access tab, or typetorch apikeys): the requests a minute per key, and the events a support key may read per player." },
@@ -388,7 +388,7 @@ function SettingsForm({ data }: { data: SettingsView }) {
 			setSecret("");
 			const n = view.changed?.length ?? 0;
 			setNotice(
-				`${n ? `Saved ${plural(n, "setting")}; in effect now.` : "Nothing changed."}${view.sessionsEnded ? ` ${plural(view.sessionsEnded, "browser session")} made with the admin token signed out.` : ""}`,
+				`${n ? `Saved ${plural(n, "setting")}; in effect now.` : "Nothing changed."}${view.sessionsEnded ? ` ${plural(view.sessionsEnded, "browser session")} made with an API key signed out.` : ""}`,
 			);
 		},
 	});
@@ -509,7 +509,7 @@ function SettingsForm({ data }: { data: SettingsView }) {
 			}
 			case "switch": {
 				const on = shown === true;
-				// The backend refuses to turn the token login off unless this is a Roblox session (so a way in still works).
+				// The backend refuses to turn API key login off unless this is a Roblox session (so a way in still works).
 				const offBlocked = setting.key === "tokenLogin" && setting.value === true && !(data.robloxSignIn && data.you.roblox);
 				return (
 					<ToggleGroup id={id} type="single" variant="outline" size="sm" spacing={0} value={on ? "on" : "off"} disabled={off} onValueChange={(v) => v && set(setting.key, v === "on")} aria-label={setting.label}>

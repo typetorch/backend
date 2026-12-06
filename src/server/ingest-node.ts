@@ -606,7 +606,7 @@ export async function startIngestNode(config: ServerConfig, options: IngestNodeO
 			return true;
 		} catch (error) {
 			s.stats.erased.errors++;
-			s.stats.erased.lastError = describeError(error, [config.adminToken]).slice(0, 200);
+			s.stats.erased.lastError = describeError(error, [config.adminToken ?? ""]).slice(0, 200);
 			return false;
 		}
 	}

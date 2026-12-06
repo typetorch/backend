@@ -14,7 +14,7 @@ import { RoleStore, UserStore } from "../src/server/roles.ts";
 import { KeyStore as LegacyKeyStore } from "./fixtures/legacy-keys-4a41086.ts";
 import { KeyStore } from "../src/server/keys.ts";
 import { PERMISSIONS } from "../src/server/permissions.ts";
-import { ADMIN, API, asJson, bearer, cookieOf, harness, type Harness } from "./harness.ts";
+import { ADMIN, API, asJson, bearer, cookieOf, harness, type Harness, setOwners } from "./harness.ts";
 
 const OWNER = 1001;
 const VIEWER = 4004;
@@ -35,19 +35,19 @@ describe("permissions: users, roles, API keys, escalation", () => {
 
 	beforeAll(async () => {
 		h = await harness({ TYPETORCH_WEB_VIEWERS: String(VIEWER) }, { ssePingSeconds: 0.05 });
-		expect((await h.call("/v1/access", call("PUT", ADMIN, { seq: 1, owners: [OWNER] }))).status).toBe(200);
+		expect(await setOwners(h, [OWNER])).toBe(200);
 	});
 	afterAll(() => h.close());
 
 	test("GET /v1/auth/me (and /check): permissions and roles, role kept", async () => {
 		const admin = await asJson(await as(ADMIN, "/v1/auth/me"));
-		expect(admin).toMatchObject({ ok: true, role: "admin", via: "bearer", roles: ["admin"], key: { id: "env:admin", builtIn: true }, user: { kind: "token" } });
+		expect(admin).toMatchObject({ ok: true, role: "admin", via: "bearer", roles: ["admin"], key: { origin: "env:admin", builtIn: true, name: "admin (from env)" }, user: { kind: "key", name: "admin (from env)" } });
 		expect(admin.permissions).toEqual([...PERMISSIONS]);
 		const fleet = await asJson(await as(API, "/v1/auth/me"));
-		expect(fleet).toMatchObject({ ok: true, role: "game", permissions: ["ingest:write"], roles: ["fleet"], key: { id: "env:fleet" } });
+		expect(fleet).toMatchObject({ ok: true, role: "game", permissions: ["ingest:write"], roles: ["fleet"], key: { origin: "env:fleet", name: "fleet (from env)" } });
 		const viewer = await asJson(await h.call("/v1/auth/me", { headers: session(VIEWER, "web"), ip: ip() }));
 		expect(viewer).toMatchObject({ role: "web", via: "cookie", roles: ["viewer"], permissions: ["explorer:read", "analytics:sql"] });
-		// An owner on a read-only session (an unblessed typetorch.dev device) holds only what a viewer holds.
+		// An owner on a read-only session (the cap an Expo Go sign-in gets) holds only what a viewer holds.
 		const capped = await asJson(await h.call("/v1/auth/me", { headers: session(OWNER, "web"), ip: ip() }));
 		expect(capped).toMatchObject({ role: "web", roles: ["admin"], permissions: ["explorer:read", "analytics:sql"] });
 		expect((await h.call("/v1/auth/me", { ip: ip() })).status).toBe(401);
@@ -66,9 +66,9 @@ describe("permissions: users, roles, API keys, escalation", () => {
 		expect(edit.status).toBe(200);
 		expect((await asJson(edit)).key).toMatchObject({ roles: ["lookup"], role: "lookup" });
 		expect((await as(made.body.key, "/v1/fleet/servers")).status).toBe(403);
-		// Unknown group, built-in key, bad input.
+		// Unknown group, an old built-in key id (the env tokens are ordinary keys now), bad input.
 		expect((await key("bad-group", ["nope"])).res.status).toBe(400);
-		expect((await h.call("/v1/admin/keys/env:fleet", { ...call("PATCH", ADMIN, { roles: ["admin"] }), ip: ip() })).status).toBe(400);
+		expect((await h.call("/v1/admin/keys/env:fleet", { ...call("PATCH", ADMIN, { roles: ["admin"] }), ip: ip() })).status).toBe(404);
 		expect((await h.call("/v1/admin/keys", { ...call("POST", ADMIN, { name: "no-groups" }), ip: ip() })).status).toBe(400);
 		// The role alias.
 		const legacy = await h.call("/v1/admin/keys", { ...call("POST", ADMIN, { name: "legacy-game", role: "game" }), ip: ip() });
@@ -108,7 +108,7 @@ describe("permissions: users, roles, API keys, escalation", () => {
 		expect((await asJson(add)).user).toMatchObject({ userId: MEMBER, roles: ["analyst"], source: "explorer", permissions: ["identity:resolve", "explorer:read", "analytics:sql"] });
 		const list = (await asJson(await as(ADMIN, "/v1/admin/users"))).users as { userId: number; source: string; roles: string[] }[];
 		expect(list.map((m) => [m.userId, m.source, m.roles]).sort((a, b) => Number(a[0]) - Number(b[0]))).toEqual([
-			[OWNER, "cli", ["admin"]],
+			[OWNER, "explorer", ["admin"]],
 			[VIEWER, "migrated", ["viewer"]],
 			[MEMBER, "explorer", ["analyst"]],
 		]);
@@ -134,30 +134,27 @@ describe("permissions: users, roles, API keys, escalation", () => {
 		expect((await as(ADMIN, "/v1/admin/groups")).status).toBe(404);
 	});
 
-	test("the CLI's owner sync (PUT /v1/access, deprecated): new owners get the admin role, dropped ones lose it; explorer edits stick", async () => {
+	test("the CLI's owner sync is gone: PUT /v1/access answers { ok, ignored } and changes nothing; owners are added once through the users API", async () => {
 		const NEW = 5005;
-		expect((await h.call("/v1/access", { ...call("PUT", ADMIN, { seq: 2, owners: [OWNER, NEW] }), ip: ip() })).status).toBe(200);
-		expect((await asJson(await as(ADMIN, "/v1/admin/users"))).users.find((u: { userId: number }) => u.userId === NEW)).toMatchObject({ roles: ["admin"], source: "cli" });
-		// Cut down in the explorer: the next sync with the same list leaves it alone.
+		const before = await asJson(await as(ADMIN, "/v1/access"));
+		const ignored = await h.call("/v1/access", { ...call("PUT", ADMIN, { seq: 99, owners: [NEW] }), ip: ip() });
+		expect(ignored.status).toBe(200);
+		expect(await asJson(ignored)).toMatchObject({ ok: true, ignored: true });
+		expect((await asJson(await as(ADMIN, "/v1/admin/users"))).users.some((u: { userId: number }) => u.userId === NEW)).toBe(false);
+		// GET keeps answering the last list the CLI sent (released CLIs read it).
+		expect(await asJson(await as(ADMIN, "/v1/access"))).toEqual(before);
+		// What the new CLI does instead, with an admin API key: add the owner once.
+		const admin = await key("owner-adder", ["admin"]);
+		const added = await h.call("/v1/admin/users", { ...call("POST", admin.body.key, { userId: NEW, roles: ["admin"], note: "owner from typetorch.json" }), ip: ip() });
+		expect(added.status).toBe(201);
+		expect((await asJson(added)).user).toMatchObject({ userId: NEW, roles: ["admin"] });
 		// Rollback (SC10): access.json's owners (what a build before roles makes admin) are the users holding every
 		// permission, so a cut-down user is out of it at once.
 		const mirrored = () => (JSON.parse(readFileSync(join(h.dir, "access.json"), "utf8")) as { owners: number[] }).owners;
 		expect(mirrored()).toContain(NEW);
 		expect((await h.call(`/v1/admin/users/${NEW}`, { ...call("PATCH", ADMIN, { roles: ["viewer"] }), ip: ip() })).status).toBe(200);
 		expect(mirrored()).not.toContain(NEW);
-		expect((await h.call("/v1/access", { ...call("PUT", ADMIN, { seq: 3, owners: [OWNER, NEW] }), ip: ip() })).status).toBe(200);
-		expect((await asJson(await as(ADMIN, "/v1/admin/users"))).users.find((u: { userId: number }) => u.userId === NEW).roles).toEqual(["viewer"]);
-		// Dropped from the list: the admin role goes (here it was gone already); a user left with no role is removed.
-		expect((await h.call(`/v1/admin/users/${NEW}`, { ...call("PATCH", ADMIN, { roles: ["admin"] }), ip: ip() })).status).toBe(200);
-		const s = session(NEW, "admin");
-		expect((await h.call("/v1/admin/keys", { headers: s, ip: ip() })).status).toBe(200);
-		const sync = await h.call("/v1/access", { ...call("PUT", ADMIN, { seq: 4, owners: [OWNER] }), ip: ip() });
-		expect(await asJson(sync)).toMatchObject({ seq: 4, owners: [OWNER], changed: true });
-		expect((await asJson(await as(ADMIN, "/v1/admin/users"))).users.some((u: { userId: number }) => u.userId === NEW)).toBe(false);
-		expect((await h.call("/v1/fleet/servers", { headers: s, ip: ip() })).status).toBe(401);
-		// Only the env admin token syncs; a stale seq is refused.
-		expect((await h.call("/v1/access", { ...call("PUT", ADMIN, { seq: 1, owners: [] }), ip: ip() })).status).toBe(409);
-		expect(await asJson(await as(ADMIN, "/v1/access"))).toMatchObject({ seq: 4, owners: [OWNER] });
+		expect((await h.call(`/v1/admin/users/${NEW}`, { ...call("DELETE", ADMIN), ip: ip() })).status).toBe(200);
 	});
 
 	test("viewer is an ordinary built-in role: its permissions may change (keys and users follow); admin and fleet may not", async () => {
@@ -247,10 +244,11 @@ describe("permissions: users, roles, API keys, escalation", () => {
 		expect((await h.call("/v1/admin/users/8008", { method: "PATCH", body: JSON.stringify({ roles: ["viewer"] }), headers: me, ip: ip() })).status).toBe(403);
 		expect((await h.call("/v1/admin/users/8008", { method: "PATCH", body: JSON.stringify({ note: "still me" }), headers: me, ip: ip() })).status).toBe(200);
 		expect((await as(ADMIN, "/v1/admin/users/8008", call("DELETE", ADMIN))).status).toBe(200);
-		// The env keys are listed with what they are; they can't be revoked here.
-		const keys = (await asJson(await as(ADMIN, "/v1/admin/keys"))).keys as { id: string; builtIn: boolean; about?: string }[];
-		expect(keys.filter((k) => k.builtIn).every((k) => (k.about ?? "").length > 20)).toBe(true);
-		expect((await as(ADMIN, "/v1/admin/keys/env:admin", call("DELETE", ADMIN))).status).toBe(400);
+		// The env tokens are listed as keys with what they are (and where they came from); the old env:* ids are gone.
+		const keys = (await asJson(await as(ADMIN, "/v1/admin/keys"))).keys as { id: string; builtIn: boolean; origin?: string; about?: string }[];
+		expect(keys.filter((k) => k.origin).map((k) => k.origin).sort()).toEqual(["env:admin", "env:fleet"]);
+		expect(keys.filter((k) => k.origin).every((k) => (k.about ?? "").length > 20 && !k.builtIn)).toBe(true);
+		expect((await as(ADMIN, "/v1/admin/keys/env:admin", call("DELETE", ADMIN))).status).toBe(404);
 	});
 
 	test("a pasted key opens an explorer session that follows the key; a fleet key can't", async () => {
@@ -399,12 +397,14 @@ describe("storage and config", () => {
 		}
 	});
 
-	test("TYPETORCH_FLEET_KEY (+ _PREVIOUS) are aliases of TYPETORCH_API_KEY (+ _PREVIOUS)", () => {
+	test("TYPETORCH_FLEET_KEY (+ _PREVIOUS), an alias that was never released, stops the start naming TYPETORCH_API_KEY", () => {
 		const base = { TYPETORCH_ADMIN_TOKEN: ADMIN, TYPETORCH_DATA_DIR: "/tmp/never-used", TYPETORCH_EXPLORER: "off" };
 		const previous = "previous-fleet-key-for-tests-0123456789ab";
-		expect(loadConfig([], { ...base, TYPETORCH_FLEET_KEY: API, TYPETORCH_FLEET_KEY_PREVIOUS: previous }).apiKeys).toEqual([API, previous]);
+		expect(() => loadConfig([], { ...base, TYPETORCH_FLEET_KEY: API, TYPETORCH_FLEET_KEY_PREVIOUS: previous })).toThrow(/TYPETORCH_FLEET_KEY is no longer read: rename it to TYPETORCH_API_KEY/);
 		expect(loadConfig([], { ...base, TYPETORCH_API_KEY: API }).apiKeys).toEqual([API]);
-		expect(loadConfig([], { ...base, TYPETORCH_API_KEY: API, TYPETORCH_FLEET_KEY: API }).apiKeys).toEqual([API]);
-		expect(() => loadConfig([], { ...base, TYPETORCH_API_KEY: API, TYPETORCH_FLEET_KEY: previous })).toThrow(/two names of one setting/);
+		// Next to its new name it is only a warning.
+		const both = loadConfig([], { ...base, TYPETORCH_API_KEY: API, TYPETORCH_FLEET_KEY: previous });
+		expect(both.apiKeys).toEqual([API]);
+		expect(both.warnings.join("\n")).toContain("TYPETORCH_FLEET_KEY is ignored");
 	});
 });

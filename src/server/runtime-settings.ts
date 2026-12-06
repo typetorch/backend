@@ -125,7 +125,7 @@ export const SETTINGS: readonly SettingDef[] = [
 	{ key: "alertWebhookLevels", env: "TYPETORCH_ALERT_WEBHOOK_LEVELS", group: "alerts", kind: "levels", options: ALERT_LEVELS, label: "Alert levels sent", help: "Which alert levels go to the webhook." },
 	{ key: "backendAlerts", env: BACKEND_ALERTS_ENV, group: "backendAlerts", kind: "alertRules", label: "Backend alert rules", help: "Alerts the backend raises from its own data (errors, players online, ingest, its own health, disk)." },
 	{ key: "adminAllowIps", env: "TYPETORCH_ADMIN_ALLOW_IPS", group: "access", kind: "ips", maxEntries: ALLOW_LIST_MAX, label: "Admin allow list", help: "Addresses and CIDR ranges that may reach the explorer and admin routes; empty = any address. Game routes stay open." },
-	{ key: "tokenLogin", env: "TYPETORCH_TOKEN_LOGIN", group: "access", kind: "switch", label: "Admin token login", help: "The explorer's paste-the-token login. The CLI's Bearer token works either way." },
+	{ key: "tokenLogin", env: "TYPETORCH_TOKEN_LOGIN", group: "access", kind: "switch", label: "API key login", help: "Signing in to the explorer and the mobile app by pasting an API key (any key that reads). Keys used as a Bearer (the CLI, scripts) work either way." },
 	{ key: "ipPerMinute", env: "TYPETORCH_IP_PER_MINUTE", group: "limits", kind: "number", min: 100, max: 1_000_000, unit: "requests / min", label: "Ingest per address", help: "Game requests per address per minute (servers share egress addresses)." },
 	{ key: "jobPerMinute", env: "TYPETORCH_JOB_PER_MINUTE", group: "limits", kind: "number", min: 10, max: 100_000, unit: "requests / min", label: "Ingest per server", help: "Ingest batches per game server (JobId) per minute." },
 	{ key: "busyBytes", env: "TYPETORCH_BUSY_BYTES", group: "limits", kind: "number", min: 1024 * 1024, max: 1024 ** 4, zero: "off", unit: "bytes", label: "Busy: raw backlog", help: "Ingest answers 503 busy (with Retry-After, before reading the body) while the raw files waiting for the loader hold more than this. Game servers keep the batch and retry later. 0 = off." },
@@ -168,7 +168,6 @@ export const ENV_ONLY = [
 	"HOST",
 	"TYPETORCH_CENTRAL_LOGIN",
 	"TYPETORCH_CENTRAL_LOGIN_ISSUER",
-	"TYPETORCH_CENTRAL_LOGIN_UNBLESSED",
 	"TYPETORCH_CENTRAL_LOGIN_KIDS",
 	"TYPETORCH_CENTRAL_LOGIN_LABEL",
 	"TYPETORCH_ROBLOX_BROKER_CLIENT_ID",
@@ -564,18 +563,18 @@ export class RuntimeSettings {
 				);
 			}
 		}
-		// Guard: the token login goes off only when Roblox sign-in works and the caller is using it right now.
+		// Guard: the API key login goes off only when Roblox sign-in works and the caller is using it right now.
 		const wasOn = this.get("tokenLogin");
 		if (wasOn && !after("tokenLogin")) {
 			if (!ctx.robloxSignIn) {
 				throw new SettingsError(
-					"refused: turning the token login off needs Sign in with Roblox (ROBLOX_OAUTH_CLIENT_ID, ROBLOX_OAUTH_CLIENT_SECRET and TYPETORCH_PUBLIC_URL on Coolify), or nobody could sign in to the explorer",
+					"refused: turning the API key login off needs Sign in with Roblox (ROBLOX_OAUTH_CLIENT_ID, ROBLOX_OAUTH_CLIENT_SECRET and TYPETORCH_PUBLIC_URL on Coolify), or nobody could sign in to the explorer",
 					409,
 					"tokenLogin",
 					"token-login",
 				);
 			}
-			if (!ctx.robloxSession) throw new SettingsError("refused: sign in with Roblox first, then turn the token login off from that session", 409, "tokenLogin", "token-login");
+			if (!ctx.robloxSession) throw new SettingsError("refused: sign in with Roblox first, then turn the API key login off from that session", 409, "tokenLogin", "token-login");
 		}
 
 		const changed = SETTINGS.map((d) => d.key).filter((k) => Object.hasOwn(this.stored, k) !== Object.hasOwn(next, k) || JSON.stringify(this.stored[k]) !== JSON.stringify(next[k]));

@@ -20,9 +20,17 @@
  *     other answers 500 there) and `expires_at` is 1 (1970), so an older build refuses the key with a 401 (fail closed);
  *   - the new columns are nullable, so an older build can still create keys; its rows (`roles` NULL) get their roles
  *     from `role` and their expiry from `expires_at` at the next start of this build.
- * A request may still send `role` (one name) instead of `roles`: a role name, or a plans/31 name (game = fleet). The env
- * tokens are listed as built-in keys (`env:admin`, `env:fleet`, `env:fleet-previous`, `env:lookup`), not revocable or
- * editable here.
+ * A request may still send `role` (one name) instead of `roles`: a role name, or a plans/31 name (game = fleet).
+ *
+ * Keys from the environment (`origin`): at every start each env token that is set is saved here as an ordinary key
+ * (`importEnv`): TYPETORCH_ADMIN_TOKEN -> "admin (from env)" with the admin role, TYPETORCH_API_KEY (+ _PREVIOUS) ->
+ * "fleet (from env)" / "fleet previous (from env)" with the fleet role, TYPETORCH_LOOKUP_TOKEN -> "lookup (from env)"
+ * with the lookup role. Its `hash` is SHA-256 of the value, like a `ttk_` key's. A value whose hash is already in the
+ * table, active or revoked, is never saved again, so revoking such a key locks its value out even while it is still
+ * set in the environment. A bearer that is not `ttk_<id>_...` is looked up by its hash among these keys (constant time).
+ * Changing an env token rotates it, as it did before API keys: at start, an active key saved from an earlier value of the
+ * same variable (admin; fleet with its previous; lookup) is revoked once that variable holds another value. Unsetting a
+ * variable revokes nothing (its key stays until revoked in the explorer).
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { FleetDb } from "../fleet/db.ts";
@@ -33,6 +41,21 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, hash TEXT NOT NULL, created_at INTEGER NOT NULL, created_by TEXT NOT NULL, expires_at INTEGER, last_used_at INTEGER, revoked_at INTEGER);
 CREATE INDEX IF NOT EXISTS api_keys_name ON api_keys (name, revoked_at);
 `;
+
+/** Where a key from the environment comes from (`api_keys.origin`); null for a key made with the API. */
+export type EnvOrigin = "env:admin" | "env:fleet" | "env:fleet-previous" | "env:lookup";
+
+/** The env tokens saved as keys: their name in the list, their roles and what they are in plain words. */
+export const ENV_KEYS: Readonly<Record<EnvOrigin, { env: string; name: string; roles: readonly string[]; about: string }>> = {
+	"env:admin": { env: "TYPETORCH_ADMIN_TOKEN", name: "admin (from env)", roles: ["admin"], about: "Saved from TYPETORCH_ADMIN_TOKEN: everything, including who gets in. Your CLI (.env) holds it. Revoke it here to lock that value out; a new value set in the environment is saved as a new key at the next start." },
+	"env:fleet": { env: "TYPETORCH_API_KEY", name: "fleet (from env)", roles: ["fleet"], about: "Saved from TYPETORCH_API_KEY: game servers use it to send data (events, heartbeats, errors). It reads nothing." },
+	"env:fleet-previous": { env: "TYPETORCH_API_KEY_PREVIOUS", name: "fleet previous (from env)", roles: ["fleet"], about: "Saved from TYPETORCH_API_KEY_PREVIOUS: the previous fleet key, while game servers move to the new one. Revoke it once they all have." },
+	"env:lookup": { env: "TYPETORCH_LOOKUP_TOKEN", name: "lookup (from env)", roles: ["lookup"], about: "Saved from TYPETORCH_LOOKUP_TOKEN: maps player ids to Roblox UserIds and nothing else, for scripts and LLM agents." },
+};
+const ORIGINS = Object.keys(ENV_KEYS) as EnvOrigin[];
+const isOrigin = (v: unknown): v is EnvOrigin => typeof v === "string" && (ORIGINS as string[]).includes(v);
+/** A bearer longer than this is never a key (nothing is hashed for it). */
+export const BEARER_MAX = 512;
 
 /** The plans/31 role names (still accepted as `role`). */
 export const LEGACY_ROLES = Object.keys(LEGACY_ROLE) as KeyRole[];
@@ -61,17 +84,22 @@ export interface KeyInfo {
 	expiresAt: string | null;
 	lastUsedAt: string | null;
 	revokedAt: string | null;
+	/** Deprecated: always false (the env tokens are ordinary keys now; see `origin`). */
 	builtIn: boolean;
-	/** For a built-in key: what it is, in plain words. */
+	/** For a key saved from the environment: which env token it came from. */
+	origin?: EnvOrigin;
+	/** For a key saved from the environment: what it is, in plain words. */
 	about?: string;
 }
 
-/** A key that authenticated a request (a named key, or an env token as a built-in key). */
+/** A key that authenticated a request. */
 export interface CallerKey {
 	id: string;
 	name: string;
 	roles: readonly string[];
+	/** Saved from an env token (`origin` set): the CLI's admin token, the games' fleet key. Not rate limited per key. */
 	builtIn: boolean;
+	origin?: EnvOrigin;
 }
 
 interface Row {
@@ -88,6 +116,7 @@ interface Row {
 	revoked_at: number | null;
 	roles: string | null;
 	access_expires_at: number | null;
+	origin: string | null;
 }
 
 export class KeyError extends Error {
@@ -127,14 +156,6 @@ function rolesOfRow(r: Row): string[] {
 	return parseRoleList(r.roles) ?? (isLegacyRole(r.role) ? [LEGACY_ROLE[r.role]] : []);
 }
 
-/** A built-in key (an env token): its id, the env name it comes from, its roles and what it is. */
-export interface BuiltInKey {
-	id: string;
-	name: string;
-	roles: string[];
-	about: string;
-}
-
 /** Checks the roles a create or an edit asks for; throws (403) when the caller may not give them. */
 export type GrantCheck = (roles: string[]) => void;
 
@@ -155,6 +176,15 @@ export class KeyStore {
 		const columns = (await db.all<{ name: string }>("PRAGMA table_info(api_keys)")).map((c) => c.name);
 		if (!columns.includes("roles")) await db.exec("ALTER TABLE api_keys ADD COLUMN roles TEXT");
 		if (!columns.includes("access_expires_at")) await db.exec("ALTER TABLE api_keys ADD COLUMN access_expires_at INTEGER");
+		// Keys saved from the environment (nullable: an older build's INSERT still works).
+		if (!columns.includes("origin")) await db.exec("ALTER TABLE api_keys ADD COLUMN origin TEXT");
+		// One row per value: two processes of a rolling deploy saving the same env token make one key. (A table with equal
+		// hashes already, which real keys never have, keeps a plain index.)
+		try {
+			await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS api_keys_hash ON api_keys (hash)");
+		} catch {
+			await db.exec("CREATE INDEX IF NOT EXISTS api_keys_hash_plain ON api_keys (hash)");
+		}
 		// Rows an older build wrote (or an unreleased build of this branch, which named roles "groups"): their roles from
 		// that column or the plans/31 role, their expiry from expires_at. Idempotent: only rows with no roles yet.
 		const fromGroups = columns.includes("groups") ? "groups" : "NULL";
@@ -166,7 +196,8 @@ export class KeyStore {
 
 	/** Reads the table again (a deploy's previous server may have changed it while both ran), then the legacy columns. */
 	async reload(): Promise<void> {
-		const rows = await this.db.all<Row>("SELECT * FROM api_keys ORDER BY created_at LIMIT ?", [KEYS_MAX]);
+		// Every row (create is bound by KEYS_MAX): a limit here could drop a recovery env key saved past it.
+		const rows = await this.db.all<Row>("SELECT * FROM api_keys ORDER BY created_at");
 		this.rows.clear();
 		for (const r of rows) {
 			const row = this.normal(r);
@@ -195,6 +226,7 @@ export class KeyStore {
 			revoked_at: n(r.revoked_at),
 			roles: r.roles ?? null,
 			access_expires_at: n(r.access_expires_at),
+			origin: r.origin ?? null,
 		};
 	}
 
@@ -266,6 +298,7 @@ export class KeyStore {
 			revoked_at: null,
 			roles: JSON.stringify(roles),
 			access_expires_at: expiresDays !== undefined ? now + expiresDays * DAY_MS : null,
+			origin: null,
 		};
 		Object.assign(row, this.legacyOf(row));
 		await this.db.run("INSERT INTO api_keys (id, name, role, hash, created_at, created_by, expires_at, last_used_at, revoked_at, roles, access_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)", [
@@ -283,9 +316,64 @@ export class KeyStore {
 		return { key, info: this.info(row) };
 	}
 
+	/**
+	 * Saves the env tokens that are set as keys (see the header). A value already in the table (active or revoked) is left
+	 * alone: a revoked one stays revoked. Not bound by KEYS_MAX (a recovery admin key always gets in). Returns what
+	 * happened to each, by key id only (never a value).
+	 */
+	async importEnv(values: readonly { origin: EnvOrigin; value: string }[]): Promise<{ origin: EnvOrigin; id: string; state: "saved" | "active" | "revoked" | "rotated" }[]> {
+		const out: { origin: EnvOrigin; id: string; state: "saved" | "active" | "revoked" | "rotated" }[] = [];
+		for (const { origin, value } of values) {
+			if (!value) continue;
+			const hash = sha256(value);
+			const found = await this.db.first<{ id: string; revoked_at: number | null }>("SELECT id, revoked_at FROM api_keys WHERE hash = ?", [hash]);
+			if (found) {
+				out.push({ origin, id: found.id, state: found.revoked_at === null ? "active" : "revoked" });
+				continue;
+			}
+			const def = ENV_KEYS[origin];
+			const now = this.clock();
+			let id = newId();
+			while (this.rows.has(id) || (await this.db.first("SELECT id FROM api_keys WHERE id = ?", [id]))) id = newId();
+			const row: Row = { id, name: def.name, role: "lookup", hash, created_at: now, created_by: `environment (${def.env})`, expires_at: null, last_used_at: null, revoked_at: null, roles: JSON.stringify(def.roles), access_expires_at: null, origin };
+			Object.assign(row, this.legacyOf(row));
+			// OR IGNORE: the other process of a rolling deploy may save the same value at the same moment (unique hash).
+			const r = await this.db.run(
+				"INSERT OR IGNORE INTO api_keys (id, name, role, hash, created_at, created_by, expires_at, last_used_at, revoked_at, roles, access_expires_at, origin) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?)",
+				[row.id, row.name, row.role, row.hash, row.created_at, row.created_by, row.expires_at, row.roles, row.origin],
+			);
+			if (r.changes === 1) {
+				this.rows.set(id, row);
+				out.push({ origin, id, state: "saved" });
+			} else {
+				const again = await this.db.first<{ id: string; revoked_at: number | null }>("SELECT id, revoked_at FROM api_keys WHERE hash = ?", [hash]);
+				if (again) out.push({ origin, id: again.id, state: again.revoked_at === null ? "active" : "revoked" });
+			}
+		}
+		if (out.some((o) => o.state !== "saved")) await this.reload();
+		// Rotation: an earlier value of a variable that now holds another one is revoked.
+		const groups: EnvOrigin[][] = [["env:admin"], ["env:fleet", "env:fleet-previous"], ["env:lookup"]];
+		for (const group of groups) {
+			const current = values.filter((v) => v.value && group.includes(v.origin)).map((v) => sha256(v.value));
+			if (!current.length) continue;
+			for (const r of this.rows.values()) {
+				if (r.revoked_at !== null || !isOrigin(r.origin) || !group.includes(r.origin) || current.includes(r.hash)) continue;
+				await this.revoke(r.id);
+				out.push({ origin: r.origin, id: r.id, state: "rotated" });
+			}
+		}
+		return out;
+	}
+
+	/** The key (any state) whose hash is SHA-256 of this value, or undefined: which record an env value is. */
+	idOfValue(value: string): string | undefined {
+		const hash = sha256(value);
+		for (const r of this.rows.values()) if (r.hash === hash) return r.id;
+		return undefined;
+	}
+
 	/** Changes an active key's roles (or `role`). Returns before and after. */
 	async update(id: string, input: unknown, check: GrantCheck): Promise<{ before: KeyInfo; after: KeyInfo }> {
-		if (id.startsWith("env:")) throw new KeyError("built-in keys are the environment's tokens: their roles are fixed", 400);
 		const row = this.rows.get(id);
 		if (!row || row.revoked_at !== null) throw new KeyError("no such key", 404);
 		const b = (typeof input === "object" && input !== null && !Array.isArray(input) ? input : {}) as Record<string, unknown>;
@@ -299,15 +387,10 @@ export class KeyStore {
 		return { before, after: this.info(next) };
 	}
 
-	/** The keys, newest first (revoked ones with `all`); never a hash or a secret. Built-ins first. */
-	list(all: boolean, builtIns: readonly BuiltInKey[]): KeyInfo[] {
-		const env = builtIns.map((k): KeyInfo => {
-			const permissions = [...this.roles.permissionsOf(k.roles)];
-			const legacy = legacyRoleFor(new Set(permissions));
-			return { id: k.id, name: k.name, roles: [...k.roles], permissions, role: legacy.faithful ? legacy.role : "none", scopes: permissions, createdAt: new Date(0).toISOString(), createdBy: "environment", expiresAt: null, lastUsedAt: null, revokedAt: null, builtIn: true, about: k.about };
-		});
+	/** The keys, newest first (revoked ones with `all`); never a hash or a secret. */
+	list(all: boolean): KeyInfo[] {
 		const rows = [...this.rows.values()].filter((r) => all || r.revoked_at === null).sort((a, b) => b.created_at - a.created_at);
-		return [...env, ...rows.map((r) => this.info(r))];
+		return rows.map((r) => this.info(r));
 	}
 
 	get(id: string): KeyInfo | undefined {
@@ -322,7 +405,6 @@ export class KeyStore {
 	}
 
 	async revoke(id: string): Promise<{ id: string; revokedAt: string }> {
-		if (id.startsWith("env:")) throw new KeyError("built-in keys are the environment's tokens: rotate them on Coolify", 400);
 		const row = this.rows.get(id);
 		if (!row) throw new KeyError("no such key", 404);
 		if (row.revoked_at === null) {
@@ -332,30 +414,55 @@ export class KeyStore {
 		return { id, revokedAt: iso(row.revoked_at) as string };
 	}
 
-	/** The active key behind a bearer string, or undefined (not a key, unknown, wrong secret, revoked, expired). */
+	/**
+	 * The active key behind a bearer string, or undefined (unknown, wrong secret, revoked, expired). A `ttk_<id>_...` key
+	 * is found by its id; any other value is hashed and compared with every key saved from the environment, in constant
+	 * time each.
+	 */
 	resolve(token: string | undefined): CallerKey | undefined {
-		if (!token) return undefined;
-		const m = KEY_PATTERN.exec(token);
-		if (!m) return undefined;
-		const row = this.rows.get(m[1] as string);
-		if (!row) return undefined;
+		if (!token || token.length > BEARER_MAX) return undefined;
 		const given = Buffer.from(sha256(token), "hex");
-		const stored = Buffer.from(row.hash, "hex");
-		if (given.length !== stored.length || !timingSafeEqual(given, stored)) return undefined;
+		const same = (row: Row) => {
+			const stored = Buffer.from(row.hash, "hex");
+			return given.length === stored.length && timingSafeEqual(given, stored);
+		};
+		const m = KEY_PATTERN.exec(token);
+		let row = m ? this.rows.get(m[1] as string) : undefined;
+		if (row && !same(row)) row = undefined;
+		if (!row) {
+			for (const r of this.rows.values()) if (r.origin !== null && same(r)) row = r;
+		}
+		if (!row) return undefined;
 		const now = this.clock();
 		if (!this.active(row, now)) return undefined;
 		if (row.last_used_at === null || now - row.last_used_at >= LAST_USED_EVERY_MS) {
 			row.last_used_at = now;
 			void this.db.run("UPDATE api_keys SET last_used_at = ? WHERE id = ?", [now, row.id]).catch(() => undefined);
 		}
-		return { id: row.id, name: row.name, roles: rolesOfRow(row), builtIn: false };
+		return this.caller(row);
 	}
 
-	/** The active key with this id (a pasted-key explorer session re-checks its key on every request), or undefined. */
+	/** The active key with this id (a pasted-key session or app token re-checks its key on every request), or undefined. */
 	byId(id: string): CallerKey | undefined {
 		const row = this.rows.get(id);
 		if (!row || !this.active(row, this.clock())) return undefined;
-		return { id: row.id, name: row.name, roles: rolesOfRow(row), builtIn: false };
+		return this.caller(row);
+	}
+
+	/** Whether any active key holds every permission of these (the admin role keeps a way in). */
+	anyActiveWith(permissions: readonly Permission[], except?: string): boolean {
+		const now = this.clock();
+		for (const r of this.rows.values()) {
+			if (r.id === except || !this.active(r, now)) continue;
+			const held = this.roles.permissionsOf(rolesOfRow(r));
+			if (permissions.every((p) => held.has(p))) return true;
+		}
+		return false;
+	}
+
+	private caller(row: Row): CallerKey {
+		const origin = isOrigin(row.origin) ? row.origin : undefined;
+		return { id: row.id, name: row.name, roles: rolesOfRow(row), builtIn: origin !== undefined, ...(origin ? { origin } : {}) };
 	}
 
 	/** Whether a bearer looks like a named key (`ttk_...`), right or wrong. */
@@ -367,6 +474,7 @@ export class KeyStore {
 		const roles = rolesOfRow(r);
 		const permissions = [...this.roles.permissionsOf(roles)];
 		const legacy = legacyRoleFor(new Set(permissions));
+		const origin = isOrigin(r.origin) ? r.origin : undefined;
 		return {
 			id: r.id,
 			name: r.name,
@@ -380,6 +488,7 @@ export class KeyStore {
 			lastUsedAt: iso(r.last_used_at),
 			revokedAt: iso(r.revoked_at),
 			builtIn: false,
+			...(origin ? { origin, about: ENV_KEYS[origin].about } : {}),
 		};
 	}
 }

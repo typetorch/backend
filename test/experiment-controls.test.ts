@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { gzipSync } from "node:zlib";
 import { assignmentCheck } from "../src/queries/experiment.ts";
 import { parseChange, prepareChange, shellWord } from "../src/server/experiment-change.ts";
-import { ADMIN, API, T0, asJson, bearer, harness, post, type Harness } from "./harness.ts";
+import { ADMIN, API, T0, asJson, bearer, harness, post, type Harness, setOwners } from "./harness.ts";
 
 const MIN = 60_000;
 const DAY = 86_400_000;
@@ -197,7 +197,7 @@ describe("POST /v1/experiments/<key>/change", () => {
 
 	beforeAll(async () => {
 		h = await harness({ TYPETORCH_WEB_VIEWERS: String(VIEWER) });
-		expect((await h.call("/v1/access", { method: "PUT", body: JSON.stringify({ seq: 1, owners: [OWNER] }), headers: { "content-type": "application/json", ...bearer(ADMIN) } })).status).toBe(200);
+		expect(await setOwners(h, [OWNER])).toBe(200);
 		owner = { cookie: `tt_session=${h.app.sessions.create({ kind: "roblox", userId: OWNER, name: "Owner" }, "admin")}`, ...XT };
 		viewer = { cookie: `tt_session=${h.app.sessions.create({ kind: "roblox", userId: VIEWER, name: "Viewer" }, "web")}`, ...XT };
 	});

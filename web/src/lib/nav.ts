@@ -55,7 +55,7 @@ export interface NavItem {
 	/** The page doesn't use the shared filters (Fleet is live, Query has its own): the header leaves the filter bar out. */
 	noFilters?: boolean;
 	/**
-	 * Only for an owner / admin session (a Roblox owner or the admin token): hidden from the read-only `web` role (a Roblox
+	 * Only for an owner / admin session (a Roblox owner or an admin API key): hidden from the read-only `web` role (a Roblox
 	 * viewer). Only a convenience: the backend enforces access either way.
 	 */
 	ownerOnly?: boolean;

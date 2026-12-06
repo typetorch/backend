@@ -56,8 +56,8 @@ const key = (over: Partial<AccessKey>): AccessKey => ({
 });
 
 const keys: AccessKey[] = [
-	key({ id: "env:admin", name: "TYPETORCH_ADMIN_TOKEN", roles: ["admin"], permissions: ALL, builtIn: true, about: "Admin key: everything, including who gets in. The owner's CLI holds it." }),
-	key({ id: "env:fleet", name: "TYPETORCH_FLEET_KEY", roles: ["fleet"], permissions: ["ingest:write"], builtIn: true, about: "Fleet key: game servers use it to send data. It reads nothing." }),
+	key({ id: "envadmin01", name: "admin (from env)", roles: ["admin"], permissions: ALL, origin: "env:admin", about: "Admin key: everything, including who gets in. The owner's CLI holds it." }),
+	key({ id: "envfleet01", name: "fleet (from env)", roles: ["fleet"], permissions: ["ingest:write"], origin: "env:fleet", about: "Fleet key: game servers use it to send data. It reads nothing." }),
 	key({}),
 	key({ id: "zzzzzzzzzz", name: "root-bot", roles: ["admin"], permissions: ALL }),
 ];
@@ -92,17 +92,27 @@ function mount(o: { auth?: AuthInfo; url?: string; rolesError?: unknown } = {}) 
 const tab = (name: string) => fireEvent.mouseDown(screen.getByRole("tab", { name }), { button: 0, ctrlKey: false });
 
 describe("Access panel", { timeout: 20_000 }, () => {
-	it("API keys: the built-in keys in plain words, named keys with their roles", async () => {
+	it("API keys: env keys inline with a from env badge and their plain words, named keys with their roles, all revocable", async () => {
 		mount();
-		expect(await screen.findByText("Built-in keys")).toBeTruthy();
-		expect(screen.getByText("Fleet key")).toBeTruthy();
-		expect(screen.getByText("Admin key")).toBeTruthy();
-		expect(screen.getByText(/game servers use it to send data/)).toBeTruthy();
-		expect(screen.getByText("TYPETORCH_FLEET_KEY")).toBeTruthy();
 		expect(await screen.findByText("standard-bot")).toBeTruthy();
+		expect(screen.queryByText("Built-in keys")).toBeNull();
+		const fleetRow = screen.getByText("fleet (from env)").closest("tr") as HTMLElement;
+		expect(within(fleetRow).getByText("from env")).toBeTruthy();
+		expect(within(fleetRow).getByText(/game servers use it to send data/)).toBeTruthy();
+		expect(within(fleetRow).queryByText(/^ttk_/)).toBeNull();
+		expect(screen.getAllByText("from env").length).toBe(2);
 		expect(screen.getByText("ttk_abcdefghij_...")).toBeTruthy();
-		// The built-in keys have no Revoke.
-		expect(screen.getAllByRole("button", { name: /^Revoke$/ }).length).toBe(2);
+		expect(screen.getAllByRole("button", { name: /^Revoke$/ }).length).toBe(4);
+	});
+
+	it("API keys: revoking an env key warns that it locks the env value out", async () => {
+		const revoke = vi.spyOn(api, "revokeKey").mockResolvedValue({ ok: true, id: "envfleet01", revokedAt: "2026-10-09T12:00:00.000Z" });
+		mount();
+		const fleetRow = (await screen.findByText("fleet (from env)")).closest("tr") as HTMLElement;
+		fireEvent.click(within(fleetRow).getByRole("button", { name: /^Revoke$/ }));
+		expect(within(fleetRow).getByText(/Locks this env value out/)).toBeTruthy();
+		fireEvent.click(within(fleetRow).getByRole("button", { name: "Revoke fleet (from env)" }));
+		await waitFor(() => expect(revoke).toHaveBeenCalledWith("envfleet01"));
 	});
 
 	it("API keys: create shows the key once; revoke asks first", async () => {
@@ -126,10 +136,11 @@ describe("Access panel", { timeout: 20_000 }, () => {
 		fireEvent.click(screen.getByRole("button", { name: "Done" }));
 		expect(screen.queryByLabelText("The new key")).toBeNull();
 		// Revoke: a second click confirms.
-		fireEvent.click(screen.getAllByRole("button", { name: /^Revoke$/ })[0] as HTMLElement);
+		const botRow = screen.getByText("standard-bot").closest("tr") as HTMLElement;
+		fireEvent.click(within(botRow).getByRole("button", { name: /^Revoke$/ }));
 		expect(revoke).not.toHaveBeenCalled();
-		fireEvent.click(screen.getByRole("button", { name: /^Revoke (standard-bot|root-bot)$/ }));
-		await waitFor(() => expect(revoke).toHaveBeenCalled());
+		fireEvent.click(within(botRow).getByRole("button", { name: "Revoke standard-bot" }));
+		await waitFor(() => expect(revoke).toHaveBeenCalledWith("abcdefghij"));
 	});
 
 	it("no granting up: a key manager can't pick admin or fleet, nor touch an admin key", async () => {
@@ -182,7 +193,7 @@ describe("Access panel", { timeout: 20_000 }, () => {
 		const add = vi.spyOn(api, "addUser").mockResolvedValue(users[0] as AccessUser);
 		const remove = vi.spyOn(api, "removeUser").mockResolvedValue({ ok: true, userId: 4004, sessionsEnded: 1 });
 		mount({ url: "/settings?tab=access&access=users" });
-		expect(await screen.findByText("CLI owner sync")).toBeTruthy();
+		expect(await screen.findByText("CLI (owner)")).toBeTruthy();
 		expect(screen.getByText("migrated")).toBeTruthy();
 		expect(screen.getByText("explorer")).toBeTruthy();
 		expect(screen.getByText("(you)")).toBeTruthy();

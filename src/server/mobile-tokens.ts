@@ -1,14 +1,15 @@
 /**
  * Mobile app tokens: long-lived Bearer tokens for the TypeTorch app (README "Mobile app"). The app signs in once in the
  * phone's browser (GET /auth/mobile/start, the backend's own Roblox or typetorch.dev login, a consent page, a one-time
- * code with PKCE) or with the admin token once, and keeps a token in the phone's secure store.
+ * code with PKCE) or by pasting an API key once, and keeps a token in the phone's secure store.
  *
  * Format `ttm_<id>_<secret>` (plans/31's key format with its own prefix): `id` 10 chars [0-9a-z], `secret` base64url of
  * 32 random bytes. Only SHA-256 of the whole token is kept (SQLite `mobile_tokens` in the backend's file), compared in
  * constant time. A token carries the role its sign-in gave (admin or web) and its user; a Roblox user's token is
- * re-checked on every request (Auth.principal: an owner for admin, a viewer or owner for web) and revoked when the user
- * no longer holds it. A token made with the admin token dies when the admin token changes; one made by an owner on a
- * trusted (blessed) browser dies when that browser is revoked. Lifetime TYPETORCH_MOBILE_TOKEN_DAYS (30 to 90, default
+ * re-checked on every request (Auth.principal) and revoked when the user no longer holds anything; a token made by
+ * pasting an API key (`user_kind` key, `key_id`) has that key's roles and dies when the key is revoked. Tokens made with
+ * the admin token before API keys (`user_kind` token) become tokens of the key saved from that token, once, at start
+ * (`adoptAdminTokenRows`); the old columns stay for a rollback. Lifetime TYPETORCH_MOBILE_TOKEN_DAYS (30 to 90, default
  * 60); `last_used_at` is written at most once a minute. Refreshing (POST /v1/auth/mobile/refresh) claims the token before
  * anything else runs (a parallel refresh gets 409), keeps the sign-in's time and its family (every token one sign-in led
  * to), and stops TYPETORCH_MOBILE_TOKEN_MAX_DAYS (default 180) after the sign-in: no token of a family outlives that. A
@@ -41,17 +42,18 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS mobile_tokens (
 	id TEXT PRIMARY KEY, hash TEXT NOT NULL, user_kind TEXT NOT NULL, user_id INTEGER, user_name TEXT, login TEXT, role TEXT NOT NULL,
 	device_name TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, last_used_at INTEGER, revoked_at INTEGER,
-	revoke_reason TEXT, admin_token_hash TEXT, blessed_device TEXT, signed_in_at INTEGER, family TEXT);
+	revoke_reason TEXT, admin_token_hash TEXT, blessed_device TEXT, signed_in_at INTEGER, family TEXT, key_id TEXT);
 CREATE INDEX IF NOT EXISTS mobile_tokens_user ON mobile_tokens (user_kind, user_id);
 `;
 /** Columns added after the first release (a table made before them gets them; old rows read signed_in_at = created_at, family = id). */
 const ADDED_COLUMNS: [string, string][] = [
 	["signed_in_at", "INTEGER"],
 	["family", "TEXT"],
+	["key_id", "TEXT"],
 ];
 
-/** Who a mobile app token belongs to: the admin token or a Roblox user (a named API key never makes one). */
-export type MobileUser = Exclude<SessionUser, { kind: "key" }>;
+/** Who a mobile app token belongs to: a Roblox user, or the API key pasted into the app. */
+export type MobileUser = SessionUser;
 
 /** One token as the server keeps it (no secret; `hash` never leaves this module's callers). */
 export interface MobileTokenRecord {
@@ -65,10 +67,6 @@ export interface MobileTokenRecord {
 	lastUsed: number | null;
 	revoked: number | null;
 	revokeReason: string | null;
-	/** Sessions.hashToken of the admin token it was made with (user kind "token" only). */
-	adminTokenHash: string | null;
-	/** The trusted browser an owner's admin token came through (typetorch.dev login): revoking it revokes the token. */
-	blessedDevice: string | null;
 	/** When the sign-in this token comes from happened (kept across refreshes), unix ms. */
 	signedIn: number;
 	/** The id of the sign-in's first token: every token its refreshes made shares it. */
@@ -79,7 +77,7 @@ export interface MobileTokenRecord {
 export interface MobileTokenView {
 	id: string;
 	device: string;
-	user: { kind: "token" } | { kind: "roblox"; userId: number; name: string; login?: "typetorch.dev" };
+	user: { kind: "key"; id: string; name: string } | { kind: "roblox"; userId: number; name: string; login?: "typetorch.dev" };
 	role: AccessRole;
 	createdAt: string;
 	expiresAt: string;
@@ -118,6 +116,7 @@ interface Row {
 	blessed_device: string | null;
 	signed_in_at: number | null;
 	family: string | null;
+	key_id: string | null;
 }
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -137,10 +136,11 @@ export function deviceName(raw: unknown): string {
 }
 
 function toRecord(r: Row): MobileTokenRecord {
+	// A row with no key id (an admin-token row that was never adopted) belongs to no key: it is refused on use.
 	const user: MobileUser =
 		r.user_kind === "roblox" && r.user_id !== null
 			? { kind: "roblox", userId: Number(r.user_id), name: r.user_name ?? `Roblox user ${r.user_id}`, ...(r.login === "typetorch.dev" ? { login: "typetorch.dev" as const } : {}) }
-			: { kind: "token" };
+			: { kind: "key", id: r.key_id ?? "", name: r.user_name ?? "admin token" };
 	return {
 		id: r.id,
 		hash: r.hash,
@@ -152,8 +152,6 @@ function toRecord(r: Row): MobileTokenRecord {
 		lastUsed: r.last_used_at === null ? null : Number(r.last_used_at),
 		revoked: r.revoked_at === null ? null : Number(r.revoked_at),
 		revokeReason: r.revoke_reason,
-		adminTokenHash: r.admin_token_hash,
-		blessedDevice: r.blessed_device,
 		signedIn: r.signed_in_at === null || r.signed_in_at === undefined ? Number(r.created_at) : Number(r.signed_in_at),
 		family: r.family ?? r.id,
 	};
@@ -165,7 +163,7 @@ export function viewOf(t: MobileTokenRecord, currentId?: string): MobileTokenVie
 	return {
 		id: t.id,
 		device: t.device,
-		user: u.kind === "roblox" ? { kind: "roblox", userId: u.userId, name: u.name, ...(u.login ? { login: u.login } : {}) } : { kind: "token" },
+		user: u.kind === "roblox" ? { kind: "roblox", userId: u.userId, name: u.name, ...(u.login ? { login: u.login } : {}) } : { kind: "key", id: u.id, name: u.name },
 		role: t.role,
 		createdAt: new Date(t.created).toISOString(),
 		expiresAt: new Date(t.expires).toISOString(),
@@ -176,11 +174,10 @@ export function viewOf(t: MobileTokenRecord, currentId?: string): MobileTokenVie
 	};
 }
 
-/** The same user (the admin token counts as one user; a named API key owns no mobile app token). */
+/** The same user (an API key counts as one user). */
 export function sameUser(a: SessionUser, b: SessionUser): boolean {
-	if (a.kind === "key" || b.kind === "key") return false;
-	if (a.kind === "token" || b.kind === "token") return a.kind === b.kind;
-	return a.userId === b.userId;
+	if (a.kind === "key") return b.kind === "key" && a.id === b.id;
+	return b.kind === "roblox" && a.userId === b.userId;
 }
 
 export interface MobileTokensOptions {
@@ -215,8 +212,6 @@ export interface MintInput {
 	user: MobileUser;
 	role: AccessRole;
 	device: string;
-	adminTokenHash?: string;
-	blessedDevice?: string;
 }
 
 export class MobileTokens {
@@ -262,6 +257,23 @@ export class MobileTokens {
 		const dead = await db.all<Row>("SELECT * FROM (SELECT * FROM mobile_tokens WHERE revoked_at IS NOT NULL OR expires_at <= ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at", [store.clock(), DEAD_MAX]);
 		for (const row of dead) store.bury(toRecord(row), row.revoked_at !== null ? (row.revoke_reason ?? "revoked") : "expired", row.revoked_at !== null ? Number(row.revoked_at) : Number(row.expires_at), false);
 		return store;
+	}
+
+	/**
+	 * Once per start: the live tokens made with the admin token before API keys (`user_kind` token) become tokens of the key
+	 * saved from that token (`adminTokenHash` = Sessions.hashToken of the current TYPETORCH_ADMIN_TOKEN, `key` its key).
+	 * Tokens made with another admin token, or with none set now, are revoked ("the admin token changed"), as before.
+	 * `admin_token_hash` stays, so an older build after a rollback still checks them its way. Returns how many of each.
+	 */
+	async adoptAdminTokenRows(adminTokenHash: string | undefined, key: { id: string; name: string } | undefined): Promise<{ adopted: number; revoked: number }> {
+		const now = this.clock();
+		let adopted = 0;
+		if (adminTokenHash && key) {
+			adopted = (await this.db.run("UPDATE mobile_tokens SET user_kind = 'key', key_id = ?, user_name = ? WHERE user_kind = 'token' AND admin_token_hash = ? AND revoked_at IS NULL", [key.id, key.name, adminTokenHash])).changes;
+		}
+		const revoked = (await this.db.run("UPDATE mobile_tokens SET revoked_at = ?, revoke_reason = ? WHERE user_kind = 'token' AND revoked_at IS NULL", [now, "the admin token changed"])).changes;
+		if (adopted || revoked) await this.reload();
+		return { adopted, revoked };
 	}
 
 	/**
@@ -327,7 +339,7 @@ export class MobileTokens {
 		const record: MobileTokenRecord = {
 			id,
 			hash: sha256(token),
-			user: u.kind === "roblox" ? { kind: "roblox", userId: u.userId, name: u.name.slice(0, 64), ...(u.login ? { login: u.login } : {}) } : { kind: "token" },
+			user: u.kind === "roblox" ? { kind: "roblox", userId: u.userId, name: u.name.slice(0, 64), ...(u.login ? { login: u.login } : {}) } : { kind: "key", id: u.id, name: u.name.slice(0, 64) },
 			role: input.role,
 			device: deviceName(input.device),
 			created: now,
@@ -335,28 +347,25 @@ export class MobileTokens {
 			lastUsed: null,
 			revoked: null,
 			revokeReason: null,
-			adminTokenHash: u.kind === "token" ? (input.adminTokenHash ?? null) : null,
-			blessedDevice: input.blessedDevice ?? null,
 			signedIn: chain?.signedIn ?? now,
 			family: chain?.family ?? id,
 		};
 		await this.db.run(
-			"INSERT INTO mobile_tokens (id, hash, user_kind, user_id, user_name, login, role, device_name, created_at, expires_at, last_used_at, revoked_at, revoke_reason, admin_token_hash, blessed_device, signed_in_at, family) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)",
+			"INSERT INTO mobile_tokens (id, hash, user_kind, user_id, user_name, login, role, device_name, created_at, expires_at, last_used_at, revoked_at, revoke_reason, admin_token_hash, blessed_device, signed_in_at, family, key_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?)",
 			[
 				id,
 				record.hash,
 				record.user.kind,
 				record.user.kind === "roblox" ? record.user.userId : null,
-				record.user.kind === "roblox" ? record.user.name : null,
+				record.user.name,
 				record.user.kind === "roblox" ? (record.user.login ?? "roblox") : null,
 				record.role,
 				record.device,
 				record.created,
 				record.expires,
-				record.adminTokenHash,
-				record.blessedDevice,
 				record.signedIn,
 				record.family,
+				record.user.kind === "key" ? record.user.id : null,
 			],
 		);
 		if (generation !== this.generation) {
@@ -410,7 +419,7 @@ export class MobileTokens {
 			try {
 				const u = parent.user;
 				made = await this.mint(
-					{ user: u, role: parent.role, device: parent.device, ...(parent.adminTokenHash ? { adminTokenHash: parent.adminTokenHash } : {}), ...(parent.blessedDevice ? { blessedDevice: parent.blessedDevice } : {}) },
+					{ user: u, role: parent.role, device: parent.device },
 					id,
 					{ signedIn: parent.signedIn, family: parent.family, expires, generation },
 				);
@@ -446,10 +455,10 @@ export class MobileTokens {
 	}
 
 	/**
-	 * The live record behind a presented token, or undefined: unknown, wrong secret, revoked, expired, or made with an
-	 * admin token that is no longer the current one. Marks it used (written at most once a minute).
+	 * The live record behind a presented token, or undefined: unknown, wrong secret, revoked, expired. Marks it used
+	 * (written at most once a minute). Whether its user or key still holds anything is Auth's check.
 	 */
-	resolve(token: string, currentAdminTokenHash: string): MobileTokenRecord | undefined {
+	resolve(token: string): MobileTokenRecord | undefined {
 		if (token.length > 80) return undefined;
 		const m = MOBILE_TOKEN_PATTERN.exec(token);
 		if (!m) return undefined;
@@ -462,10 +471,6 @@ export class MobileTokens {
 		if (now >= record.expires) {
 			this.active.delete(record.id);
 			this.bury(record, "expired", record.expires);
-			return undefined;
-		}
-		if (record.user.kind === "token" && record.adminTokenHash !== currentAdminTokenHash) {
-			void this.revoke(record.id, "the admin token changed");
 			return undefined;
 		}
 		if (record.lastUsed === null || now - record.lastUsed >= TOUCH_MS) {
@@ -602,9 +607,10 @@ export class MobileTokens {
 			params.push(this.clock());
 		}
 		if (o.owner) {
-			if (o.owner.kind === "key") return [];
-			if (o.owner.kind === "token") where.push("user_kind = 'token'");
-			else {
+			if (o.owner.kind === "key") {
+				where.push("user_kind = 'key' AND key_id = ?");
+				params.push(o.owner.id);
+			} else {
 				where.push("user_kind = 'roblox' AND user_id = ?");
 				params.push(o.owner.userId);
 			}

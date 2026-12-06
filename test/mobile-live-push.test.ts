@@ -219,7 +219,7 @@ describe("mobile live and push through the app", () => {
 		expect((await live(undefined)).status).toBe(401);
 		// The admin token and an explorer session are not a mobile app token.
 		expect((await live(ADMIN)).status).toBe(401);
-		const cookie = `tt_session=${h.app.sessions.create({ kind: "token" }, "admin")}`;
+		const cookie = `tt_session=${h.app.sessions.create({ kind: "roblox", userId: 1, name: "Owner" }, "admin")}`;
 		expect((await h.call("/v1/mobile/live", { headers: { cookie }, ip: ip() })).status).toBe(401);
 		const { token, id } = await mint();
 		for (const q of ["?minutes=0", "?minutes=361", "?minutes=abc", "?minutes=30&x=1"]) expect((await live(token, q)).status).toBe(400);

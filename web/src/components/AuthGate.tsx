@@ -1,21 +1,16 @@
-/**
- * Asks the backend who is signed in; shows the login page when nobody is, the app when somebody is. While the session is
- * an owner's read-only one on an untrusted browser, it asks again whenever the page comes back into view (focus or
- * visibility), so trusting the browser elsewhere (the CLI's link in another tab) shows here without a reload.
- */
+/** Asks the backend who is signed in; shows the login page when nobody is, the app when somebody is. */
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { ErrorState, LoadingBlock } from "@/components/common";
 import { LoginPage, takeLoginError } from "@/components/LoginPage";
 import { api, ApiError } from "@/lib/api";
-import { AuthProvider, BlessedProvider, can, loginOptionsOf, takeBlessed } from "@/lib/auth";
+import { AuthProvider, can, loginOptionsOf } from "@/lib/auth";
 
 export const AUTH_KEY = ["auth"] as const;
 
 export function AuthGate({ children }: { children: ReactNode }) {
 	const client = useQueryClient();
 	const [loginError] = useState(takeLoginError);
-	const [blessed] = useState(takeBlessed);
 	const check = useQuery({
 		queryKey: AUTH_KEY,
 		queryFn: ({ signal }) => api.authCheck(signal),
@@ -23,19 +18,6 @@ export function AuthGate({ children }: { children: ReactNode }) {
 		staleTime: 60_000,
 		refetchOnWindowFocus: true,
 	});
-	const untrusted = check.data?.untrustedOwner === true;
-	useEffect(() => {
-		if (!untrusted) return;
-		const recheck = () => {
-			if (document.visibilityState === "visible") void client.refetchQueries({ queryKey: AUTH_KEY }, { cancelRefetch: false });
-		};
-		window.addEventListener("focus", recheck);
-		document.addEventListener("visibilitychange", recheck);
-		return () => {
-			window.removeEventListener("focus", recheck);
-			document.removeEventListener("visibilitychange", recheck);
-		};
-	}, [untrusted, client]);
 	if (check.isPending)
 		return (
 			<div className="mx-auto max-w-sm p-8">
@@ -62,8 +44,6 @@ export function AuthGate({ children }: { children: ReactNode }) {
 			</div>
 		);
 	return (
-		<AuthProvider value={check.data}>
-			<BlessedProvider value={blessed}>{children}</BlessedProvider>
-		</AuthProvider>
+<AuthProvider value={check.data}>{children}</AuthProvider>
 	);
 }

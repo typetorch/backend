@@ -121,10 +121,11 @@ describe("the export API's door", () => {
 	});
 	afterAll(() => h.close());
 
-	test("admin token as a Bearer only: the game key, the web role, a browser session and anonymous callers are refused", async () => {
+	test("an admin API key as a Bearer only: the game key, the web role, a browser session and anonymous callers are refused", async () => {
 		const routes = ["/v1/admin/export/manifest", "/v1/admin/export/erased", "/v1/admin/export/fleet?table=deploys", "/v1/admin/export/rows?table=events&day=2026-10-09", "/v1/admin/export/hash?table=events&day=2026-10-09"];
 		const web = { cookie: `tt_session=${h.app.sessions.create({ kind: "roblox", userId: 4004, name: "Viewer" }, "web")}` };
-		const owner = { cookie: `tt_session=${h.app.sessions.create({ kind: "token" }, "admin")}` };
+		const login = await h.call("/v1/auth/login", { method: "POST", headers: { "content-type": "application/json", ...XT }, body: JSON.stringify({ token: ADMIN }) });
+		const owner = { cookie: String(login.headers.get("set-cookie")).split(";")[0] as string };
 		for (const route of routes) {
 			expect((await h.call(route, { headers: bearer(ADMIN) })).status).toBe(200);
 			expect((await h.call(route, { headers: bearer(API) })).status).toBe(401);
@@ -139,15 +140,18 @@ describe("the export API's door", () => {
 		expect((await h.call("/v1/admin/migrate", { method: "POST", ...json({ action: "pause" }), headers: { ...web, ...XT, "content-type": "application/json" } })).status).toBe(403);
 	});
 
-	test("a named API key, even an admin one, can't export or run the migration (the env admin token only)", async () => {
-		const made = await asJson(await h.call("/v1/admin/keys", { method: "POST", headers: { ...bearer(ADMIN), "content-type": "application/json" }, body: JSON.stringify({ name: "ops-admin", role: "admin" }) }));
+	test("data:manage decides: a named admin key exports and runs the migration; an analyst key can't", async () => {
+		const made = await asJson(await h.call("/v1/admin/keys", { method: "POST", headers: { ...bearer(ADMIN), "content-type": "application/json" }, body: JSON.stringify({ name: "ops-admin", roles: ["admin"] }) }));
 		const key = String(made.key);
 		expect(key.startsWith("ttk_")).toBe(true);
+		const analyst = String((await asJson(await h.call("/v1/admin/keys", { method: "POST", headers: { ...bearer(ADMIN), "content-type": "application/json" }, body: JSON.stringify({ name: "ops-analyst", roles: ["analyst"] }) }))).key);
 		for (const route of ["/v1/admin/export/manifest", "/v1/admin/export/erased", "/v1/admin/export/rows?table=events&day=2026-10-09"]) {
-			expect((await h.call(route, { headers: bearer(key) })).status).toBe(403);
+			expect((await h.call(route, { headers: bearer(key) })).status).toBe(200);
+			expect((await h.call(route, { headers: bearer(analyst) })).status).toBe(403);
 		}
 		expect((await h.call("/v1/admin/migrate", { headers: bearer(key) })).status).toBe(200);
-		expect((await h.call("/v1/admin/migrate", { method: "POST", headers: { ...bearer(key), "content-type": "application/json" }, body: JSON.stringify({ action: "pause" }) })).status).toBe(403);
+		expect((await h.call("/v1/admin/migrate", { method: "POST", headers: { ...bearer(key), "content-type": "application/json" }, body: JSON.stringify({ action: "pause" }) })).status).not.toBe(403);
+		expect((await h.call("/v1/admin/migrate", { headers: bearer(analyst) })).status).toBe(403);
 	});
 
 	test("the manifest's shape on an empty server; bad parameters are 400; unknown routes 404", async () => {

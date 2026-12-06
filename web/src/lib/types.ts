@@ -2362,8 +2362,11 @@ export interface DiskStatus {
 
 // Sign-in (GET /v1/auth/check) -----------------------------------------------------------------------------------------
 
-/** Who is signed in: the admin token, a Roblox user, or a pasted key (plans/38). */
-export type AuthUser = { kind: "token" } | { kind: "roblox"; userId: number; name: string; displayName?: string; avatar?: string; login?: "typetorch.dev" } | { kind: "key"; id: string; name: string };
+/**
+ * Who is signed in: a Roblox user or an API key (plans/38). The env admin token is saved as the API key "admin (from env)",
+ * so signing in with it gives a key user too.
+ */
+export type AuthUser = { kind: "roblox"; userId: number; name: string; displayName?: string; avatar?: string; login?: "typetorch.dev" } | { kind: "key"; id: string; name: string };
 
 /** "admin" holds every permission; "web" reads (and maybe more, see permissions); "game" is the fleet key (no explorer). */
 export type AuthRole = "admin" | "web" | "game" | "lookup";
@@ -2398,14 +2401,11 @@ export interface AuthInfo {
 	version?: string;
 	/** The TypeTorch Dashboard (the typetorch.dev broker's origin), while Sign in with typetorch.dev is on. */
 	dashboard?: string;
-	/** An owner signed in with typetorch.dev on a browser that was never trusted: read-only until it is (never for viewers). */
-	untrustedOwner?: boolean;
-	/** With untrustedOwner: whether the admin token can trust this browser here (POST /auth/device); else the CLI's bless. */
-	trustWithToken?: boolean;
 }
 
 /** Which logins the backend offers (the body of a 401 from the auth check). */
 export interface LoginOptions {
+	/** API key login (runtime setting `tokenLogin`, env TYPETORCH_TOKEN_LOGIN). */
 	token: boolean;
 	roblox: boolean;
 	/** Sign in with typetorch.dev (on unless the backend sets TYPETORCH_CENTRAL_LOGIN=off). */
@@ -2414,22 +2414,11 @@ export interface LoginOptions {
 	dashboard?: string;
 }
 
-/** A browser blessed for full admin through typetorch.dev (GET /v1/admin/devices). */
-export interface BlessedDevice {
-	id: string;
-	created: string;
-	used: string;
-	via: "admin token" | "signing key";
-	agent?: string;
-	/** This browser. */
-	current?: boolean;
-}
-
 /** A mobile app token (GET /v1/auth/mobile/tokens): who, which role, which device; never the token itself. */
 export interface MobileTokenView {
 	id: string;
 	device: string;
-	user: { kind: "token" } | { kind: "roblox"; userId: number; name: string; login?: "typetorch.dev" };
+	user: { kind: "key"; id: string; name: string } | { kind: "roblox"; userId: number; name: string; login?: "typetorch.dev" };
 	role: "admin" | "web";
 	createdAt: string;
 	expiresAt: string;
@@ -2450,9 +2439,6 @@ export interface CentralLoginInfo {
 	on: boolean;
 	issuer?: string;
 	fingerprint?: string;
-	/** TYPETORCH_CENTRAL_LOGIN_UNBLESSED: viewer (the default: read-only), admin (no trusted browser needed) or refuse; web from an older backend = viewer. */
-	unblessed?: "admin" | "viewer" | "web" | "refuse";
-	blessKeys?: number;
 }
 
 // Error logs (GET /v1/errors) ------------------------------------------------------------------------------------------
@@ -2725,7 +2711,7 @@ export interface SettingsView {
 	robloxSignIn: boolean;
 	/** Sign in with typetorch.dev (missing on backends before it). */
 	centralLogin?: CentralLoginInfo;
-	/** On a save: the keys that changed, and browser token sessions ended (token login turned off). */
+	/** On a save: the keys that changed, and browser sessions made with an API key that ended (API key login turned off). */
 	changed?: string[];
 	sessionsEnded?: number;
 }
@@ -3014,8 +3000,12 @@ export interface MigrateStartInput {
 export interface AuditEntry {
 	id: number;
 	at: string;
-	/** "admin token", "roblox user <id> (<name>)", "typetorch.dev user <id> (<name>)", "api key", "anonymous", "server (scheduled)". */
+	/**
+	 * "key <name> (<id>)" (e.g. "key admin (from env) (<id>)"), "roblox user <id> (<name>)", "typetorch.dev user <id> (<name>)",
+	 * "anonymous", "server (scheduled)"; old entries may say "admin token".
+	 */
 	actor: string;
+	/** "token": old entries only (the admin token before it became an API key). */
 	actorKind: "token" | "roblox" | "typetorch.dev" | "api-key" | "roblox-webhook" | "anonymous" | "system";
 	userId: number | null;
 	role: "admin" | "web" | "game" | "none";
@@ -3134,7 +3124,10 @@ export interface ExplainResult {
 
 // Access: API keys, roles, users (plans/38) ---------------------------------------------------------------------------
 
-/** A key (GET /v1/admin/keys): never its secret or hash. Built-in keys are the environment's tokens. */
+/**
+ * A key (GET /v1/admin/keys): never its secret or hash. Keys saved from the environment's tokens ("admin (from env)", ...)
+ * are listed like any other, carry `origin`, and are revocable (revoking locks that env value out).
+ */
 export interface AccessKey {
 	id: string;
 	name: string;
@@ -3147,8 +3140,11 @@ export interface AccessKey {
 	expiresAt: string | null;
 	lastUsedAt: string | null;
 	revokedAt: string | null;
+	/** Always false now (env keys are ordinary keys with `origin`); kept for older backends. */
 	builtIn: boolean;
-	/** A built-in key: what it is, in plain words. */
+	/** Set on a key saved from an environment token. */
+	origin?: "env:admin" | "env:fleet" | "env:fleet-previous" | "env:lookup";
+	/** What the key is, in plain words (env keys). */
 	about?: string;
 }
 

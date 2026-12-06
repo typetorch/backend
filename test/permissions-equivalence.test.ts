@@ -1,7 +1,8 @@
 /**
  * Equivalence (plans/38 test 2): every route in the OpenAPI spec × every legacy principal gives the same allow / deny as
  * the code before the permissions refactor, recorded in test/fixtures/permissions-matrix.json by the same driver
- * (test/permissions-matrix.ts). Intentional differences are the rules in `changed` below, each with its reason.
+ * (test/permissions-matrix.ts). Intentional differences are the rules in `changed` below, each with its reason; since
+ * 2026-12-06 (keys only) the env tokens are API key records, so "env-*" and "session-token" are those keys.
  *
  * Record again (only when a route is added, with its new cells checked by hand): TT_RECORD_MATRIX=1 bun test permissions-equivalence
  */
@@ -28,6 +29,9 @@ const NAMED_KEYS: PrincipalName[] = ["key-game", "key-lookup", "key-support", "k
 function changed(key: string, p: PrincipalName, row: Matrix[string]): Klass | undefined {
 	const roles = rolesOf(key);
 	const was = (q: PrincipalName) => (row[q] ? classOf(row[q] as Cell) : undefined);
+	// 0. (Keys only, 2026-12-06; before rule 1, which would copy key-admin's old refusal.) The mobile mint takes any
+	//    active API key whose roles read the explorer.
+	if (key === "POST /v1/auth/mobile/token" && (p === "key-admin" || p === "key-analyst")) return "allow";
 	// 1. Open routes (docs, sign-in pages) no longer refuse a named key before the handler: every named key gets what an
 	//    admin named key got (it passed that check), e.g. the docs, and the mint's own "a named key can't sign in".
 	if (roles.includes("open") && NAMED_KEYS.includes(p) && was(p) === "deny") return was("key-admin");
@@ -36,11 +40,18 @@ function changed(key: string, p: PrincipalName, row: Matrix[string]): Klass | un
 	// 3. POST /v1/fleet/streams (a game route) now takes a fleet named key, as it takes the env fleet key (plans/31's scope
 	//    list missed it).
 	if (key === "POST /v1/fleet/streams" && p === "key-game") return "allow";
-	// 4. PUT /v1/access/keys takes the env admin token only: the gate says so before the handler's "Sign in with
-	//    typetorch.dev is off" 404 (the recording ran with it off, so the old code never reached its own check).
-	if (key === "PUT /v1/access/keys" && p !== "env-admin") return "deny";
+	// 4. Keys only (2026-12-06): browser blessing is gone; its routes answer 410 blessing_removed to everyone (checked
+	//    on its own below, a 410 counts as "allow" here: the gate let it through).
+	if (REMOVED.has(key)) return "allow";
+	// 5. The admin-token-only routes are plain permissions now: the export API and the migration take data:manage from
+	//    a Bearer API key (an admin named key passes); the owner sync (ignored now) takes access:manage.
+	if ((key.startsWith("GET /v1/admin/export/") || key === "POST /v1/admin/export/hash" || key === "POST /v1/admin/migrate") && p === "key-admin") return "allow";
+	if (key === "PUT /v1/access" && ["key-admin", "session-owner", "session-token", "mobile-owner", "mobile-token"].includes(p)) return "allow";
 	return undefined;
 }
+
+/** The blessing routes removed on 2026-12-06: 410 for every caller. */
+const REMOVED = new Set(["POST /auth/device", "GET /auth/bless/challenge", "GET /auth/bless", "GET /v1/access/keys", "PUT /v1/access/keys", "GET /v1/admin/devices", "DELETE /v1/admin/devices/{id}"]);
 
 /**
  * Routes added with roles (plans/38), not in the recording: each must answer every legacy principal like an old route
@@ -60,8 +71,13 @@ const NEW_ROUTES: Record<string, string> = {
 	"GET /v1/admin/permissions": "GET /v1/admin/keys",
 };
 
-/** Refusals whose status changes on purpose: a named key on a mobile-app route hears "a mobile app token is required" (401). */
+/**
+ * Refusals whose status changes on purpose: a named key on a mobile-app route hears "a mobile app token is required"
+ * (401); an env key that doesn't read (fleet, lookup) is now a known API key on the mobile mint, refused with 403 and
+ * the permission it lacks (the app shows that message).
+ */
 function statusChangeOk(key: string, p: PrincipalName, before: Cell, after: Cell): boolean {
+	if (key === "POST /v1/auth/mobile/token" && ["env-api", "env-api-previous", "env-lookup"].includes(p)) return before.status === 401 && after.status === 403;
 	return NAMED_KEYS.includes(p) && rolesOf(key).includes("mobile") && before.status === 403 && after.status === 401;
 }
 
@@ -117,6 +133,15 @@ describe("permissions equivalence", () => {
 				const want = changed(like, p, old) ?? classOf(old[p] as Cell);
 				if (classOf(now[p] as Cell) !== want) diffs.push(`${key} as ${p}: ${now[p]?.status} ${now[p]?.error ?? ""}, but ${like} ${want}s`);
 			}
+		}
+		// The removed blessing routes: 410 blessing_removed to every principal.
+		for (const key of REMOVED) {
+			const now = run.matrix[key];
+			if (!now) {
+				diffs.push(`${key}: not called`);
+				continue;
+			}
+			for (const p of PRINCIPALS) if (now[p] && (now[p]?.status !== 410 || now[p]?.error !== "blessing_removed")) diffs.push(`${key} as ${p}: ${now[p]?.status} ${now[p]?.error ?? ""}, want 410 blessing_removed`);
 		}
 		expect(diffs).toEqual([]);
 		// The listed differences stay few (a rule that suddenly matches much more is a mistake).

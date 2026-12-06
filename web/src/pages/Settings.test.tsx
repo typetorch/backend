@@ -20,7 +20,7 @@ const settings: RuntimeSetting[] = [
 	{ key: "alertWebhookFormat", env: "TYPETORCH_ALERT_WEBHOOK_FORMAT", group: "alerts", kind: "choice", label: "Webhook format", help: "auto picks from the URL.", source: "default", options: ["auto", "discord", "slack", "json"], value: "auto", fallback: "auto", fallbackSource: "default" },
 	{ key: "alertWebhookLevels", env: "TYPETORCH_ALERT_WEBHOOK_LEVELS", group: "alerts", kind: "levels", label: "Alert levels sent", help: "Which levels.", source: "default", options: ["critical", "warning", "info"], value: ["critical"], fallback: ["critical"], fallbackSource: "default" },
 	{ key: "adminAllowIps", env: "TYPETORCH_ADMIN_ALLOW_IPS", group: "access", kind: "ips", label: "Admin allow list", help: "Empty = any address.", source: "env", maxEntries: 64, value: ["203.0.113.7"], fallback: ["203.0.113.7"], fallbackSource: "env" },
-	{ key: "tokenLogin", env: "TYPETORCH_TOKEN_LOGIN", group: "access", kind: "switch", label: "Admin token login", help: "The paste-the-token login.", source: "default", value: true, fallback: true, fallbackSource: "default" },
+	{ key: "tokenLogin", env: "TYPETORCH_TOKEN_LOGIN", group: "access", kind: "switch", label: "API key login", help: "Sign in with a pasted API key.", source: "default", value: true, fallback: true, fallbackSource: "default" },
 	{ key: "ipPerMinute", env: "TYPETORCH_IP_PER_MINUTE", group: "limits", kind: "number", label: "Ingest per address", help: "Per address.", source: "dashboard", min: 100, max: 1_000_000, unit: "requests / min", value: 8000, fallback: 6000, fallbackSource: "default" },
 	{ key: "jobPerMinute", env: "TYPETORCH_JOB_PER_MINUTE", group: "limits", kind: "number", label: "Ingest per server", help: "Per JobId.", source: "env", min: 10, max: 100_000, unit: "requests / min", value: 90, fallback: 90, fallbackSource: "env" },
 	{ key: "keepDays", env: "TYPETORCH_KEEP_DAYS", group: "retention", kind: "number", label: "Analytics history", help: "Days kept.", source: "default", min: 7, max: 36_500, zero: "forever", unit: "days", value: 400, fallback: 400, fallbackSource: "default" },
@@ -143,7 +143,7 @@ describe("Settings page", () => {
 		expect((within(row("adminAllowIps")).getByLabelText("Admin allow list") as HTMLTextAreaElement).value).toContain("198.51.100.2");
 	});
 
-	it("the token login can only be turned off from a Roblox session", async () => {
+	it("API key login can only be turned off from a Roblox session", async () => {
 		mount();
 		const off = within(await findRow("tokenLogin")).getByRole("radio", { name: "Off" }) as HTMLButtonElement;
 		expect(off.disabled).toBe(true);
@@ -159,7 +159,7 @@ describe("Settings page", () => {
 		fireEvent.click(within(row("alertWebhookFormat")).getByRole("radio", { name: "slack" }));
 		fireEvent.click(saveButton());
 		await waitFor(() => expect(save).toHaveBeenCalledWith({ tokenLogin: false, alertWebhookLevels: ["critical", "warning"], alertWebhookFormat: "slack" }));
-		expect(await screen.findByText(/2 browser sessions made with the admin token signed out/)).toBeTruthy();
+		expect(await screen.findByText(/2 browser sessions made with an API key signed out/)).toBeTruthy();
 	});
 
 	it("sends a test alert through the saved webhook and says how it went", async () => {

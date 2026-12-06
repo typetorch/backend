@@ -1,6 +1,6 @@
 /**
  * The login page: Sign in with Roblox (the backend's users, whatever their roles) first, Sign in with typetorch.dev when the backend
- * turns it on, the admin token last (hidden when the backend turns it off).
+ * turns it on, an API key last (hidden when the backend turns API key login off).
  */
 import { Globe, KeyRound, LayoutDashboard, LogIn } from "lucide-react";
 import { useState, type FormEvent } from "react";
@@ -30,8 +30,9 @@ export function takeLoginError(): string | null {
 function tokenError(error: unknown): string {
 	if (error instanceof ApiError) {
 		if (error.status === 429) return "Too many wrong tries. Wait a few minutes and try again.";
-		if (error.status === 401) return "That is not the admin token.";
-		if (error.status === 404) return "This backend does not take the admin token here.";
+		if (error.status === 401) return "That is not an active API key.";
+		if (error.status === 403) return error.message;
+		if (error.status === 404) return "This backend does not take API keys here.";
 		return error.message;
 	}
 	return error instanceof Error ? error.message : String(error);
@@ -99,13 +100,13 @@ export function LoginPage({ options, initialError, onSignedIn }: { options: Logi
 					{(options.roblox || options.typetorch) && options.token ? <div className="text-center text-xs text-muted-foreground">or</div> : null}
 					{options.token ? (
 						<form className="space-y-2" onSubmit={submit}>
-							<Label htmlFor="admin-token" className="text-xs text-muted-foreground">
-								Admin token
+							<Label htmlFor="api-key" className="text-xs text-muted-foreground">
+								API key
 							</Label>
-							<Input id="admin-token" type="password" autoComplete="off" spellCheck={false} placeholder="paste the admin token" value={token} onChange={(e) => setToken(e.target.value)} />
+							<Input id="api-key" type="password" autoComplete="off" spellCheck={false} placeholder="paste an API key" value={token} onChange={(e) => setToken(e.target.value)} />
 							<Button type="submit" variant={options.roblox || options.typetorch ? "outline" : "default"} className="w-full" disabled={busy || !token.trim()}>
 								<KeyRound />
-								{busy ? "Checking" : "Sign in with the token"}
+								{busy ? "Checking" : "Sign in with the API key"}
 							</Button>
 						</form>
 					) : null}

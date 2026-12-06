@@ -165,7 +165,7 @@ describe("handover (DuckDB held by another process)", () => {
 		expect(app.state).toBe("handover");
 		expect(app.warehouse).toBeUndefined();
 		expect(logs.filter((l) => l.startsWith("handover:"))).toHaveLength(1);
-		expect(logs[0]).toMatch(/lock\.duckdb is held by another process/);
+		expect(logs.find((l) => !l.startsWith("access:"))).toMatch(/lock\.duckdb is held by another process/);
 
 		// The container health check: the plain answer, no state for anyone without the admin token.
 		const plain = await call("/healthz");
@@ -242,7 +242,7 @@ describe("handover (DuckDB held by another process)", () => {
 		const holder = await hold(dir, true);
 		const { app, logs } = await start(dir);
 		expect(app.state).toBe("handover");
-		expect(logs[0]).toMatch(/live\.duckdb is held by another process/);
+		expect(logs.find((l) => !l.startsWith("access:"))).toMatch(/live\.duckdb is held by another process/);
 		await holder.release();
 		await until(() => app.state === "ready", 5000, "the handover ends");
 	}, 30_000);

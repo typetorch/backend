@@ -3,8 +3,8 @@
  *
  * There are users, roles, permissions and API keys. A permission is `area:action`, from the fixed list below (each with
  * the line the explorer shows). A role is a set of permissions: the built-in ones always exist (admin and fleet never
- * change; the others may be edited), custom roles live in the fleet SQLite file (server/roles.ts). API keys (`ttk_` and
- * the env tokens) and users (Roblox UserIds) have roles; a caller holds the union of its roles' permissions, resolved
+ * change; the others may be edited), custom roles live in the fleet SQLite file (server/roles.ts). API keys (`ttk_` keys
+ * and the env tokens saved as keys) and users (Roblox UserIds) have roles; a caller holds the union of its roles' permissions, resolved
  * on every request.
  *
  * ROUTES maps every route of the spec (openapi.ts) to the one permission it needs; `authorize` in app.ts reads it before
@@ -44,7 +44,7 @@ export const PERMISSION_INFO: Record<Permission, string> = {
 	"queries:write": "Create, edit and delete saved queries.",
 	"fleet:debug": "Debug game servers: watch one, send it commands, open its streams and the live map, read the debug audit.",
 	"data:manage": "Manage the data: erasure, identity backfill, exports, backups, the migration, the backend's own stats, how long data is kept.",
-	"access:manage": "Manage who gets in: API keys, roles, users, trusted devices, mobile app tokens of others; the sign-in settings (token login, admin IP allow-list).",
+	"access:manage": "Manage who gets in: API keys, roles, users, mobile app tokens of others; the sign-in settings (API key login, admin IP allow-list).",
 };
 
 export function isPermission(value: unknown): value is Permission {
@@ -66,18 +66,18 @@ export interface RoleDef {
  * (roles.ts keeps the edited set).
  */
 export const BUILTIN_ROLES: readonly RoleDef[] = [
-	{ name: "admin", description: "Everything: reads, changes, and who gets in. The env admin token (TYPETORCH_ADMIN_TOKEN) has it.", permissions: PERMISSIONS, builtIn: true, editable: false },
-	{ name: "fleet", description: "Game servers: they send data and read nothing. The env fleet key (TYPETORCH_FLEET_KEY, the settings record's backend.key) has it.", permissions: ["ingest:write"], builtIn: true, editable: false },
+	{ name: "admin", description: "Everything: reads, changes, and who gets in. The key saved from TYPETORCH_ADMIN_TOKEN has it.", permissions: PERMISSIONS, builtIn: true, editable: false },
+	{ name: "fleet", description: "Game servers: they send data and read nothing. The fleet key (TYPETORCH_API_KEY, the settings record's backend.key) has it.", permissions: ["ingest:write"], builtIn: true, editable: false },
 	{ name: "viewer", description: "Read-only: sees the explorer and runs read-only SQL, changes nothing.", permissions: ["explorer:read", "analytics:sql"], builtIn: true, editable: true },
 	{ name: "analyst", description: "A viewer that may also map player ids to Roblox UserIds (scripts, LLM agents).", permissions: ["explorer:read", "analytics:sql", "identity:resolve"], builtIn: true, editable: true },
 	{ name: "support", description: "Support bots: one player's rows by UserId, and the id lookup.", permissions: ["identity:resolve", "players:read"], builtIn: true, editable: true },
-	{ name: "lookup", description: "The id lookup only (GET /v1/identity/resolve). The env lookup token (TYPETORCH_LOOKUP_TOKEN) has it.", permissions: ["identity:resolve"], builtIn: true, editable: true },
+	{ name: "lookup", description: "The id lookup only (GET /v1/identity/resolve). The key saved from TYPETORCH_LOOKUP_TOKEN has it.", permissions: ["identity:resolve"], builtIn: true, editable: true },
 ];
 export const BUILTIN_NAMES: readonly string[] = BUILTIN_ROLES.map((g) => g.name);
 export const ALL_PERMISSIONS: ReadonlySet<Permission> = new Set(PERMISSIONS);
 /**
- * The read-only set: what changes nothing. A session capped to read-only (an owner on a typetorch.dev device that was
- * never blessed) holds at most this, and a caller holding nothing beyond it is refused every change. Fixed in code, not
+ * The read-only set: what changes nothing. A session or app token capped to read-only (the mobile app through Expo Go)
+ * holds at most this, and a caller holding nothing beyond it is refused every change. Fixed in code, not
  * tied to the viewer role (which may be edited).
  */
 export const READ_ONLY_PERMISSIONS: ReadonlySet<Permission> = new Set<Permission>(["explorer:read", "analytics:sql"]);
@@ -126,13 +126,11 @@ export function can(caller: { permissions: ReadonlySet<Permission> } | undefined
 
 /**
  * Who may call a route, beyond the permission:
- *   key      - a Bearer key only (the env fleet key or a `ttk_` key, never the env admin token, which must not live in
- *              game servers): the game routes; sessions and app tokens don't send data.
- *   envAdmin - the env admin token itself as a Bearer (the CLI): its owner sync (PUT /v1/access), the signing keys, the export API.
- *   noNamedKey - not a `ttk_` key: starting a migration (the CLI with the env admin token, or a signed-in user with data:manage).
+ *   key      - a Bearer API key only (never the key saved from TYPETORCH_ADMIN_TOKEN, which must not live in game
+ *              servers): the game routes; sessions and app tokens don't send data.
  *   mobile   - a mobile app token (`ttm_`): the app's own routes.
  */
-export type Only = "key" | "envAdmin" | "noNamedKey" | "mobile";
+export type Only = "key" | "mobile";
 
 export interface RouteRule {
 	method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -163,9 +161,6 @@ export const ROUTES: readonly RouteRule[] = [
 	open("GET", "/v1/auth/roblox/callback"),
 	open("GET", "/auth/typetorch/start"),
 	open("GET", "/auth/typetorch/callback"),
-	open("POST", "/auth/device"),
-	open("GET", "/auth/bless/challenge"),
-	open("GET", "/auth/bless"),
 	open("GET", "/typetorch/challenge/{token}"),
 	open("GET", "/auth/mobile/start"),
 	open("GET", "/auth/mobile/consent"),
@@ -173,6 +168,14 @@ export const ROUTES: readonly RouteRule[] = [
 	open("POST", "/v1/auth/mobile/token"),
 	open("POST", "/v1/auth/mobile/refresh"),
 	open("POST", "/v1/auth/mobile/logout"),
+	// Browser blessing was removed: these answer 410 blessing_removed to anyone (released clients).
+	open("POST", "/auth/device"),
+	open("GET", "/auth/bless/challenge"),
+	open("GET", "/auth/bless"),
+	open("GET", "/v1/access/keys"),
+	open("PUT", "/v1/access/keys"),
+	open("GET", "/v1/admin/devices"),
+	open("DELETE", "/v1/admin/devices/{id}"),
 	// The erasure webhook brings its own secret; an admin calls it with data:manage (the handler checks both).
 	open("POST", "/v1/erasure"),
 
@@ -311,13 +314,14 @@ export const ROUTES: readonly RouteRule[] = [
 	r("POST", "/v1/admin/backups", "data:manage"),
 	r("POST", "/v1/admin/backups/download", "data:manage"),
 	r("GET", "/v1/admin/migrate", "data:manage"),
-	r("POST", "/v1/admin/migrate", "data:manage", "noNamedKey"),
-	r("GET", "/v1/admin/export/manifest", "data:manage", "envAdmin"),
-	r("GET", "/v1/admin/export/rows", "data:manage", "envAdmin"),
-	r("GET", "/v1/admin/export/hash", "data:manage", "envAdmin"),
-	r("POST", "/v1/admin/export/hash", "data:manage", "envAdmin"),
-	r("GET", "/v1/admin/export/fleet", "data:manage", "envAdmin"),
-	r("GET", "/v1/admin/export/erased", "data:manage", "envAdmin"),
+	r("POST", "/v1/admin/migrate", "data:manage"),
+	// The export API: a Bearer API key with data:manage (the handler refuses a browser session or an app token).
+	r("GET", "/v1/admin/export/manifest", "data:manage"),
+	r("GET", "/v1/admin/export/rows", "data:manage"),
+	r("GET", "/v1/admin/export/hash", "data:manage"),
+	r("POST", "/v1/admin/export/hash", "data:manage"),
+	r("GET", "/v1/admin/export/fleet", "data:manage"),
+	r("GET", "/v1/admin/export/erased", "data:manage"),
 
 	// Who gets in.
 	r("GET", "/v1/admin/keys", "access:manage"),
@@ -333,12 +337,9 @@ export const ROUTES: readonly RouteRule[] = [
 	r("PATCH", "/v1/admin/users/{userId}", "access:manage"),
 	r("DELETE", "/v1/admin/users/{userId}", "access:manage"),
 	r("GET", "/v1/admin/permissions", "access:manage"),
-	r("GET", "/v1/admin/devices", "access:manage"),
-	r("DELETE", "/v1/admin/devices/{id}", "access:manage"),
+	// The CLI's owner sync, deprecated: GET returns the last list it sent, PUT answers { ok, ignored } and changes nothing.
 	r("GET", "/v1/access", "access:manage"),
-	r("PUT", "/v1/access", "access:manage", "envAdmin"),
-	r("GET", "/v1/access/keys", "access:manage"),
-	r("PUT", "/v1/access/keys", "access:manage", "envAdmin"),
+	r("PUT", "/v1/access", "access:manage"),
 	r("POST", "/v1/central/report", "access:manage"),
 ];
 

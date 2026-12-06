@@ -112,7 +112,7 @@ describe("backups", () => {
 		// The status lists it; the audit log says who made it.
 		expect(body.backups[0]).toMatchObject({ name: m.name, reason: "manual", duckdb: true });
 		const audit = await h.app.audit.list({ action: "backup.create" });
-		expect(audit.entries[0]).toMatchObject({ actor: "admin token", outcome: "ok", details: { name: m.name } });
+		expect(audit.entries[0]).toMatchObject({ actor: expect.stringMatching(/^key admin \(from env\) \(/), outcome: "ok", details: { name: m.name } });
 	});
 
 	test("keep N: the oldest go; one backup at a time", async () => {
@@ -172,7 +172,7 @@ describe("backups", () => {
 		// The local backups keep the secrets (they stay on the server's disk).
 		const local = (await asJson(await h.call("/v1/admin/backups", { headers: bearer(ADMIN) }))).backups[0].name as string;
 		expect(readFileSync(join(backupsDir(), local, "instance.key"), "utf8")).toBe(KEY_TEXT);
-		expect((await h.app.audit.list({ action: "backup.download" })).entries[0]).toMatchObject({ actor: "admin token", outcome: "ok", details: { name } });
+		expect((await h.app.audit.list({ action: "backup.download" })).entries[0]).toMatchObject({ actor: expect.stringMatching(/^key admin \(from env\) \(/), outcome: "ok", details: { name } });
 	});
 
 	test("owners only: the web role, the lookup token, the game key and no credentials are refused; cookies need X-TypeTorch", async () => {
@@ -190,7 +190,7 @@ describe("backups", () => {
 			expect((await h.call(path, { method })).status).toBe(401);
 		}
 		expect((await h.call("/v1/admin/backups/download", { method: "GET", headers: bearer(ADMIN) })).status).toBe(405);
-		const owner = `tt_session=${h.app.sessions.create({ kind: "token" })}`;
+		const owner = String((await h.call("/v1/auth/login", { method: "POST", headers: { "content-type": "application/json", ...XT }, body: JSON.stringify({ token: ADMIN }) })).headers.get("set-cookie")).split(";")[0] as string;
 		expect((await h.call("/v1/admin/backups/download", { method: "POST", headers: { cookie: owner } })).status).toBe(403);
 		const ok = await h.call("/v1/admin/backups/download", { method: "POST", headers: { cookie: owner, ...XT, origin: "http://backend.test" } });
 		expect(ok.status).toBe(200);

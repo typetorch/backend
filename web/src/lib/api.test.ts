@@ -123,7 +123,7 @@ describe("api client", () => {
 
 	it("asks who is signed in; a 401 keeps the body so the login page knows what to offer", async () => {
 		const { fetch, calls } = fakeFetch((call) =>
-			call.url.endsWith("/auth/check") ? json(401, { error: "sign in required", login: { token: false, roblox: true } }) : json(200, { ok: true, role: "admin", via: "cookie", user: { kind: "token" } }),
+			call.url.endsWith("/auth/check") ? json(401, { error: "sign in required", login: { token: false, roblox: true } }) : json(200, { ok: true, role: "admin", via: "cookie", user: { kind: "key", id: "abc", name: "admin (from env)" } }),
 		);
 		const api = createApi({ fetch });
 		const error = (await api.authCheck().catch((e: unknown) => e)) as ApiError;

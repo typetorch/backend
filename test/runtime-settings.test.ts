@@ -300,15 +300,15 @@ describe("runtime settings: values, validation, secrets, audit", () => {
 	test("every change is an audit line (who, which keys, never values), newest first, at most 50", async () => {
 		const audit = (await asJson(await a.get())).audit as { at: string; who: string; via: string; action: string; set?: string[]; reset?: string[] }[];
 		expect(audit.length).toBeGreaterThan(5);
-		expect(audit[0]).toMatchObject({ who: "admin token", via: "bearer", action: "change", reset: ["errorKeepDays", "errorRowsPerDay"] });
+		expect(audit[0]).toMatchObject({ who: expect.stringMatching(/^key admin \(from env\) \(/), via: "bearer", action: "change", reset: ["errorKeepDays", "errorRowsPerDay"] });
 		expect(audit.every((e) => !("values" in e) && !("value" in e))).toBe(true);
 		const cookie = await a.login();
 		await a.patch({ errorMaxKinds: 4000 }, { cookie, ...XT });
 		const first = ((await asJson(await a.get())).audit as typeof audit)[0];
-		expect(first).toMatchObject({ who: "admin token", via: "session", action: "change", set: ["errorMaxKinds"] });
+		expect(first).toMatchObject({ who: expect.stringMatching(/^key admin \(from env\) \(/), via: "session", action: "change", set: ["errorMaxKinds"] });
 		// The log line names the keys, not the values.
 		const line = h.logs.find((l) => l.includes("set errorMaxKinds")) as string;
-		expect(line).toContain("runtime settings changed by admin token (session)");
+		expect(line).toMatch(/runtime settings changed by key admin \(from env\) \([a-z0-9]+\) \(session\)/);
 		expect(line).not.toContain("4000");
 		for (let i = 0; i < AUDIT_MAX + 5; i++) await a.patch({ errorMaxKinds: 4001 + i });
 		expect(((await asJson(await a.get())).audit as unknown[]).length).toBe(AUDIT_MAX);
@@ -444,7 +444,7 @@ describe("runtime settings: persistence", () => {
 			expect(settingOf(body, "alertWebhookUrl")).toMatchObject({ set: true, source: "dashboard" });
 			expect(settingOf(body, "adminAllowIps")).toMatchObject({ value: ["127.0.0.1"], source: "dashboard" });
 			expect(settingOf(body, "errorKeepDays")).toMatchObject({ value: 9, source: "dashboard" });
-			expect(body.audit[0]).toMatchObject({ who: "admin token", action: "change", set: ["alertWebhookUrl", "adminAllowIps", "ipPerMinute", "errorKeepDays"] });
+			expect(body.audit[0]).toMatchObject({ who: expect.stringMatching(/^key admin \(from env\) \(/), action: "change", set: ["alertWebhookUrl", "adminAllowIps", "ipPerMinute", "errorKeepDays"] });
 			// Applied after the restart too: the allow list keeps other addresses out.
 			expect((await call(second, "/v1/admin/settings", { headers: bearer(ADMIN) }, "203.0.113.1")).status).toBe(404);
 			expect(second.settings.overridden()).toEqual(["alertWebhookUrl", "adminAllowIps", "ipPerMinute", "errorKeepDays"]);

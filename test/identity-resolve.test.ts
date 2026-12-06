@@ -29,8 +29,8 @@ describe("GET /v1/identity/resolve", () => {
 		expect(loadConfig([], base).lookupToken).toBeUndefined();
 		expect(loadConfig([], { ...base, TYPETORCH_LOOKUP_TOKEN: LOOKUP }).lookupToken).toBe(LOOKUP);
 		expect(() => loadConfig([], { ...base, TYPETORCH_LOOKUP_TOKEN: "short" })).toThrow(/at least 32/);
-		expect(() => loadConfig([], { ...base, TYPETORCH_LOOKUP_TOKEN: ADMIN })).toThrow(/must differ/);
-		expect(() => loadConfig([], { ...base, TYPETORCH_LOOKUP_TOKEN: API })).toThrow(/must differ/);
+		expect(() => loadConfig([], { ...base, TYPETORCH_LOOKUP_TOKEN: ADMIN })).toThrow(/must be different values/);
+		expect(() => loadConfig([], { ...base, TYPETORCH_LOOKUP_TOKEN: API })).toThrow(/must be different values/);
 	});
 
 	test("pid -> UserId and UserId -> pids, unknown ones as null / empty, in the order asked", async () => {
@@ -49,7 +49,7 @@ describe("GET /v1/identity/resolve", () => {
 		});
 		// Counts are logged, never the ids.
 		const line = h.logs.find((l) => l.startsWith("identity resolve:"));
-		expect(line).toBe("identity resolve: 3 pid(s), 2 UserId(s) by lookup token from 127.0.0.1");
+		expect(line).toBe("identity resolve: 3 pid(s), 2 UserId(s) by key lookup (from env) from 127.0.0.1");
 	});
 
 	test("the admin token works too; the web role, the API key and no token don't", async () => {
@@ -73,7 +73,7 @@ describe("GET /v1/identity/resolve", () => {
 		for (const path of ["/v1/identity?uid=1001", "/v1/identity/pidA/profile", "/v1/queries", "/v1/errors", "/v1/fleet/servers", "/v1/admin/settings"]) {
 			const res = await h.call(path, { headers: bearer(LOOKUP), ip });
 			expect(`${path} ${res.status}`).toBe(`${path} 403`);
-			expect((await asJson(res)).error).toContain("lookup token only");
+			expect((await asJson(res)).error).toContain("lookup key only");
 		}
 		expect((await h.call("/v1/sql", { ...post(LOOKUP, { sql: "select 1" }), ip })).status).toBe(403);
 		expect((await h.call("/v1/erasure", { ...post(LOOKUP, { pid: "pidA" }), ip })).status).toBe(401);

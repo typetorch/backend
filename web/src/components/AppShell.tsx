@@ -14,7 +14,6 @@ import { HistoryImportingBanner } from "@/components/HistoryImportingBanner";
 import { FindPlayer } from "@/components/Identity";
 import { PlaceCard, PlaceIconLink, usePageTitle } from "@/components/PlaceCard";
 import { SidebarNav } from "@/components/SidebarNav";
-import { UntrustedBrowserBanner } from "@/components/UntrustedBrowserBanner";
 import { LoadingBlock } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -42,7 +41,7 @@ function ServerStatus() {
 		const e = health.error;
 		text =
 			e instanceof ApiError && e.status === 503
-				? "no admin token"
+				? "no API key"
 				: e instanceof ApiError && (e.status === 502 || e.status === 504 || e.status === 0)
 					? "server down"
 					: "error";
@@ -61,7 +60,7 @@ function ServerStatus() {
 	);
 }
 
-/** Who is signed in (Roblox name and avatar, or the admin token) and the Sign out button: the foot of the sidebar. */
+/** Who is signed in (Roblox name and avatar, or the API key's name) and the Sign out button: the foot of the sidebar. */
 function UserMenu() {
 	const auth = useAuth();
 	const client = useQueryClient();
@@ -223,7 +222,6 @@ export function AppShell() {
 					)}
 				</header>
 				<main className="flex-1 space-y-4 p-4">
-					<UntrustedBrowserBanner />
 					{/* The analytics pages (the ones with filters): history still importing from another server. */}
 					{current?.noFilters ? null : <HistoryImportingBanner />}
 					<Suspense fallback={<LoadingBlock rows={6} />}>

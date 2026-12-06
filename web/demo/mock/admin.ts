@@ -1,6 +1,6 @@
 /**
  * The admin side, as the backend answers an owner (src/server/app.ts, runtime-settings.ts, audit.ts, backup.ts,
- * metrics.ts, storage.ts, disk.ts, devices.ts):
+ * metrics.ts, storage.ts, disk.ts):
  *
  *   GET   /v1/admin/settings               every runtime setting with its value, source and bounds, the env-only names
  *   PATCH /v1/admin/settings               { key: value | null }: checked like the backend (same messages), guarded, saved
@@ -10,7 +10,6 @@
  *   GET   /v1/admin/audit                  who did what: sign-ins, releases (the pack's deploy seqs), backups, settings...
  *   GET   /v1/admin/backups, POST          the nightly backups and "Back up now"
  *   POST  /v1/admin/backups/download       a small tar (a manifest and a note: the demo has no data folder to send)
- *   GET   /v1/admin/devices, DELETE <id>   the browsers trusted through typetorch.dev
  *   GET   /v1/storage                      the data folder, sized from the pack's rows and days
  *
  * Settings shared with other domains stay where those domains read them: `errorDropRules` is the error domain's list
@@ -25,7 +24,6 @@ import type {
 	BackendStats,
 	BackupInfo,
 	BackupsStatus,
-	BlessedDevice,
 	DiskStatus,
 	LatencySummary,
 	RouteGroup,
@@ -157,7 +155,7 @@ function seededAudit(p: Pack, at: number): AuditInput[] {
 			const t = day + r.int(8, 22) * HOUR_MS + r.int(0, 59) * MINUTE_MS + r.int(0, 59_000);
 			out.push({ ...OWNER_ACTOR, at: t, action: "sign-in", outcome: "ok", status: 302, details: { method: "roblox", role: "admin" } });
 		}
-		// Someone guessing the admin token now and then.
+		// Someone guessing an API key now and then.
 		if (r.chance(0.3)) {
 			const ip = `192.0.2.${r.int(10, 250)}`;
 			const t = day + r.int(0, 23) * HOUR_MS + r.int(0, 59) * MINUTE_MS;
@@ -305,7 +303,7 @@ export const SETTING_DEFS: readonly DemoSettingDef[] = [
 	{ key: "alertWebhookLevels", env: "TYPETORCH_ALERT_WEBHOOK_LEVELS", group: "alerts", kind: "levels", options: ALERT_LEVELS, label: "Alert levels sent", help: "Which alert levels go to the webhook." },
 	{ key: "backendAlerts", env: "TYPETORCH_BACKEND_ALERTS", group: "backendAlerts", kind: "alertRules", label: "Backend alert rules", help: "Alerts the backend raises from its own data (errors, players online, ingest, its own health, disk)." },
 	{ key: "adminAllowIps", env: "TYPETORCH_ADMIN_ALLOW_IPS", group: "access", kind: "ips", maxEntries: 64, label: "Admin allow list", help: "Addresses and CIDR ranges that may reach the explorer and admin routes; empty = any address. Game routes stay open." },
-	{ key: "tokenLogin", env: "TYPETORCH_TOKEN_LOGIN", group: "access", kind: "switch", label: "Admin token login", help: "The explorer's paste-the-token login. The CLI's Bearer token works either way." },
+	{ key: "tokenLogin", env: "TYPETORCH_TOKEN_LOGIN", group: "access", kind: "switch", label: "API key login", help: "Signing in to the explorer and the mobile app by pasting an API key (any key that reads). Keys used as a Bearer (the CLI, scripts) work either way." },
 	{ key: "webViewers", env: "TYPETORCH_WEB_VIEWERS", group: "access", kind: "users", maxEntries: 200, label: "Viewers (read-only)", help: "Roblox UserIds who may sign in with Roblox and see everything but change nothing (the web role). Owners from the access list are admins either way." },
 	{ key: "ipPerMinute", env: "TYPETORCH_IP_PER_MINUTE", group: "limits", kind: "number", min: 100, max: 1_000_000, unit: "requests / min", label: "Ingest per address", help: "Game requests per address per minute (servers share egress addresses)." },
 	{ key: "jobPerMinute", env: "TYPETORCH_JOB_PER_MINUTE", group: "limits", kind: "number", min: 10, max: 100_000, unit: "requests / min", label: "Ingest per server", help: "Ingest batches per game server (JobId) per minute." },
@@ -382,7 +380,6 @@ export const ENV_ONLY = [
 	"HOST",
 	"TYPETORCH_CENTRAL_LOGIN",
 	"TYPETORCH_CENTRAL_LOGIN_ISSUER",
-	"TYPETORCH_CENTRAL_LOGIN_UNBLESSED",
 	"TYPETORCH_CENTRAL_LOGIN_KIDS",
 	"TYPETORCH_CENTRAL_LOGIN_LABEL",
 	"TYPETORCH_ROBLOX_BROKER_CLIENT_ID",
@@ -547,7 +544,7 @@ function settingsView(): SettingsView {
 		audit: settingsAudit(),
 		you: { ip: DEMO_IP, roblox: true },
 		robloxSignIn: true,
-		centralLogin: { on: true, issuer: "https://dash.typetorch.dev", fingerprint: centralFingerprint(), unblessed: "admin", blessKeys: 1 },
+		centralLogin: { on: true, issuer: "https://dash.typetorch.dev", fingerprint: centralFingerprint() },
 	};
 }
 
@@ -779,7 +776,7 @@ function patchSettings(body: unknown): SettingsView {
 			);
 		}
 	}
-	// The token login may go off: the demo's owner is signed in with Roblox and Sign in with Roblox is on (no guard trips).
+	// The API key login may go off: the demo's owner is signed in with Roblox and Sign in with Roblox is on (no guard trips).
 
 	const before = new Map(SETTING_DEFS.map((d) => [d.key, copy(current(d.key).value)]));
 	const sourceBefore = new Map(SETTING_DEFS.map((d) => [d.key, current(d.key).source]));
@@ -984,7 +981,7 @@ route<BackupsStatus & { ok: true; manifest: Record<string, unknown> }>("POST", "
 		duckdb: true,
 		dayFiles: dayRows(p, at).length * 2,
 		dayFilesBy: "link",
-		state: ["access.json", "runtime-settings.json", "devices.json", "settings.json", "instance.key", "audit/"],
+		state: ["access.json", "runtime-settings.json", "settings.json", "instance.key", "audit/"],
 		leftOut: ["raw/incoming (the last seconds of accepted batches; in the next backup)", "raw/archive (the loaded batches again; their rows are in live.duckdb and the day files)"],
 	};
 	manualBackups.update((list) => {
@@ -1076,45 +1073,6 @@ route("POST", "/v1/admin/backups/download", () => {
 		status: 200,
 		headers: { "content-type": "application/x-tar", "content-disposition": `attachment; filename="${name}.tar"`, "cache-control": "no-store", "x-backup-bytes": String(manifest.bytes) },
 	});
-});
-
-// Trusted browsers (Sign in with typetorch.dev) --------------------------------------------------------------------------
-
-interface DeviceRecord {
-	id: string;
-	/** Days and hours before today 00:00 UTC (stable across visits). */
-	createdDaysAgo: number;
-	usedHoursAgo: number;
-	via: BlessedDevice["via"];
-	agent?: string;
-	current?: boolean;
-}
-
-const devicesState = slice<DeviceRecord[]>("admin.devices", () => [
-	{ id: rng("device:1").hex(16), createdDaysAgo: 12.6, usedHoursAgo: 0, via: "signing key", agent: "Chrome/131 on Windows", current: true },
-	{ id: rng("device:2").hex(16), createdDaysAgo: 5.3, usedHoursAgo: 26, via: "admin token", agent: "Safari/18 on iPhone" },
-	{ id: rng("device:3").hex(16), createdDaysAgo: 2.1, usedHoursAgo: 51, via: "signing key", agent: "Firefox/133 on Linux" },
-]);
-
-function deviceViews(): BlessedDevice[] {
-	const at = now();
-	const today = Math.floor(at / DAY_MS) * DAY_MS;
-	return devicesState.get().map((d) => {
-		const created = today - d.createdDaysAgo * DAY_MS;
-		const used = d.current ? at : Math.max(created, at - d.usedHoursAgo * HOUR_MS);
-		return { id: d.id, created: new Date(created).toISOString(), used: new Date(used).toISOString(), via: d.via, ...(d.agent ? { agent: d.agent } : {}), ...(d.current ? { current: true } : {}) };
-	});
-}
-
-route<{ devices: BlessedDevice[] }>("GET", "/v1/admin/devices", () => ({ devices: deviceViews() }));
-
-route<{ ok: boolean; sessionsEnded: number; devices: BlessedDevice[] }>("DELETE", "/v1/admin/devices/:id", (req: MockRequest) => {
-	const id = req.params.id as string;
-	if (!/^[0-9a-f]{16}$/.test(id)) return fail(400, "bad device id");
-	if (!devicesState.get().some((d) => d.id === id)) return fail(404, "no such device");
-	devicesState.update((list) => list.filter((d) => d.id !== id));
-	recordAudit({ action: "device.revoke", details: { device: id, sessionsEnded: 0 } });
-	return { ok: true, sessionsEnded: 0, devices: deviceViews() };
 });
 
 // Server metrics (GET /v1/admin/stats) -----------------------------------------------------------------------------------

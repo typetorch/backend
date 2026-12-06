@@ -14,9 +14,8 @@ import { describeConfig, loadConfig } from "../src/server/config.ts";
 import { CentralLogin } from "../src/server/central-login.ts";
 import { ROBLOX_DISCOVERY_URL } from "../src/server/roblox-oauth.ts";
 import { canonicalReport } from "../src/server/central-report.ts";
-import { blessMessage } from "../src/server/devices.ts";
 import { fingerprintOf, FINGERPRINT_PATTERN } from "../src/server/instance-key.ts";
-import { ADMIN, API, T0, asJson, bearer, harness, json, type Harness } from "./harness.ts";
+import { ADMIN, API, T0, asJson, bearer, harness, json, type Harness, setOwners } from "./harness.ts";
 
 const BROKER = "https://broker.test";
 const PUBLIC = "https://backend.example.com";
@@ -206,8 +205,6 @@ const ENV = {
 	TYPETORCH_CENTRAL_LOGIN: "on",
 	TYPETORCH_CENTRAL_LOGIN_ISSUER: BROKER,
 	TYPETORCH_WEB_VIEWERS: String(VIEWER),
-	// Most tests here cover the trusted-browser flow; the default (admin) has its own describe below.
-	TYPETORCH_CENTRAL_LOGIN_UNBLESSED: "web",
 };
 /** The optional pins of the broker's published Roblox settings. */
 const PINS = { TYPETORCH_ROBLOX_BROKER_CLIENT_ID: BROKER_CLIENT_ID, TYPETORCH_ROBLOX_BROKER_DISCOVERY: ROBLOX_DISCOVERY };
@@ -252,14 +249,13 @@ describe("Sign in with typetorch.dev", () => {
 	let fakes: Fakes;
 	const c = client(() => ({ h, fakes }));
 	const role = async (session: string | undefined) => (await asJson(await h.call("/v1/auth/check", { headers: session ? { cookie: session } : {} }))).role as string | undefined;
-	const blessWithToken = async (token = ADMIN, ip = c.freshIp()) => h.call("/auth/device", { method: "POST", ip, ...json({ token }), headers: { "content-type": "application/json", ...XT } });
 
 	beforeAll(async () => {
 		fakes = new Fakes();
 		fakes.robloxKeys = [await robloxKey("roblox-k1")];
 		h = await harness(ENV, { fetch: fakes.fetch, reportSleep: async () => {} });
 		fakes.h = h;
-		expect((await h.call("/v1/access", { method: "PUT", ...json({ seq: 1, owners: [OWNER] }), headers: { "content-type": "application/json", ...bearer(ADMIN) } })).status).toBe(200);
+		expect(await setOwners(h, [OWNER])).toBe(200);
 	});
 	afterAll(() => h.close());
 
@@ -300,133 +296,49 @@ describe("Sign in with typetorch.dev", () => {
 		expect(s.setCookie).toContain("Secure");
 	});
 
-	test("an owner on a device that was never blessed gets the read-only web role (TYPETORCH_CENTRAL_LOGIN_UNBLESSED=web)", async () => {
+	test("an owner gets their user's roles (admin) on any browser: no device trust, no untrustedOwner", async () => {
 		const r = await c.login();
 		expect(r.status).toBe(302);
 		expect(r.location).toBe("/");
 		expect(r.device).toBeUndefined();
-		expect(await role(r.session)).toBe("web");
+		expect(await role(r.session)).toBe("admin");
 		const check = await asJson(await h.call("/v1/auth/check", { headers: { cookie: r.session as string } }));
 		expect(check.user).toMatchObject({ kind: "roblox", userId: OWNER, login: "typetorch.dev" });
-		// Read-only: nothing that changes something, nothing of the server's configuration.
-		expect((await h.call("/v1/admin/settings", { headers: { cookie: r.session as string } })).status).toBe(403);
-		expect((await h.call("/v1/admin/settings", { method: "PATCH", ...json({ ipPerMinute: 5000 }), headers: { "content-type": "application/json", cookie: r.session as string, ...XT } })).status).toBe(403);
-		expect(h.logs.some((l) => l.includes(`login: typetorch.dev user ${OWNER} read-only`))).toBe(true);
+		expect(check).not.toHaveProperty("untrustedOwner");
+		expect(check).not.toHaveProperty("trustWithToken");
+		expect((await h.call("/v1/admin/settings", { headers: { cookie: r.session as string } })).status).toBe(200);
+		expect(h.logs.some((l) => l.includes(`login: typetorch.dev user ${OWNER} from`))).toBe(true);
 	});
 
-	test("the check tells an owner on an unblessed browser so (untrustedOwner); blessing that browser upgrades its session in place", async () => {
+	test("an owner taken off the users loses the session; added back, the next login is admin again", async () => {
 		const r = await c.login();
-		// The same owner signed in on another browser (read-only too), and a viewer.
-		const elsewhere = await c.login();
-		const viewer = await c.login({ sub: VIEWER });
-		const post = (session: string | undefined, token: string, origin = PUBLIC) => h.call("/auth/device", { method: "POST", ip: c.freshIp(), ...json({ token }), headers: { "content-type": "application/json", cookie: session as string, ...XT, origin } });
-		const check = await asJson(await h.call("/v1/auth/check", { headers: { cookie: r.session as string } }));
-		expect(check.role).toBe("web");
-		expect(check.untrustedOwner).toBe(true);
-		expect(check.trustWithToken).toBe(true);
-		// A foreign Origin is refused, and upgrades nothing; nor does a wrong token.
-		expect((await post(r.session, ADMIN, "https://evil.example")).status).toBe(403);
-		expect((await post(r.session, "not-the-admin-token-0123456789abcdef")).status).toBe(401);
-		expect(await role(r.session)).toBe("web");
-		// The admin token on the bless route, from this read-only session (X-TypeTorch + Origin like every cookie write).
-		const blessed = await post(r.session, ADMIN);
-		expect(blessed.status).toBe(200);
-		const body = await asJson(blessed);
-		expect(body).toEqual({ ok: true, blessed: true, upgraded: true });
-		const device = c.cookieValue(blessed, "tt_device")?.split(";")[0] as string;
-		expect(device).toBeDefined();
-		const set = c.cookieValue(blessed, "tt_session") as string;
-		expect(set).toContain("HttpOnly");
-		expect(set).toContain("SameSite=Strict");
-		const upgraded = set.split(";")[0] as string;
-		// The session id rotated: the old one is gone, the new one is admin and no longer flagged.
-		expect(upgraded).not.toBe(r.session);
-		expect(await role(r.session)).toBeUndefined();
-		const after = await asJson(await h.call("/v1/auth/check", { headers: { cookie: upgraded } }));
-		expect(after.role).toBe("admin");
-		expect(after.user).toMatchObject({ kind: "roblox", userId: OWNER, login: "typetorch.dev" });
-		expect(after.untrustedOwner).toBeUndefined();
-		expect(after.trustWithToken).toBeUndefined();
-		expect(h.logs.some((l) => l.includes(`typetorch.dev user ${OWNER} upgraded to admin`))).toBe(true);
-		const logs = h.logs.join("\n");
-		expect(logs).not.toContain(upgraded.slice("tt_session=".length));
-		expect(logs).not.toContain(ADMIN);
-		// The owner's session on the other browser stays read-only.
-		expect(await role(elsewhere.session)).toBe("web");
-		// A viewer who blesses with the admin token: the device is blessed, the viewer's session stays read-only.
-		const fromViewer = await post(viewer.session, ADMIN);
-		expect(fromViewer.status).toBe(200);
-		expect(await asJson(fromViewer)).toEqual({ ok: true, blessed: true });
-		expect(c.cookieValue(fromViewer, "tt_session")).toBeUndefined();
-		expect(await role(viewer.session)).toBe("web");
-		// The upgraded session is tied to the device it was blessed with: revoking that device ends it.
-		const here = ((await asJson(await h.call("/v1/admin/devices", { headers: { cookie: `${upgraded}; ${device}` } }))).devices as { id: string; current?: boolean }[]).find((d) => d.current) as { id: string };
-		expect(here).toBeDefined();
-		expect((await asJson(await h.call(`/v1/admin/devices/${here.id}`, { method: "DELETE", headers: bearer(ADMIN) }))).sessionsEnded).toBe(1);
-		expect(await role(upgraded)).toBeUndefined();
-		// The admin token itself (Bearer) never carries the flag.
-		expect((await asJson(await h.call("/v1/auth/check", { headers: bearer(ADMIN) }))).untrustedOwner).toBeUndefined();
-	});
-
-	test("an owner taken off the list is not upgraded by a bless (the list is checked at bless time)", async () => {
-		const r = await c.login();
-		expect(await role(r.session)).toBe("web");
-		expect((await h.call("/v1/access", { method: "PUT", ...json({ seq: 2, owners: [] }), headers: { "content-type": "application/json", ...bearer(ADMIN) } })).status).toBe(200);
+		expect(await role(r.session)).toBe("admin");
+		expect(await setOwners(h, [])).toBe(200);
 		try {
-			const blessed = await h.call("/auth/device", { method: "POST", ip: c.freshIp(), ...json({ token: ADMIN }), headers: { "content-type": "application/json", cookie: r.session as string, ...XT, origin: PUBLIC } });
-			expect(blessed.status).toBe(200);
-			expect(c.cookieValue(blessed, "tt_session")).toBeUndefined();
 			expect(await role(r.session)).toBeUndefined();
+			const again = await c.login();
+			expect(again.session).toBeUndefined();
 		} finally {
-			expect((await h.call("/v1/access", { method: "PUT", ...json({ seq: 3, owners: [OWNER] }), headers: { "content-type": "application/json", ...bearer(ADMIN) } })).status).toBe(200);
+			expect(await setOwners(h, [OWNER])).toBe(200);
+		}
+		expect(await role((await c.login()).session)).toBe("admin");
+	});
+
+	test("the removed blessing routes answer 410 blessing_removed to everyone and set no cookie", async () => {
+		const owner = (await c.login()).session as string;
+		const gone = { error: "blessing_removed", message: "Browser blessing was removed; a user's roles decide access." };
+		for (const [method, path] of [["POST", "/auth/device"], ["GET", "/auth/bless/challenge"], ["GET", "/auth/bless?challenge=a&sig=b"], ["GET", "/v1/access/keys"], ["PUT", "/v1/access/keys"], ["GET", "/v1/admin/devices"], ["DELETE", "/v1/admin/devices/0123456789abcdef"]] as const) {
+			for (const headers of [{}, bearer(ADMIN), { cookie: owner, ...XT, origin: PUBLIC }]) {
+				const res = await h.call(path, { method, ip: c.freshIp(), headers: { "content-type": "application/json", ...headers }, ...(method === "GET" ? {} : { body: JSON.stringify({ token: ADMIN }) }) });
+				expect([method, path, res.status]).toEqual([method, path, 410]);
+				expect(await asJson(res)).toEqual(gone);
+				expect(res.headers.getSetCookie()).toEqual([]);
+			}
 		}
 	});
 
-	test("an owner on a device blessed with the admin token gets admin; the device cookie rotates on every use", async () => {
-		const wrong = await blessWithToken("not-the-admin-token-0123456789abcdef");
-		expect(wrong.status).toBe(401);
-		expect(wrong.headers.getSetCookie().some((x) => x.startsWith("tt_device="))).toBe(false);
-		// The cookie route needs the X-TypeTorch header like every cookie write.
-		expect((await h.call("/auth/device", { method: "POST", ...json({ token: ADMIN }), headers: { "content-type": "application/json" }, ip: c.freshIp() })).status).toBe(403);
-		const ok = await blessWithToken();
-		expect(ok.status).toBe(200);
-		const set = c.cookieValue(ok, "tt_device") as string;
-		expect(set).toContain("HttpOnly");
-		expect(set).toContain("SameSite=Lax");
-		expect(set).toContain("Secure");
-		expect(set).toContain(`Max-Age=${180 * 86400}`);
-		const device = set.split(";")[0] as string;
-
-		const first = await c.login({}, { device });
-		expect(await role(first.session)).toBe("admin");
-		expect(first.device).toBeDefined();
-		expect(first.device).not.toBe(device);
-		// The rotated cookie works next time.
-		const second = await c.login({}, { device: first.device as string });
-		expect(await role(second.session)).toBe("admin");
-		// The pre-rotation value works for a minute (two tabs), then not.
-		h.setNow(h.now() + 61_000);
-		const stale = await c.login({}, { device: first.device as string });
-		expect(await role(stale.session)).toBe("web");
-		const fresh = await c.login({}, { device: second.device as string });
-		expect(await role(fresh.session)).toBe("admin");
-		// Owners list and revoke devices; a revoked device logs in read-only.
-		const list = await asJson(await h.call("/v1/admin/devices", { headers: bearer(ADMIN) }));
-		const mine = (list.devices as { id: string; via: string }[]).find((d) => d.via === "admin token") as { id: string };
-		expect(JSON.stringify(list)).not.toMatch(/hash|secret/);
-		expect(await role(fresh.session)).toBe("admin");
-		const gone = await asJson(await h.call(`/v1/admin/devices/${mine.id}`, { method: "DELETE", headers: bearer(ADMIN) }));
-		expect(gone.ok).toBe(true);
-		// The admin sessions that device opened end with it; the next login there is read-only.
-		expect(gone.sessionsEnded).toBeGreaterThanOrEqual(1);
-		expect(await role(fresh.session)).toBeUndefined();
-		const revoked = await c.login({}, { device: fresh.device as string });
-		expect(await role(revoked.session)).toBe("web");
-	});
-
-
-	test("the mobile app signs in through typetorch.dev with the browser's role: web on an untrusted browser, admin on a trusted one (revoking it revokes the token)", async () => {
-		const appLogin = async (device?: string) => {
+	test("the mobile app signs in through typetorch.dev with the user's roles (removing the user revokes the token)", async () => {
+		const appLogin = async () => {
 			const ip = c.freshIp();
 			const verifier = b64(randomBytes(32));
 			const challenge = b64(createHash("sha256").update(verifier).digest());
@@ -435,7 +347,7 @@ describe("Sign in with typetorch.dev", () => {
 			const mobile = (c.cookieValue(start, "tt_mobile") as string).split(";")[0] as string;
 			const cs = await h.call("/auth/typetorch/start?mobile=1", { ip, headers: { cookie: mobile } });
 			const central = (c.cookieValue(cs, "tt_central") as string).split(";")[0] as string;
-			const r = await c.callback(fakes.authorize(cs.headers.get("location") as string), [central, mobile, ...(device ? [device] : [])], ip);
+			const r = await c.callback(fakes.authorize(cs.headers.get("location") as string), [central, mobile], ip);
 			expect(r.location).toBe("/auth/mobile/consent");
 			expect(r.session).toBeUndefined();
 			const html = await (await h.call("/auth/mobile/consent", { ip, headers: { cookie: mobile } })).text();
@@ -446,17 +358,15 @@ describe("Sign in with typetorch.dev", () => {
 			expect(res.status).toBe(200);
 			return asJson(res);
 		};
-		const untrusted = await appLogin();
-		expect(untrusted).toMatchObject({ role: "web", user: { kind: "roblox", userId: OWNER, login: "typetorch.dev" } });
-		const blessed = c.cookieValue(await blessWithToken(), "tt_device")?.split(";")[0] as string;
-		const trusted = await appLogin(blessed);
-		expect(trusted.role).toBe("admin");
-		expect((await h.call("/v1/auth/check", { headers: bearer(trusted.token) })).status).toBe(200);
-		const devices = await asJson(await h.call("/v1/admin/devices", { headers: bearer(ADMIN) }));
-		const id = (devices.devices as { id: string; used: string }[]).sort((a, b) => b.used.localeCompare(a.used))[0]?.id as string;
-		expect((await h.call(`/v1/admin/devices/${id}`, { method: "DELETE", headers: bearer(ADMIN) })).status).toBe(200);
-		expect((await h.call("/v1/auth/check", { headers: bearer(trusted.token) })).status).toBe(401);
-		expect((await h.call("/v1/auth/check", { headers: bearer(untrusted.token) })).status).toBe(200);
+		const app = await appLogin();
+		expect(app).toMatchObject({ role: "admin", user: { kind: "roblox", userId: OWNER, login: "typetorch.dev" } });
+		expect((await h.call("/v1/auth/check", { headers: bearer(app.token) })).status).toBe(200);
+		expect(await setOwners(h, [])).toBe(200);
+		try {
+			expect((await h.call("/v1/auth/check", { headers: bearer(app.token) })).status).toBe(401);
+		} finally {
+			expect(await setOwners(h, [OWNER])).toBe(200);
+		}
 	});
 
 	test("a viewer gets the web role; a stranger is refused like a wrong token, with no session", async () => {
@@ -468,7 +378,7 @@ describe("Sign in with typetorch.dev", () => {
 	});
 
 	test("a fresh session every time: a session id from before the login is ended", async () => {
-		const before = `tt_session=${h.app.sessions.create({ kind: "token" })}`;
+		const before = `tt_session=${h.app.sessions.create({ kind: "roblox", userId: VIEWER, name: "Viewer" }, "web")}`;
 		const ip = c.freshIp();
 		const s = await c.start(ip);
 		const r = await c.callback(fakes.authorize(s.authorizeUrl), [s.cookie, before], ip);
@@ -554,7 +464,7 @@ describe("Sign in with typetorch.dev", () => {
 		fakes.brokerKeys.push(k2);
 		h.setNow(h.now() + 61_000);
 		const r = await c.login({ assertionSigner: k2 });
-		expect(await role(r.session)).toBe("web");
+		expect(await role(r.session)).toBe("admin");
 	});
 
 	test("a failed /token answer is 'not signed in'; its body is never shown or logged", async () => {
@@ -573,16 +483,13 @@ describe("Sign in with typetorch.dev", () => {
 		h.setNow(h.now() + 16 * 60_000);
 	});
 
-	test("logs carry no code, assertion, ID token, device cookie or token", async () => {
-		const ok = await blessWithToken();
-		const device = c.cookieValue(ok, "tt_device")?.split(";")[0] as string;
+	test("logs carry no code, assertion, ID token or token", async () => {
 		const ip = c.freshIp();
 		const s = await c.start(ip);
 		const back = fakes.authorize(s.authorizeUrl);
-		await c.callback(back, [s.cookie, device], ip);
+		await c.callback(back, [s.cookie], ip);
 		const all = h.logs.join("\n");
 		expect(all).not.toContain(new URL(back).searchParams.get("code") as string);
-		expect(all).not.toContain(device.split("=")[1] as string);
 		expect(all).not.toContain(ADMIN);
 		expect(all).not.toMatch(/eyJ[\w-]+\.eyJ/);
 	});
@@ -666,7 +573,7 @@ describe("Sign in with typetorch.dev: settings and switches", () => {
 
 	test("on by default with an https public URL; explicit off turns it off", () => {
 		const unset = loadConfig([], { ...base, TYPETORCH_PUBLIC_URL: PUBLIC });
-		expect(unset.centralLogin).toEqual({ issuer: "https://dash.typetorch.dev", unblessed: "viewer", label: "backend.example.com" });
+		expect(unset.centralLogin).toEqual({ issuer: "https://dash.typetorch.dev", label: "backend.example.com" });
 		expect(unset.warnings.join(" ")).not.toContain("typetorch.dev");
 		for (const off of ["off", "0", "false", "no", "OFF"]) {
 			const c = loadConfig([], { ...base, TYPETORCH_PUBLIC_URL: PUBLIC, TYPETORCH_CENTRAL_LOGIN: off });
@@ -702,9 +609,9 @@ describe("Sign in with typetorch.dev: settings and switches", () => {
 
 	test("on needs only the public URL (no Roblox client id); the pins are optional; the issuer is an origin", () => {
 		const on = loadConfig([], { ...base, ...ENV });
-		expect(on.centralLogin).toEqual({ issuer: BROKER, unblessed: "viewer", label: "backend.example.com" });
+		expect(on.centralLogin).toEqual({ issuer: BROKER, label: "backend.example.com" });
 		expect(on.warnings.join(" ")).not.toContain("TYPETORCH_ROBLOX_BROKER_CLIENT_ID");
-		expect(loadConfig([], { ...base, ...ENV, ...PINS }).centralLogin).toEqual({ issuer: BROKER, unblessed: "viewer", robloxClientId: BROKER_CLIENT_ID, robloxDiscoveryUrl: ROBLOX_DISCOVERY, label: "backend.example.com" });
+		expect(loadConfig([], { ...base, ...ENV, ...PINS }).centralLogin).toEqual({ issuer: BROKER, robloxClientId: BROKER_CLIENT_ID, robloxDiscoveryUrl: ROBLOX_DISCOVERY, label: "backend.example.com" });
 		expect(loadConfig([], { ...base, TYPETORCH_CENTRAL_LOGIN: "on" }).warnings.join(" ")).toContain("set TYPETORCH_PUBLIC_URL");
 		expect(() => loadConfig([], { ...base, ...ENV, TYPETORCH_ROBLOX_BROKER_CLIENT_ID: "not a client id" })).toThrow(/TYPETORCH_ROBLOX_BROKER_CLIENT_ID/);
 		expect(loadConfig([], { ...base, ...ENV }).centralLogin?.issuer).toBe(BROKER);
@@ -713,14 +620,13 @@ describe("Sign in with typetorch.dev: settings and switches", () => {
 		for (const bad of ["http://broker.example.com", "https://broker.test/path", "https://user:pw@broker.test", "nope"]) {
 			expect(() => loadConfig([], { ...base, ...ENV, TYPETORCH_CENTRAL_LOGIN_ISSUER: bad })).toThrow(/TYPETORCH_CENTRAL_LOGIN_ISSUER/);
 		}
-		// viewer is the default (it was admin before plans/38); web is its old name.
-		for (const [value, mode] of [["admin", "admin"], ["viewer", "viewer"], ["web", "viewer"], ["refuse", "refuse"], ["REFUSE", "refuse"], ["", "viewer"]] as const) {
-			expect(loadConfig([], { ...base, ...ENV, TYPETORCH_CENTRAL_LOGIN_UNBLESSED: value }).centralLogin?.unblessed).toBe(mode);
+		// Blessing was removed: the old mode setting is ignored with a warning, whatever its value.
+		for (const value of ["admin", "viewer", "refuse", "nonsense"]) {
+			const c = loadConfig([], { ...base, ...ENV, TYPETORCH_CENTRAL_LOGIN_UNBLESSED: value });
+			expect(c.centralLogin).not.toHaveProperty("unblessed");
+			expect(c.warnings).toContain("TYPETORCH_CENTRAL_LOGIN_UNBLESSED is ignored: browser blessing was removed, a user's roles decide access; remove it");
 		}
-		expect(loadConfig([], { ...base, ...ENV, TYPETORCH_CENTRAL_LOGIN_UNBLESSED: undefined as never }).centralLogin?.unblessed).toBe("viewer");
-		for (const bad of ["owner", "read-only", "yes", "admin,web"]) {
-			expect(() => loadConfig([], { ...base, ...ENV, TYPETORCH_CENTRAL_LOGIN_UNBLESSED: bad })).toThrow(/viewer \(the default\), admin or refuse/);
-		}
+		expect(loadConfig([], { ...base, ...ENV }).warnings.join(" ")).not.toContain("UNBLESSED");
 		expect(loadConfig([], { ...base, ...ENV, TYPETORCH_CENTRAL_LOGIN_KIDS: "a1, b2" }).centralLogin?.kids).toEqual(["a1", "b2"]);
 		expect(() => loadConfig([], { ...base, ...ENV, TYPETORCH_ROBLOX_BROKER_DISCOVERY: "http://roblox.example.com/x" })).toThrow(/TYPETORCH_ROBLOX_BROKER_DISCOVERY/);
 		// Plain http on loopback only with a local broker.
@@ -734,11 +640,13 @@ describe("Sign in with typetorch.dev: settings and switches", () => {
 		try {
 			expect((await asJson(await h.call("/v1/auth/check"))).login).toEqual({ token: true, roblox: false });
 			expect((await asJson(await h.call("/v1/auth/check", { headers: bearer(ADMIN) }))).dashboard).toBeUndefined();
-			for (const path of ["/auth/typetorch/start", "/auth/typetorch/callback?code=x&state=y", "/auth/bless/challenge", "/auth/bless?challenge=a&sig=b", "/api/typetorch/challenge/abc"]) {
+			for (const path of ["/auth/typetorch/start", "/auth/typetorch/callback?code=x&state=y", "/api/typetorch/challenge/abc"]) {
 				expect(`${path} ${(await h.call(path)).status}`).toBe(`${path} 404`);
 			}
-			expect((await h.call("/auth/device", { method: "POST", ...json({ token: ADMIN }), headers: { "content-type": "application/json", ...XT } })).status).toBe(404);
-			expect((await h.call("/v1/admin/devices", { headers: bearer(ADMIN) })).status).toBe(404);
+			// The removed blessing routes say so whether or not the login is on.
+			expect((await h.call("/auth/bless/challenge")).status).toBe(410);
+			expect((await h.call("/auth/device", { method: "POST", ...json({ token: ADMIN }), headers: { "content-type": "application/json", ...XT } })).status).toBe(410);
+			expect((await h.call("/v1/admin/devices", { headers: bearer(ADMIN) })).status).toBe(410);
 			expect((await h.call("/v1/central/report", { method: "POST", headers: bearer(ADMIN) })).status).toBe(404);
 			expect(h.app.central).toBeUndefined();
 			expect(existsSync(join(h.dir, "instance.key"))).toBe(false);
@@ -747,17 +655,6 @@ describe("Sign in with typetorch.dev: settings and switches", () => {
 			const login = await h.call("/v1/auth/login", { method: "POST", ...json({ token: ADMIN }), headers: { "content-type": "application/json", ...XT } });
 			expect(login.status).toBe(200);
 			expect(((await asJson(await h.call("/v1/admin/settings", { headers: bearer(ADMIN) }))).centralLogin as { on: boolean }).on).toBe(false);
-		} finally {
-			await h.close();
-		}
-	});
-
-	test("blessing with the admin token follows the token login switch (TYPETORCH_TOKEN_LOGIN=off: 404)", async () => {
-		const h = await harness({ ...ENV, TYPETORCH_TOKEN_LOGIN: "off" }, { fetch: new Fakes().fetch });
-		try {
-			const res = await h.call("/auth/device", { method: "POST", ...json({ token: ADMIN }), headers: { "content-type": "application/json", ...XT } });
-			expect(res.status).toBe(404);
-			expect(res.headers.getSetCookie().some((x) => x.startsWith("tt_device="))).toBe(false);
 		} finally {
 			await h.close();
 		}
@@ -777,7 +674,7 @@ describe("Sign in with typetorch.dev: settings and switches", () => {
 		fakes.h = h;
 		const c = client(() => ({ h, fakes }));
 		try {
-			await h.call("/v1/access", { method: "PUT", ...json({ seq: 1, owners: [OWNER] }), headers: { "content-type": "application/json", ...bearer(ADMIN) } });
+			await setOwners(h, [OWNER]);
 			const r = await c.login();
 			expect(r.location).toBe("/?login_error=failed");
 			expect(h.logs.some((l) => l.includes("not pinned"))).toBe(true);
@@ -798,7 +695,7 @@ describe("Sign in with typetorch.dev: settings and switches", () => {
 		setup(fakes);
 		const h = await harness(env, { fetch: fakes.fetch });
 		fakes.h = h;
-		await h.call("/v1/access", { method: "PUT", ...json({ seq: 1, owners: [OWNER] }), headers: { "content-type": "application/json", ...bearer(ADMIN) } });
+		await setOwners(h, [OWNER]);
 		return { h, fakes, c: client(() => ({ h, fakes })) };
 	}
 
@@ -942,193 +839,6 @@ describe("Sign in with typetorch.dev: settings and switches", () => {
 			await h.close();
 		}
 	});
-
-	test("TYPETORCH_CENTRAL_LOGIN_UNBLESSED=refuse: an owner on an unblessed device gets no session; a blessed one gets admin", async () => {
-		const fakes = new Fakes();
-		fakes.robloxKeys = [await robloxKey("roblox-k1")];
-		const h = await harness({ ...ENV, TYPETORCH_CENTRAL_LOGIN_UNBLESSED: "refuse" }, { fetch: fakes.fetch });
-		fakes.h = h;
-		const c = client(() => ({ h, fakes }));
-		try {
-			await h.call("/v1/access", { method: "PUT", ...json({ seq: 1, owners: [OWNER] }), headers: { "content-type": "application/json", ...bearer(ADMIN) } });
-			const r = await c.login();
-			expect(r.location).toBe("/?login_error=not_blessed");
-			expect(r.session).toBeUndefined();
-			// A viewer is not affected by the device rule.
-			expect((await c.login({ sub: VIEWER })).session).toBeDefined();
-			const blessed = await h.call("/auth/device", { method: "POST", ...json({ token: ADMIN }), headers: { "content-type": "application/json", ...XT } });
-			const device = c.cookieValue(blessed, "tt_device")?.split(";")[0] as string;
-			const ok = await c.login({}, { device });
-			expect((await asJson(await h.call("/v1/auth/check", { headers: { cookie: ok.session as string } }))).role).toBe("admin");
-		} finally {
-			await h.close();
-		}
-	});
-
-	test("a device blessed with the admin token stops counting when the token changes", async () => {
-		const fakes = new Fakes();
-		fakes.robloxKeys = [await robloxKey("roblox-k1")];
-		const dir = mkdtempSync(join(tmpdir(), "tt-central-"));
-		try {
-			const h1 = await harness({ ...ENV, TYPETORCH_DATA_DIR: dir }, { fetch: fakes.fetch });
-			fakes.h = h1;
-			await h1.call("/v1/access", { method: "PUT", ...json({ seq: 1, owners: [OWNER] }), headers: { "content-type": "application/json", ...bearer(ADMIN) } });
-			const blessed = await h1.call("/auth/device", { method: "POST", ...json({ token: ADMIN }), headers: { "content-type": "application/json", ...XT } });
-			const device = blessed.headers.getSetCookie().find((x) => x.startsWith("tt_device="))?.split(";")[0] as string;
-			const fp = h1.app.central?.fingerprint;
-			await h1.app.stop();
-			const h2 = await harness({ ...ENV, TYPETORCH_DATA_DIR: dir, TYPETORCH_ADMIN_TOKEN: "another-admin-token-for-tests-0123456789ab" }, { fetch: fakes.fetch });
-			fakes.h = h2;
-			// The same instance key (same fingerprint) after a restart.
-			expect(h2.app.central?.fingerprint).toBe(fp as string);
-			const c = client(() => ({ h: h2, fakes }));
-			const r = await c.login({}, { device });
-			expect((await asJson(await h2.call("/v1/auth/check", { headers: { cookie: r.session as string } }))).role).toBe("web");
-			await h2.app.stop();
-			rmSync(h1.dir, { recursive: true, force: true });
-			rmSync(h2.dir, { recursive: true, force: true });
-		} finally {
-			rmSync(dir, { recursive: true, force: true });
-		}
-	});
-});
-
-describe("Sign in with typetorch.dev: TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin (no longer the default)", () => {
-	let h: Harness;
-	let fakes: Fakes;
-	const c = client(() => ({ h, fakes }));
-	const check = async (session: string | undefined) => asJson(await h.call("/v1/auth/check", { headers: session ? { cookie: session } : {} }));
-	const DEFAULT_ENV = { ...ENV, TYPETORCH_CENTRAL_LOGIN_UNBLESSED: "admin" };
-
-	beforeAll(async () => {
-		fakes = new Fakes();
-		fakes.robloxKeys = [await robloxKey("roblox-k1")];
-		h = await harness(DEFAULT_ENV, { fetch: fakes.fetch, reportSleep: async () => {} });
-		fakes.h = h;
-		expect((await h.call("/v1/access", { method: "PUT", ...json({ seq: 1, owners: [OWNER] }), headers: { "content-type": "application/json", ...bearer(ADMIN) } })).status).toBe(200);
-	});
-	afterAll(() => h.close());
-
-	test("the startup line names the mode and says owners get admin without device trust", () => {
-		expect(h.app.central).toBeDefined();
-		expect(describeConfig(loadConfig([], { TYPETORCH_API_KEY: API, TYPETORCH_ADMIN_TOKEN: ADMIN, TYPETORCH_DATA_DIR: "/tmp/never-used", TYPETORCH_EXPLORER: "off", ...DEFAULT_ENV }))).toContain("unblessed browsers: admin (typetorch.dev logins get their roles in full without device trust)");
-		expect(describeConfig(loadConfig([], { TYPETORCH_API_KEY: API, TYPETORCH_ADMIN_TOKEN: ADMIN, TYPETORCH_DATA_DIR: "/tmp/never-used", TYPETORCH_EXPLORER: "off", ...ENV }))).not.toContain("without device trust");
-	});
-
-	test("an owner on a browser that was never trusted gets full admin, with no banner and no device tie", async () => {
-		const r = await c.login();
-		expect(r.status).toBe(302);
-		expect(r.location).toBe("/");
-		expect(r.device).toBeUndefined();
-		const info = await check(r.session);
-		expect(info.role).toBe("admin");
-		expect(info.user).toMatchObject({ kind: "roblox", userId: OWNER, login: "typetorch.dev" });
-		expect(info.untrustedOwner).toBeUndefined();
-		expect(info.trustWithToken).toBeUndefined();
-		expect((await h.call("/v1/admin/settings", { headers: { cookie: r.session as string } })).status).toBe(200);
-		expect(h.logs.some((l) => l.includes(`login: typetorch.dev user ${OWNER} full roles (unblessed device, TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin)`))).toBe(true);
-		expect(h.logs.join("\n")).not.toContain((r.session as string).slice("tt_session=".length));
-	});
-
-	test("a viewer stays read-only, without the banner", async () => {
-		const v = await c.login({ sub: VIEWER });
-		const info = await check(v.session);
-		expect(info.role).toBe("web");
-		expect(info.untrustedOwner).toBeUndefined();
-		expect((await h.call("/v1/admin/settings", { headers: { cookie: v.session as string } })).status).toBe(403);
-	});
-
-	test("someone not on the lists is still refused; the owner list is checked at login", async () => {
-		const r = await c.login({ sub: STRANGER });
-		expect(r.location).toBe("/?login_error=not_owner");
-		expect(r.session).toBeUndefined();
-	});
-
-	test("blessing still works: a trusted browser's login is tied to its device", async () => {
-		const blessed = await h.call("/auth/device", { method: "POST", ip: c.freshIp(), ...json({ token: ADMIN }), headers: { "content-type": "application/json", ...XT } });
-		expect(blessed.status).toBe(200);
-		const device = c.cookieValue(blessed, "tt_device")?.split(";")[0] as string;
-		expect(device).toBeDefined();
-		const ok = await c.login({}, { device });
-		expect(ok.device).toBeDefined();
-		expect((await check(ok.session)).role).toBe("admin");
-		expect(h.logs.some((l) => l.includes(`login: typetorch.dev user ${OWNER} full roles (blessed device)`))).toBe(true);
-	});
-});
-
-describe("Sign in with typetorch.dev: blessing with the CLI's signed link", () => {
-	test("PUT /v1/access/keys (admin token only), a one-time challenge, a link signed by the signing key", async () => {
-		const fakes = new Fakes();
-		fakes.robloxKeys = [await robloxKey("roblox-k1")];
-		const h = await harness(ENV, { fetch: fakes.fetch });
-		fakes.h = h;
-		const c = client(() => ({ h, fakes }));
-		try {
-			await h.call("/v1/access", { method: "PUT", ...json({ seq: 1, owners: [OWNER] }), headers: { "content-type": "application/json", ...bearer(ADMIN) } });
-			const signing = generateKeyPairSync("ed25519");
-			const raw = Buffer.from((signing.publicKey.export({ format: "jwk" }) as { x: string }).x, "base64url").toString("base64");
-			// No keys yet: no challenge.
-			expect((await h.call("/auth/bless/challenge")).status).toBe(404);
-			// The keys come with the admin token, never from a browser session.
-			const session = `tt_session=${h.app.sessions.create({ kind: "token" })}`;
-			expect((await h.call("/v1/access/keys", { method: "PUT", ...json({ keys: [raw] }), headers: { "content-type": "application/json", cookie: session, ...XT } })).status).toBe(403);
-			expect((await h.call("/v1/access/keys", { method: "PUT", ...json({ keys: ["short"] }), headers: { "content-type": "application/json", ...bearer(ADMIN) } })).status).toBe(400);
-			expect(await asJson(await h.call("/v1/access/keys", { method: "PUT", ...json({ keys: [raw] }), headers: { "content-type": "application/json", ...bearer(ADMIN) } }))).toEqual({ keys: [raw] });
-
-			const challenge = async () => (await asJson(await h.call("/auth/bless/challenge"))) as { challenge: string; fingerprint: string };
-			const link = (ch: string, key = signing.privateKey, fp = h.app.central?.fingerprint as string) => `/auth/bless?challenge=${ch}&sig=${b64(edSign(null, Buffer.from(blessMessage(fp, ch)), key))}`;
-			const one = await challenge();
-			expect(one.fingerprint).toBe(h.app.central?.fingerprint as string);
-			// Signed by another key, or for another backend: refused (and the challenge is spent).
-			const other = generateKeyPairSync("ed25519").privateKey;
-			expect((await h.call(link(one.challenge, other))).headers.get("location")).toBe("/?login_error=bless");
-			expect((await h.call(link(one.challenge))).headers.get("location")).toBe("/?login_error=bless");
-			const two = await challenge();
-			expect((await h.call(link(two.challenge, signing.privateKey, `tt1-${"b".repeat(32)}`))).headers.get("location")).toBe("/?login_error=bless");
-			// A good link blesses this browser.
-			const three = await challenge();
-			const ok = await h.call(link(three.challenge), { ip: "10.40.0.1" });
-			expect(ok.headers.get("location")).toBe("/?blessed=1");
-			const device = ok.headers.getSetCookie().find((x) => x.startsWith("tt_device="))?.split(";")[0] as string;
-			expect(device).toBeDefined();
-			// Single use.
-			expect((await h.call(link(three.challenge), { ip: "10.40.0.2" })).headers.get("location")).toBe("/?login_error=bless");
-			// The CLI's link pasted into a browser where the owner is signed in read-only: that session becomes admin
-			// (a new id); the owner's session in another browser and a viewer's session stay read-only.
-			const roleOf = async (cookie: string | undefined) => (await asJson(await h.call("/v1/auth/check", { headers: cookie ? { cookie } : {} }))).role as string | undefined;
-			const owner = await c.login();
-			const otherBrowser = await c.login();
-			const viewer = await c.login({ sub: VIEWER });
-			expect(await roleOf(owner.session)).toBe("web");
-			const four = await challenge();
-			const pasted = await h.call(link(four.challenge), { ip: "10.40.0.3", headers: { cookie: owner.session as string } });
-			expect(pasted.headers.get("location")).toBe("/?blessed=1");
-			const setSession = pasted.headers.getSetCookie().find((x) => x.startsWith("tt_session="));
-			expect(setSession).toContain("SameSite=Strict");
-			const upgraded = setSession?.split(";")[0] as string;
-			expect(upgraded).not.toBe(owner.session);
-			expect(await roleOf(owner.session)).toBeUndefined();
-			expect(await roleOf(upgraded)).toBe("admin");
-			expect(await roleOf(otherBrowser.session)).toBe("web");
-			const five = await challenge();
-			const fromViewer = await h.call(link(five.challenge), { ip: "10.40.0.4", headers: { cookie: viewer.session as string } });
-			expect(fromViewer.headers.get("location")).toBe("/?blessed=1");
-			expect(fromViewer.headers.getSetCookie().some((x) => x.startsWith("tt_session="))).toBe(false);
-			expect(await roleOf(viewer.session)).toBe("web");
-			// A bad link upgrades nothing.
-			const six = await challenge();
-			const bad = await h.call(link(six.challenge, other), { ip: "10.40.0.5", headers: { cookie: otherBrowser.session as string } });
-			expect(bad.headers.get("location")).toBe("/?login_error=bless");
-			expect(bad.headers.getSetCookie().some((x) => x.startsWith("tt_session="))).toBe(false);
-			expect(await roleOf(otherBrowser.session)).toBe("web");
-			const r = await c.login({}, { device });
-			expect((await asJson(await h.call("/v1/auth/check", { headers: { cookie: r.session as string } }))).role).toBe("admin");
-			const list = await asJson(await h.call("/v1/admin/devices", { headers: { cookie: r.session as string } }));
-			expect((list.devices as { via: string }[]).some((d) => d.via === "signing key")).toBe(true);
-		} finally {
-			await h.close();
-		}
-	});
 });
 
 describe("Sign in with typetorch.dev: viewers stay strictly read-only", () => {
@@ -1154,7 +864,7 @@ describe("Sign in with typetorch.dev: viewers stay strictly read-only", () => {
 		writeFileSync(join(web, "..env"), "leaked-admin-token-dotdot");
 		h = await harness({ ...ENV, TYPETORCH_EXPLORER: "on", TYPETORCH_WEB_DIR: web, TYPETORCH_ALERT_WEBHOOK_URL: "https://hooks.example.com/secret-webhook-path" }, { fetch: fakes.fetch });
 		fakes.h = h;
-		await h.call("/v1/access", { method: "PUT", ...json({ seq: 1, owners: [OWNER] }), headers: { "content-type": "application/json", ...bearer(ADMIN) } });
+		await setOwners(h, [OWNER]);
 		const v = await c.login({ sub: VIEWER });
 		viewer = { cookie: v.session as string, ...XT, origin: PUBLIC };
 		const o = await c.login({ sub: OWNER });
@@ -1165,13 +875,13 @@ describe("Sign in with typetorch.dev: viewers stay strictly read-only", () => {
 		rmSync(join(web, ".."), { recursive: true, force: true });
 	});
 
-	for (const who of ["viewer", "owner on an unblessed device"] as const) {
-		test(`${who}: the server's configuration, secrets and every write are refused`, async () => {
-			const headers = who === "viewer" ? viewer : owner;
+	{
+		test("viewer: the server's configuration, secrets and every write are refused", async () => {
+			const headers = viewer;
 			const check = await asJson(await h.call("/v1/auth/check", { headers }));
 			expect(check.role).toBe("web");
-			// Only the owner is told the browser isn't trusted yet; a viewer just reads.
-			expect(check.untrustedOwner).toBe(who === "viewer" ? undefined : true);
+			expect(check).not.toHaveProperty("untrustedOwner");
+			expect((await asJson(await h.call("/v1/auth/check", { headers: owner }))).role).toBe("admin");
 			const refused = async (path: string, init: RequestInit = {}) => {
 				const res = await h.call(path, { ...init, headers: { "content-type": "application/json", ...headers } });
 				expect(`${init.method ?? "GET"} ${path} ${res.status}`).toBe(`${init.method ?? "GET"} ${path} 403`);
@@ -1179,26 +889,18 @@ describe("Sign in with typetorch.dev: viewers stay strictly read-only", () => {
 				expect(text).not.toContain("secret-webhook-path");
 				expect(text).not.toContain(ADMIN);
 			};
-			// The settings (runtime and file), storage, the access list, the signing keys, devices, a report.
+			// The settings (runtime and file), storage, the access list, a report.
 			await refused("/v1/admin/settings");
 			await refused("/v1/settings");
 			await refused("/v1/storage");
 			await refused("/v1/access");
-			await refused("/v1/access/keys");
-			await refused("/v1/admin/devices");
 			// Every write.
 			await refused("/v1/admin/settings", { method: "PATCH", body: JSON.stringify({ alertWebhookUrl: null }) });
 			await refused("/v1/admin/settings/test-alert", { method: "POST" });
 			await refused("/v1/access", { method: "PUT", body: JSON.stringify({ seq: 2, owners: [VIEWER] }) });
-			await refused("/v1/access/keys", { method: "PUT", body: JSON.stringify({ keys: [] }) });
-			await refused("/v1/admin/devices/0123456789abcdef", { method: "DELETE" });
 			await refused("/v1/central/report", { method: "POST" });
 			await refused("/v1/identity/backfill", { method: "POST", body: "{}" });
 			await refused("/v1/erasure", { method: "POST", body: JSON.stringify({ pid: "p1" }) });
-			// A session can't bless its own device: that takes the admin token or the signing key.
-			const bless = await h.call("/auth/device", { method: "POST", body: JSON.stringify({ token: "" }), headers: { "content-type": "application/json", ...headers } });
-			expect(bless.status).toBe(401);
-			expect(bless.headers.getSetCookie().some((x) => x.startsWith("tt_device="))).toBe(false);
 			// /healthz gives the session the plain answer.
 			expect(await asJson(await h.call("/healthz", { headers }))).toEqual({ ok: true });
 		});

@@ -190,18 +190,6 @@ describeWithPack("admin, maps and Roblox mocks", () => {
 		expect(audit.entries[0]?.action).toBe("backup.download");
 	});
 
-	it("lists and revokes trusted browsers", async () => {
-		const api = testApi();
-		const devices = await api.devices();
-		expect(devices.length).toBe(3);
-		expect(devices.filter((d) => d.current).length).toBe(1);
-		const other = devices.find((d) => !d.current) as (typeof devices)[number];
-		const left = await api.revokeDevice(other.id);
-		expect(left.map((d) => d.id)).not.toContain(other.id);
-		await expect(api.revokeDevice(other.id)).rejects.toMatchObject({ status: 404 });
-		await expect(api.revokeDevice("zz")).rejects.toMatchObject({ status: 400 });
-	});
-
 	it("measures the data folder from the pack", async () => {
 		const api = testApi();
 		const s = await api.storage();
@@ -319,6 +307,5 @@ describeWithPack("admin, maps and Roblox mocks", () => {
 		expectPrivate(await api.robloxProducts({ gamepass: [1525207977], product: [3476606134] }));
 		expectPrivate(await api.robloxDemographics({}));
 		expectPrivate(await mapsApi.list());
-		expectPrivate(await api.devices());
 	});
 });

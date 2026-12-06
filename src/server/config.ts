@@ -2,12 +2,14 @@
  * Backend settings from the environment and an optional env file (`--env-file <path>` or TYPETORCH_ENV_FILE; real
  * environment variables win). Values stay in this object and are never printed; only names are.
  *
- * Required: TYPETORCH_API_KEY (or its newer name TYPETORCH_FLEET_KEY: game servers write with it) and TYPETORCH_ADMIN_TOKEN (the CLI and the explorer read and
- * manage with it), 32+ characters each and different. Everything else is optional; the tuning knobs keep their defaults.
- * Who may sign in is not set here: users, roles and API keys live in the fleet SQLite file (plans/38). The old
- * TYPETORCH_WEB_VIEWERS is read only for its one-time move into users with the viewer role (`legacyWebViewers`).
- * The names from before the rename (TT_ANALYTICS_*, TT_FLEET_*, TT_SERVER_PARTS, TYPETORCH_FLEET_*) are still read for
- * one release, each with a one-line warning that names the new one (`config.warnings`).
+ * Nothing is required. Who may sign in is not set here: users, roles and API keys live in the fleet SQLite file
+ * (plans/38). The env tokens TYPETORCH_ADMIN_TOKEN, TYPETORCH_API_KEY (+ _PREVIOUS) and TYPETORCH_LOOKUP_TOKEN (32+
+ * characters each, all different) are saved as API keys at start (keys.ts importEnv); with none of them and no admin user
+ * the server starts and says how to get in (set TYPETORCH_ADMIN_TOKEN and restart). Ingest nodes (TYPETORCH_ROLE=ingest)
+ * still need TYPETORCH_API_KEY and TYPETORCH_ADMIN_TOKEN: they check the game key and pull the erased list with them. The
+ * old TYPETORCH_WEB_VIEWERS is read only for its one-time move into users with the viewer role (`legacyWebViewers`).
+ * The names from before the 2026-10-09 rename (TT_ANALYTICS_*, TT_FLEET_*, TT_SERVER_PARTS, TYPETORCH_FLEET_*) are no
+ * longer read: one set without its new name stops the start with a message naming the new one (legacy-env.ts).
  */
 import { checkDropRules, type ErrorDropRule } from "../errors/drop-rules.ts";
 import { existsSync, readFileSync } from "node:fs";
@@ -95,26 +97,26 @@ export interface ServerConfig {
 	port: number;
 	/** Which parts run: the DuckDB analytics API, the SQLite fleet API, or both (default). Error logs are always on. */
 	parts: Set<ServerPart>;
-	/** The API key game servers write with, then the previous one while it is rotated (accepted too). */
-	apiKeys: string[];
-	/** The admin token: reads and manages (the CLI, the explorer's token login). */
-	adminToken: string;
 	/**
-	 * The lookup token (TYPETORCH_LOOKUP_TOKEN): reaches GET /v1/identity/resolve (pid <-> UserId) and nothing else, for
-	 * scripts and LLM agents that must not hold the admin token. Undefined = that route takes the admin role only.
+	 * TYPETORCH_API_KEY, then TYPETORCH_API_KEY_PREVIOUS (each when set): saved as fleet keys at start; an ingest node
+	 * checks game servers against them directly.
 	 */
+	apiKeys: string[];
+	/** TYPETORCH_ADMIN_TOKEN, when set: saved as an admin key at start (the first or a recovery admin key). */
+	adminToken?: string;
+	/** TYPETORCH_LOOKUP_TOKEN, when set: saved as a key with the lookup role at start. */
 	lookupToken?: string;
 	/** The removed TYPETORCH_WEB_VIEWERS, read only for its one-time move into users with the viewer role (plans/38). */
 	legacyWebViewers: number[];
 	/** Only these addresses may reach admin routes and the login (everything else gets 404). Undefined = any. */
 	adminAllowIps?: IpRule[];
-	/** Explorer login with the admin token (TYPETORCH_TOKEN_LOGIN=off hides and refuses it). */
+	/** The explorer's and the app's API key login (TYPETORCH_TOKEN_LOGIN=off hides and refuses it; the name is kept). */
 	tokenLogin: boolean;
 	/** Sign in with Roblox: the OAuth app's client id and secret. Both set = on. */
 	robloxOAuth?: { clientId: string; clientSecret: string };
 	/**
-	 * Sign in with typetorch.dev (on by default; TYPETORCH_CENTRAL_LOGIN=off turns it off): the broker's origin, the
-	 * role of an owner on a device that was never blessed, optional pinned key ids, optional pins of TypeTorch's Roblox
+	 * Sign in with typetorch.dev (on by default; TYPETORCH_CENTRAL_LOGIN=off turns it off): the broker's origin,
+	 * optional pinned key ids, optional pins of TypeTorch's Roblox
 	 * client id and Roblox's discovery document (else read from <issuer>/.well-known/typetorch-login), and the label the
 	 * origin report sends. Needs TYPETORCH_PUBLIC_URL over https (or http on loopback); without it the login stays off.
 	 */
@@ -263,12 +265,8 @@ export interface ServerConfig {
 	warnings: string[];
 }
 
-export type CentralUnblessed = "admin" | "viewer" | "refuse";
-
 export interface CentralLoginConfig {
 	issuer: string;
-	/** What a user gets on a browser that was never blessed: viewer (read-only at most, the default), admin (their roles in full) or refused. */
-	unblessed: CentralUnblessed;
 	kids?: string[];
 	/** TYPETORCH_ROBLOX_BROKER_CLIENT_ID: a pin; the broker's published value must equal it. */
 	robloxClientId?: string;
@@ -463,51 +461,34 @@ export function loadConfig(argv: string[] = process.argv.slice(2), realEnv: Reco
 	const first = applyLegacyEnv(nonEmpty);
 	const envFile = at >= 0 ? argv[at + 1] : first.env.TYPETORCH_ENV_FILE;
 	const fileEnv = envFile ? parseDotEnv(readFileSync(resolve(envFile), "utf8")) : {};
-	const fromFile = applyLegacyEnv(fileEnv);
+	// An old name in the file is fine when its new name is set in the file or the real environment (then only a warning).
+	const fromFile = applyLegacyEnv({ ...fileEnv, ...first.env });
 	// The real environment wins over the file; legacy names in the file lose to new names anywhere.
 	const merged = { ...fromFile.env, ...first.env };
 	const warnings = [...first.warnings, ...fromFile.warnings.map((w) => `${w} (in the env file)`)];
-
-	// Plans/38: TYPETORCH_FLEET_KEY (+ _PREVIOUS) is the fleet key's newer name; TYPETORCH_API_KEY (+ _PREVIOUS) keeps working.
-	for (const [alias, name] of [
-		["TYPETORCH_FLEET_KEY", "TYPETORCH_API_KEY"],
-		["TYPETORCH_FLEET_KEY_PREVIOUS", "TYPETORCH_API_KEY_PREVIOUS"],
-	] as const) {
-		const value = merged[alias];
-		if (!value) continue;
-		if (merged[name] && merged[name] !== value) throw new Error(`${alias} and ${name} are two names of one setting (the fleet key) and are set to different values: keep one`);
-		merged[name] = value;
-	}
-	// TT_ANALYTICS_INGEST_TOKENS was a comma-separated list: every entry stays accepted.
-	const legacyList = (nonEmpty.TT_ANALYTICS_INGEST_TOKENS ?? fileEnv.TT_ANALYTICS_INGEST_TOKENS ?? "")
-		.split(",")
-		.map((t) => t.trim())
-		.filter(Boolean);
-	const legacyIgnored = Boolean(merged.TYPETORCH_API_KEY);
-	if (legacyList.length) {
-		if (legacyIgnored) warnings.push("TT_ANALYTICS_INGEST_TOKENS is ignored because TYPETORCH_API_KEY is set; remove it");
-		else {
-			warnings.push("TT_ANALYTICS_INGEST_TOKENS is deprecated: use TYPETORCH_API_KEY (and TYPETORCH_API_KEY_PREVIOUS while rotating)");
-			merged.TYPETORCH_API_KEY = legacyList[0];
-			if (legacyList[1] && !merged.TYPETORCH_API_KEY_PREVIOUS) merged.TYPETORCH_API_KEY_PREVIOUS = legacyList[1];
-		}
-	}
 	const env = merged;
+	if (env.TYPETORCH_CENTRAL_LOGIN_UNBLESSED) warnings.push("TYPETORCH_CENTRAL_LOGIN_UNBLESSED is ignored: browser blessing was removed, a user's roles decide access; remove it");
 
-	const apiKey = secret(env, "TYPETORCH_API_KEY", true) as string;
+	// Ingest nodes check game servers and pull the erased list with the env values themselves (ingest-node.ts).
+	const ingest = env.TYPETORCH_ROLE?.trim().toLowerCase() === "ingest";
+	const apiKey = secret(env, "TYPETORCH_API_KEY", ingest);
 	const previous = secret(env, "TYPETORCH_API_KEY_PREVIOUS", false);
-	const adminToken = secret(env, "TYPETORCH_ADMIN_TOKEN", true) as string;
-	if (apiKey === adminToken) throw new Error("TYPETORCH_API_KEY and TYPETORCH_ADMIN_TOKEN must be different values (the API key lives in game servers; the admin token must not)");
-	if (previous && previous === adminToken) throw new Error("TYPETORCH_API_KEY_PREVIOUS must differ from TYPETORCH_ADMIN_TOKEN");
-	// Further keys of an old comma list stay accepted for the release the old names are read, unless TYPETORCH_API_KEY is
-	// set (then the whole list is ignored, as the warning says).
-	const apiKeys = [apiKey, ...(previous ? [previous] : []), ...(legacyIgnored ? [] : legacyList.slice(2))].filter((k, i, all) => all.indexOf(k) === i);
-	for (const key of apiKeys) {
-		if (key.length < MIN_SECRET_LENGTH) throw new Error(`each TT_ANALYTICS_INGEST_TOKENS entry must be at least ${MIN_SECRET_LENGTH} characters`);
-		if (key === adminToken) throw new Error("an API key equals TYPETORCH_ADMIN_TOKEN; they must be different values");
-	}
+	const adminToken = secret(env, "TYPETORCH_ADMIN_TOKEN", ingest);
 	const lookupToken = secret(env, "TYPETORCH_LOOKUP_TOKEN", false);
-	if (lookupToken && (lookupToken === adminToken || apiKeys.includes(lookupToken))) throw new Error("TYPETORCH_LOOKUP_TOKEN must differ from TYPETORCH_ADMIN_TOKEN and every API key");
+	// All different: each is saved as its own key with its own role (one value can't be two keys).
+	const named = [
+		["TYPETORCH_ADMIN_TOKEN", adminToken],
+		["TYPETORCH_API_KEY", apiKey],
+		["TYPETORCH_API_KEY_PREVIOUS", previous],
+		["TYPETORCH_LOOKUP_TOKEN", lookupToken],
+	] as const;
+	for (let i = 0; i < named.length; i++) for (let j = i + 1; j < named.length; j++) {
+		const [an, av] = named[i] as readonly [string, string | undefined];
+		const [bn, bv] = named[j] as readonly [string, string | undefined];
+		if (av && bv && av === bv) throw new Error(`${an} and ${bn} must be different values (each is its own API key with its own role)`);
+	}
+	if (previous && !apiKey) throw new Error("TYPETORCH_API_KEY_PREVIOUS is set without TYPETORCH_API_KEY");
+	const apiKeys = [apiKey, previous].filter((k): k is string => Boolean(k));
 	let legacyWebViewers: number[] = [];
 	try {
 		legacyWebViewers = parseUserIds(env.TYPETORCH_WEB_VIEWERS ?? "", 1000);
@@ -605,11 +586,6 @@ export function loadConfig(argv: string[] = process.argv.slice(2), realEnv: Reco
 	if (flag(env, "TYPETORCH_CENTRAL_LOGIN", true)) {
 		const issuer = originOf(env.TYPETORCH_CENTRAL_LOGIN_ISSUER ?? CENTRAL_LOGIN_ISSUER);
 		if (!issuer) throw new Error("TYPETORCH_CENTRAL_LOGIN_ISSUER must be an origin: https://host[:port] (plain http only for localhost / 127.0.0.1), no path");
-		// viewer (default): a browser that was never blessed gets read-only at most; admin: the user's roles in full on any
-		// browser; refuse: no sign-in there. `web` is the old name of viewer.
-		const unblessedRaw = (env.TYPETORCH_CENTRAL_LOGIN_UNBLESSED || "viewer").trim().toLowerCase();
-		const unblessed = unblessedRaw === "web" ? "viewer" : unblessedRaw;
-		if (unblessed !== "admin" && unblessed !== "viewer" && unblessed !== "refuse") throw new Error("TYPETORCH_CENTRAL_LOGIN_UNBLESSED is viewer (the default), admin or refuse");
 		const kids = (env.TYPETORCH_CENTRAL_LOGIN_KIDS ?? "")
 			.split(",")
 			.map((k) => k.trim())
@@ -627,7 +603,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2), realEnv: Reco
 		const label = (env.TYPETORCH_CENTRAL_LOGIN_LABEL ?? (publicUrl ? new URL(publicUrl).host : "")).replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 64);
 		if (!publicUrl) warnings.push("Sign in with typetorch.dev is off: set TYPETORCH_PUBLIC_URL (the callback is <public url>/auth/typetorch/callback)");
 		else if (!originOf(publicUrl)) warnings.push("Sign in with typetorch.dev is off: TYPETORCH_PUBLIC_URL must be https (plain http only for localhost / 127.0.0.1)");
-		else centralLogin = { issuer, unblessed: unblessed as CentralUnblessed, label: label || "TypeTorch backend", ...(kids.length ? { kids } : {}), ...(clientId ? { robloxClientId: clientId } : {}), ...(discovery ? { robloxDiscoveryUrl: discovery } : {}) };
+		else centralLogin = { issuer, label: label || "TypeTorch backend", ...(kids.length ? { kids } : {}), ...(clientId ? { robloxClientId: clientId } : {}), ...(discovery ? { robloxDiscoveryUrl: discovery } : {}) };
 	}
 
 	// The explorer: TYPETORCH_WEB_DIR, else web/dist next to src/ (or dist/) when it has been built.
@@ -652,7 +628,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2), realEnv: Reco
 		port: num(env, "PORT", 8787, 0, 65535),
 		parts,
 		apiKeys,
-		adminToken,
+		...(adminToken ? { adminToken } : {}),
 		...(lookupToken ? { lookupToken } : {}),
 		legacyWebViewers,
 		tokenLogin: flag(env, "TYPETORCH_TOKEN_LOGIN", true),
@@ -782,12 +758,11 @@ export function describeConfig(config: ServerConfig): string {
 		...(config.role !== "all" ? [`role=${config.role}`, `queue=${config.queue ? `bucket set, prefix ${JSON.stringify(config.queue.prefix)}` : "not set"}`, ...(config.role === "ingest" ? [`main url=${config.mainUrl ?? "not set"}`, `rotate=${config.ingestRotateSeconds} s`] : [])] : []),
 		`parts=${[...config.parts].join("+")}`,
 		`data=${config.dataDir}`,
-		`api keys=${config.apiKeys.length}`,
-		`lookup token=${yes(config.lookupToken)}`,
+		`env tokens=${[config.adminToken ? "admin" : "", config.apiKeys.length ? `fleet${config.apiKeys.length > 1 ? "+previous" : ""}` : "", config.lookupToken ? "lookup" : ""].filter(Boolean).join(",") || "none"}`,
 		`explorer=${config.webDir ? "served at /" : "not served"}`,
-		`token login=${config.tokenLogin ? "on" : "off"}`,
+		`api key login=${config.tokenLogin ? "on" : "off"}`,
 		`roblox sign-in=${config.robloxOAuth ? "on" : "off"}`,
-		`typetorch.dev login=${config.centralLogin ? `on (issuer ${config.centralLogin.issuer}, unblessed browsers: ${config.centralLogin.unblessed}${config.centralLogin.unblessed === "admin" ? " (typetorch.dev logins get their roles in full without device trust)" : ""}${config.centralLogin.kids ? `, ${config.centralLogin.kids.length} pinned kid(s)` : ""}${config.centralLogin.robloxClientId || config.centralLogin.robloxDiscoveryUrl ? ", Roblox settings pinned" : `, Roblox client id from the broker, discovery ${["localhost", "127.0.0.1", "[::1]"].includes(new URL(config.centralLogin.issuer).hostname) ? "from the local broker" : "Roblox's own"}`})` : "off"}`,
+		`typetorch.dev login=${config.centralLogin ? `on (issuer ${config.centralLogin.issuer}${config.centralLogin.kids ? `, ${config.centralLogin.kids.length} pinned kid(s)` : ""}${config.centralLogin.robloxClientId || config.centralLogin.robloxDiscoveryUrl ? ", Roblox settings pinned" : `, Roblox client id from the broker, discovery ${["localhost", "127.0.0.1", "[::1]"].includes(new URL(config.centralLogin.issuer).hostname) ? "from the local broker" : "Roblox's own"}`})` : "off"}`,
 		`admin allow list=${config.adminAllowIps ? `${config.adminAllowIps.length} rule(s)` : "off"}`,
 		`trust proxy=${config.trustProxy || "off"}${config.trustedProxies ? ` (from ${config.trustedProxies.length} proxy rule(s))` : ""}`,
 		`cloudflare=${config.cloudflareIps ? "on" : "off"}`,

@@ -1,8 +1,9 @@
 /**
  * Settings, Access (plans/38): who gets in. API keys (machines: game servers, the CLI, bots and agents), Roles (sets of
- * permissions), Users (Roblox accounts that sign in) and Devices (trusted browsers, the mobile app's sessions).
+ * permissions), Users (Roblox accounts that sign in) and Devices (Sign in with typetorch.dev, the mobile app's sessions).
  *
- * Built-in keys are the backend's environment tokens, explained in plain words; they are rotated on Coolify, never here.
+ * The environment's tokens are saved as ordinary API keys ("admin (from env)", ...): listed with the others under a
+ * "from env" badge and revocable like any key (revoking locks that env value out until it is changed on Coolify).
  * Built-in roles can't be deleted; admin and fleet are fixed, the others have an editable permission set. Custom roles
  * are editable and deletable. Every user row is editable here. A control is off when the session may not give what it
  * would give: the backend refuses granting up either way. A new key is shown once and never again.
@@ -35,10 +36,10 @@ export type AccessTab = (typeof ACCESS_TABS)[number];
 const TAB_TITLES: Record<AccessTab, string> = { keys: "API keys", roles: "Roles", users: "Users", devices: "Devices" };
 
 /** Where a user row came from, in plain words. */
-export const SOURCE_TEXT: Record<AccessUserSource, string> = { explorer: "explorer", cli: "CLI owner sync", migrated: "migrated" };
+export const SOURCE_TEXT: Record<AccessUserSource, string> = { explorer: "explorer", cli: "CLI (owner)", migrated: "migrated" };
 const SOURCE_TITLE: Record<AccessUserSource, string> = {
 	explorer: "Added in the explorer (or the CLI's users add)",
-	cli: "Added by the CLI's owner sync (typetorch settings)",
+	cli: "Added by the CLI as a project owner",
 	migrated: "Carried over once from the old sign-in lists",
 };
 
@@ -127,29 +128,6 @@ function RoleBadges({ names }: { names: readonly string[] }) {
 }
 
 // API keys ------------------------------------------------------------------------------------------------------------
-
-/** The built-in keys (the backend's environment tokens) in plain words. */
-function BuiltInKeys({ keys }: { keys: AccessKey[] }) {
-	return (
-		<Section title="Built-in keys" description="The backend's environment tokens. They always work, can't be revoked here, and are changed (rotated) in the environment on Coolify, then redeployed.">
-			<ul className="space-y-3">
-				{keys.map((k) => (
-					<li key={k.id} className="grid gap-1 border-b pb-3 last:border-b-0 last:pb-0 md:grid-cols-[16rem_1fr]">
-						<div className="min-w-0 space-y-1">
-							<div className="flex flex-wrap items-center gap-1.5">
-								<KeyRound className="size-4 text-muted-foreground" aria-hidden />
-								<span className="font-medium">{k.id === "env:admin" ? "Admin key" : k.id === "env:lookup" ? "Lookup key" : k.id === "env:fleet-previous" ? "Previous fleet key" : k.id === "env:fleet" ? "Fleet key" : k.name}</span>
-								<RoleBadges names={k.roles} />
-							</div>
-							<div className="break-all font-mono text-[11px] text-muted-foreground">{k.name}</div>
-						</div>
-						<p className="text-sm text-muted-foreground">{k.about}</p>
-					</li>
-				))}
-			</ul>
-		</Section>
-	);
-}
 
 function NewKeyShown({ made, onDone }: { made: CreatedKey; onDone(): void }) {
 	const [copied, setCopied] = useState(false);
@@ -340,8 +318,15 @@ function KeysTab({ roleList }: { roleList: RoleList | undefined }) {
 			accessor: (k) => k.name,
 			cell: (k) => (
 				<span className="min-w-0">
-					<span className="block font-medium">{k.name}</span>
-					<span className="block font-mono text-[11px] text-muted-foreground">ttk_{k.id}_...</span>
+					<span className="flex flex-wrap items-center gap-1.5">
+						<span className="font-medium">{k.name}</span>
+						{k.origin ? <Badge variant="outline">from env</Badge> : null}
+					</span>
+					{k.origin ? (
+						k.about ? <span className="block max-w-md whitespace-normal text-xs text-muted-foreground">{k.about}</span> : null
+					) : (
+						<span className="block font-mono text-[11px] text-muted-foreground">ttk_{k.id}_...</span>
+					)}
 				</span>
 			),
 		},
@@ -360,7 +345,7 @@ function KeysTab({ roleList }: { roleList: RoleList | undefined }) {
 						<Button variant="ghost" size="xs" disabled={!mayTouch || !roleList} onClick={() => setEditing(k)}>
 							Edit roles
 						</Button>
-						<ConfirmButton label="Revoke" confirm={`Revoke ${k.name}`} disabled={!mayTouch || revoke.isPending} onConfirm={() => revoke.mutate(k.id)} />
+						<ConfirmButton label="Revoke" confirm={`Revoke ${k.name}`} warning={k.origin ? "Locks this env value out until it is changed on Coolify." : undefined} disabled={!mayTouch || revoke.isPending} onConfirm={() => revoke.mutate(k.id)} />
 					</span>
 				);
 			},
@@ -369,15 +354,12 @@ function KeysTab({ roleList }: { roleList: RoleList | undefined }) {
 	return (
 		<QueryState query={keys}>
 			{(list) => {
-				const builtIn = list.filter((k) => k.builtIn);
-				const named = list.filter((k) => !k.builtIn);
 				return (
 					<div className="space-y-4">
 						{made ? <NewKeyShown made={made} onDone={() => setMade(null)} /> : null}
-						<BuiltInKeys keys={builtIn} />
-						<Section title="API keys" description="Named keys (ttk_...). A revoked key stops at its next request; so do the explorer sessions made by pasting it.">
-							{named.length ? (
-								<DataTable id="access-keys" label="API keys" columns={columns} data={named} defaultSort={[{ id: "name", desc: false }]} urlSync={false} />
+						<Section title="API keys" description="Named keys (ttk_...) and the environment's tokens (from env). A revoked key stops at its next request; so do the explorer sessions made by pasting it.">
+							{list.length ? (
+								<DataTable id="access-keys" label="API keys" columns={columns} data={list} defaultSort={[{ id: "name", desc: false }]} urlSync={false} />
 							) : (
 								<EmptyState>No named keys yet. Make one below for a bot or an agent.</EmptyState>
 							)}
