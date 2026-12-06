@@ -363,6 +363,16 @@ const ROUTES: Route[] = [
 	{ method: "patch", path: "/v1/admin/keys/{id}", tag: "admin", roles: ["admin"], summary: "Change a key's roles: `{ ok, key }`. The key you call with answers 403", params: [p("id", "the key id")], body: obj({ roles: arr(str()), role: str("one role name (deprecated alias)") }) },
 	{ method: "delete", path: "/v1/admin/keys/{id}", tag: "admin", roles: ["admin"], summary: "Revoke a key (built-in ids answer 400; the key you call with, 403)", params: [p("id", "the key id")] },
 	{
+		method: "post",
+		path: "/v1/admin/keys/{id}/regenerate",
+		tag: "admin",
+		roles: ["admin"],
+		summary: "A new secret for a key, with its name, roles and expiry: `201 { id, key, name, roles, permissions, role, scopes, createdAt, expiresAt, replaced: { id, name, stopsAt, origin?, env? }, note? }` (the key only here, once)",
+		description: "The new key has its own id. The old one stops at once, or after `keepOldHours` (never later than its own expiry); the list shows it with `replacedBy`. The caller must hold every permission of the key (403); the key you call with needs `keepOldHours` of at least 1 (403). Revoked, expired or already regenerated: 409. `origin`, `env` and `note` are for a key saved from the environment: that variable still holds the old value.",
+		params: [p("id", "the key id")],
+		body: obj({ keepOldHours: int("0..168, default 0: how long the old key keeps working") }),
+	},
+	{
 		method: "get",
 		path: "/v1/admin/roles",
 		tag: "admin",

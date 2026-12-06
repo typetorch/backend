@@ -68,6 +68,7 @@ const NEW_ROUTES: Record<string, string> = {
 	"PATCH /v1/admin/users/{userId}": "DELETE /v1/admin/keys/{id}",
 	"DELETE /v1/admin/users/{userId}": "DELETE /v1/admin/keys/{id}",
 	"PATCH /v1/admin/keys/{id}": "DELETE /v1/admin/keys/{id}",
+	"POST /v1/admin/keys/{id}/regenerate": "DELETE /v1/admin/keys/{id}",
 	"GET /v1/admin/permissions": "GET /v1/admin/keys",
 };
 

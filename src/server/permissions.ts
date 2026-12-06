@@ -328,6 +328,7 @@ export const ROUTES: readonly RouteRule[] = [
 	r("POST", "/v1/admin/keys", "access:manage"),
 	r("PATCH", "/v1/admin/keys/{id}", "access:manage"),
 	r("DELETE", "/v1/admin/keys/{id}", "access:manage"),
+	r("POST", "/v1/admin/keys/{id}/regenerate", "access:manage"),
 	r("GET", "/v1/admin/roles", "access:manage"),
 	r("POST", "/v1/admin/roles", "access:manage"),
 	r("PATCH", "/v1/admin/roles/{name}", "access:manage"),

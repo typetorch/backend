@@ -502,6 +502,15 @@ it is for. `builtIn` is always false now. Revoked and expired keys answer 401 li
 at most once a minute. In the answers `role` and `scopes` are deprecated (the plans/31 role, `none` when none fits; the
 permissions).
 
+**Regenerating a key.** A key is shown once, so a lost or leaked one gets a new secret with
+`POST /v1/admin/keys/<id>/regenerate { keepOldHours? }` (`typetorch apikeys regenerate`): `201` with a new `id` and `key`
+(only in that answer) and the same name, roles and expiry, plus `replaced: { id, name, stopsAt }`. The old value stops at
+once, or after `keepOldHours` (0-168, default 0; never later than its own expiry), and the explorer sessions and app tokens
+made with it stop too. Until it stops it stays in the list with `replacedBy`, the new id; it can be revoked sooner. A revoked,
+expired or already regenerated key answers 409. The key you are calling with needs `keepOldHours` of at least 1 (403), so a
+lost answer can't lock you out: the old key can still regenerate the new one. Regenerating doesn't use up the 1000-key limit
+(a regenerated key counts once); old values are kept, up to 5000 rows in all.
+
 #### API keys and the environment
 
 At start, each of `TYPETORCH_ADMIN_TOKEN`, `TYPETORCH_API_KEY`, `TYPETORCH_API_KEY_PREVIOUS` and `TYPETORCH_LOOKUP_TOKEN`
@@ -511,6 +520,9 @@ unless that value was saved before. From then on the key works whether or not th
 - **Revoking wins.** A revoked value never works again, even while the variable still holds it (the start logs a warning).
 - **Rotating.** Set a new random value and restart: it becomes a new key, and the key from the variable's earlier value is
   revoked (a fleet key moved to `TYPETORCH_API_KEY_PREVIOUS` stays). Removing a variable revokes nothing.
+- **Regenerating** one makes an ordinary key ("admin (from env)" becomes `admin`), rate limited like any other. The variable
+  still holds the old value, which a restart doesn't bring back (the start logs a warning): put the new key wherever the old
+  one is used. The server may hold it in the variable too, which doesn't cut the old value's `keepOldHours` short.
 - **The first key, and getting back in.** With no admin key and no admin user the start logs one line: set
   `TYPETORCH_ADMIN_TOKEN` to a fresh `openssl rand -hex 32` and restart.
 - Ingest nodes have no key table: they still check `TYPETORCH_API_KEY` and use `TYPETORCH_ADMIN_TOKEN` themselves.
@@ -531,7 +543,7 @@ a released CLI's settings write doesn't fail.
 **No granting up.** `access:manage` is needed for any of it, and a caller only gives (or takes away) permissions it holds
 itself: a key, role or user with more than the caller is out of its reach (403). Nobody can revoke or edit the key they
 are calling with, or remove or demote themselves while they manage access, and the last key or user
-with `access:manage` can't be removed (409). Every change is audited (`keys.create|update|revoke`, `roles.*`, `users.*`,
+with `access:manage` can't be removed (409). Every change is audited (`keys.create|update|revoke|regenerate`, `roles.*`, `users.*`,
 `access.owners`: who, and the roles or permissions before and after; never a key).
 
 **API key login.** The explorer and the app sign in with any active key whose roles give `explorer:read`: the session follows
@@ -871,7 +883,7 @@ scope, and a key outside its role's scopes gets `403 { error: "forbidden", need 
 | `GET /v1/roblox/demographics?from&to&dev&players` | admin, web | Creator Hub's Demographics from Roblox: daily active users per age group, gender, locale, country, platform and OS over the range's full UTC days; device / players as Roblox's Platform / IsNewUser (matched on the values Roblox reports; `applied`, `notApplied` say what happened) |
 | `GET /v1/roblox/analytics/acquisition?days=7` | admin, web | Roblox's own play-through rate, impressions and qualified plays ([Roblox acquisition numbers](#roblox-acquisition-numbers), Open Cloud) |
 | `GET /v1/players/by-uid/<uid>/events`, `GET /v1/players/by-uid/<uid>/summary` | admin, `players:read` key | one player's support rows / summary ([API keys](#permissions-roles-and-users)); audited |
-| `GET /v1/admin/keys`, `POST /v1/admin/keys`, `PATCH /v1/admin/keys/<id>`, `DELETE /v1/admin/keys/<id>` | admin (`access:manage`) | [keys](#permissions-roles-and-users): list (built-ins too, `?all=1` with revoked), create in roles (the key once), change its roles, revoke |
+| `GET /v1/admin/keys`, `POST /v1/admin/keys`, `PATCH /v1/admin/keys/<id>`, `DELETE /v1/admin/keys/<id>`, `POST /v1/admin/keys/<id>/regenerate` | admin (`access:manage`) | [keys](#permissions-roles-and-users): list (built-ins too, `?all=1` with revoked), create in roles (the key once), change its roles, revoke, regenerate (a new secret, once) |
 | `GET /v1/admin/roles`, `POST /v1/admin/roles`, `PATCH /v1/admin/roles/<name>`, `DELETE /v1/admin/roles/<name>` | admin (`access:manage`) | roles: built-in (admin and fleet fixed, the others editable) and custom, with the permission list and how many keys and users hold each |
 | `GET /v1/admin/users`, `POST /v1/admin/users`, `PATCH /v1/admin/users/<userId>`, `DELETE /v1/admin/users/<userId>` | admin (`access:manage`) | users: Roblox users and their roles; a removal ends their sessions, app tokens and push registrations (`sessionsEnded`) |
 | `GET /v1/admin/permissions` | admin (`access:manage`) | the permission list with descriptions, the roles, the route table |
@@ -1037,7 +1049,7 @@ guards), test alerts, roles and users (`roles.*`, `users.*`), mobile app sign-in
 Roblox webhook too), the identity backfill, backups (`backup.create`, `backup.download`), live events (`live-events.create`,
 `live-events.cancel`), remote debug watches and commands, the CLI's release starts and marks (`deploy.start`,
 `deploy.mark`, by the API key), experiment changes prepared on the Experiments page (`experiment.prepare`: the
-experiment, the change and the CLI command; a refused body as `failed`), named API keys (`keys.create`, `keys.revoke`:
+experiment, the change and the CLI command; a refused body as `failed`), named API keys (`keys.create`, `keys.revoke`, `keys.regenerate`:
 the id, name and role, never the secret), per-player support reads (`players.read`: the key, the route template, the
 status and a pid count, never the UserId), the opt-in list's CSV export (`notify.users.export`, counts only), and any other write by a
 signed-in caller under `<METHOD> <route>` (a write a read-only caller tried is recorded as `refused`).
