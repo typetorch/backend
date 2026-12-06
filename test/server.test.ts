@@ -173,13 +173,17 @@ describe("identities (pid <-> UserId)", () => {
 		expect((await fetch(`${base}/v1/identity?uid=3003`, { headers: { authorization: `Bearer ${INGEST}` } })).status).toBe(401);
 	});
 
-	test("POST /v1/identity (ingest token, Basin games); the newest UserId wins, first_seen stays", async () => {
+	test("POST /v1/identity (ingest token, Basin games); a pid keeps its first UserId (another is refused), first_seen stays", async () => {
 		expect((await post("/v1/identity", { identities: [{ pid: "tmp-pid-1", uid: 77 }] })).status).toBe(401);
 		const r = await post("/v1/identity", { identities: [{ pid: "tmp-pid-1", uid: 77, t: now - 60_000 }] }, { authorization: `Bearer ${INGEST}` });
 		expect(await r.json()).toEqual({ accepted: 1, rejected: 0 });
+		// another UserId for the same pid (a forged or buggy sender) changes nothing (security audit 2026-12-06 S8.1)
 		await post("/v1/identity", { pid: "tmp-pid-1", uid: "78", t: now }, { authorization: `Bearer ${INGEST}` });
+		expect((await whois("pid=tmp-pid-1")).identities[0]).toMatchObject({ uid: 77, lastSeen: new Date(now - 60_000).toISOString() });
+		// the same UserId again refreshes last_seen
+		await post("/v1/identity", { pid: "tmp-pid-1", uid: 77, t: now }, { authorization: `Bearer ${INGEST}` });
 		const [row] = (await whois("pid=tmp-pid-1")).identities;
-		expect(row).toMatchObject({ uid: 78, firstSeen: new Date(now - 60_000).toISOString(), lastSeen: new Date(now).toISOString() });
+		expect(row).toMatchObject({ uid: 77, firstSeen: new Date(now - 60_000).toISOString(), lastSeen: new Date(now).toISOString() });
 		const summary = (await (await fetch(`${base}/v1/identity`, { headers: admin })).json()) as { count: number; backfill: boolean };
 		expect(summary).toEqual({ count: 2, backfill: true });
 	});

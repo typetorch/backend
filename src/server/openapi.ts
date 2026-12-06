@@ -337,6 +337,7 @@ const ROUTES: Route[] = [
 		summary: "One player's notifications: consent (prompt rows, inferred state and when, mute), sends with opens and plays, intents",
 		params: [q("uid", "a Roblox UserId"), q("pid", "a pid"), q("name", "a username or display name already in the name cache")],
 	},
+	{ method: "post", path: "/v1/notify/user/reset-rev", tag: "notify", roles: ["admin"], summary: "Clear one player's intent and prefs revs (back to 0) so the game servers' next items win again; audited (counts only)", body: obj({ uid: int("UserId") }, ["uid"]) },
 	{
 		method: "get",
 		path: "/v1/notify/recent",
