@@ -387,6 +387,16 @@ describe("Right to Erasure", () => {
 		expect(await (await post("/v1/erasure", null, unknown.headers, unknown.text)).json()).toMatchObject({ erased: 0 });
 	});
 
+	test("webhook: a UserId with no pid still loses its notification rows (security audit 2026-12-06 S13.1)", async () => {
+		const at = now;
+		expect((await post("/v1/notify/intents", { v: 1, items: [{ op: "presence", u: 5005, online: true, at }] }, { authorization: `Bearer ${INGEST}` })).status).toBe(200);
+		const view = async () => (await (await fetch(`${base}/v1/notify/user?uid=5005`, { headers: admin })).json()) as Record<string, unknown>;
+		expect(await view()).toMatchObject({ known: true });
+		const req = signed({ NotificationId: "n2b", EventType: "RightToErasureRequest", EventPayload: { UserId: 5005, GameIds: [4242] } });
+		expect(await (await post("/v1/erasure", null, req.headers, req.text)).json()).toMatchObject({ erased: 0 });
+		expect(await view()).toMatchObject({ known: false, state: null });
+	});
+
 	test("webhook: UserId -> pid through the DataStore, then every copy of the rows goes", async () => {
 		const pid = PID_WEBHOOK;
 		const has = async () => {
