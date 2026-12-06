@@ -4,8 +4,6 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { startApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { ADMIN, API, T0, asJson, bearer, harness, json, type Harness, setOwners } from "./harness.ts";
@@ -426,11 +424,7 @@ describe("Sign in with Roblox", () => {
 		expect((await h.call("/v1/access", { headers: bearer(API) })).status).toBe(401);
 		// Owners are users with the admin role now.
 		expect((await putAccess(11, [5, 1001])).status).toBe(200);
-		// It survives a restart (the file is in the data folder).
-		expect(existsSync(join(h.dir, "access.json"))).toBe(true);
-		// For an older build after a rollback, the file lists the users who hold every permission.
-		const file = JSON.parse(readFileSync(join(h.dir, "access.json"), "utf8"));
-		expect(file.owners).toEqual(expect.arrayContaining([5, 1001]));
+		// They survive a restart.
 		const again = await startApp(loadConfig([], { TYPETORCH_API_KEY: API, TYPETORCH_ADMIN_TOKEN: ADMIN, TYPETORCH_DATA_DIR: h.dir, PORT: "0", TYPETORCH_PARTS: "fleet", TYPETORCH_EXPLORER: "off", ...env }), { manualJobs: true, log: () => {}, fetch: roblox.fetch });
 		try {
 			const listed = (await asJson(await again.handle(new Request("http://backend.test/v1/admin/users", { headers: bearer(ADMIN) }), "127.0.0.1"))).users as { userId: number; roles: string[] }[];

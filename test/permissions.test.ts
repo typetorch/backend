@@ -5,7 +5,7 @@
  * request (a pasted-key session too), the api_keys migration and the TYPETORCH_FLEET_KEY alias. Every token, key and id is made up.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSqlite } from "../src/fleet/db.ts";
@@ -148,12 +148,6 @@ describe("permissions: users, roles, API keys, escalation", () => {
 		const added = await h.call("/v1/admin/users", { ...call("POST", admin.body.key, { userId: NEW, roles: ["admin"], note: "owner from typetorch.json" }), ip: ip() });
 		expect(added.status).toBe(201);
 		expect((await asJson(added)).user).toMatchObject({ userId: NEW, roles: ["admin"] });
-		// Rollback (SC10): access.json's owners (what a build before roles makes admin) are the users holding every
-		// permission, so a cut-down user is out of it at once.
-		const mirrored = () => (JSON.parse(readFileSync(join(h.dir, "access.json"), "utf8")) as { owners: number[] }).owners;
-		expect(mirrored()).toContain(NEW);
-		expect((await h.call(`/v1/admin/users/${NEW}`, { ...call("PATCH", ADMIN, { roles: ["viewer"] }), ip: ip() })).status).toBe(200);
-		expect(mirrored()).not.toContain(NEW);
 		expect((await h.call(`/v1/admin/users/${NEW}`, { ...call("DELETE", ADMIN), ip: ip() })).status).toBe(200);
 	});
 
@@ -324,9 +318,8 @@ describe("storage and config", () => {
 			await db.exec("CREATE TABLE api_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, hash TEXT NOT NULL, created_at INTEGER NOT NULL, created_by TEXT NOT NULL, expires_at INTEGER, last_used_at INTEGER, revoked_at INTEGER)");
 			await db.run("INSERT INTO api_keys VALUES ('aaaaaaaaaa', 'old-game', 'game', 'x', 1, 'cli', NULL, NULL, NULL)");
 			await db.run("INSERT INTO api_keys VALUES ('bbbbbbbbbb', 'old-support', 'support', 'x', 2, 'cli', 4102444800000, NULL, NULL)");
-			// What an unreleased build of plans/38 left: a groups column, groups and members tables.
-			await db.exec("ALTER TABLE api_keys ADD COLUMN groups TEXT");
-			await db.run("INSERT INTO api_keys VALUES ('cccccccccc', 'grouped', 'none', 'x', 3, 'cli', NULL, NULL, NULL, '[\"readers\"]')");
+			await db.run("INSERT INTO api_keys VALUES ('cccccccccc', 'unknown-role', 'none', 'x', 3, 'cli', NULL, NULL, NULL)");
+			// What an unreleased build of plans/38 left: groups and members tables.
 			await db.exec("CREATE TABLE groups (name TEXT PRIMARY KEY, description TEXT NOT NULL, permissions TEXT NOT NULL, created_at INTEGER NOT NULL, created_by TEXT NOT NULL, updated_at INTEGER NOT NULL)");
 			await db.run(`INSERT INTO groups VALUES ('readers', 'r', '["explorer:read"]', 1, 'x', 1)`);
 			await db.exec("CREATE TABLE members (user_id INTEGER PRIMARY KEY, groups TEXT NOT NULL, source TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', added_at INTEGER NOT NULL, added_by TEXT NOT NULL)");
@@ -339,12 +332,11 @@ describe("storage and config", () => {
 				expect(users.get(777)).toMatchObject({ roles: ["readers"], source: "explorer" });
 				expect(keys.get("aaaaaaaaaa")).toMatchObject({ roles: ["fleet"], role: "game", permissions: ["ingest:write"] });
 				expect(keys.get("bbbbbbbbbb")).toMatchObject({ roles: ["support"], role: "support", expiresAt: "2100-01-01T00:00:00.000Z" });
-				expect(keys.get("cccccccccc")).toMatchObject({ roles: ["readers"], role: "none" });
+				expect(keys.get("cccccccccc")).toMatchObject({ roles: [], role: "none", permissions: [] });
 				expect(await db.all("SELECT id, roles, role, expires_at, access_expires_at FROM api_keys ORDER BY id")).toEqual([
-					{ id: "aaaaaaaaaa", roles: '["fleet"]', role: "game", expires_at: null, access_expires_at: null },
-					{ id: "bbbbbbbbbb", roles: '["support"]', role: "support", expires_at: 4102444800000, access_expires_at: 4102444800000 },
-					// No old role fits explorer:read alone: a valid old value, expired for an older build.
-					{ id: "cccccccccc", roles: '["readers"]', role: "lookup", expires_at: 1, access_expires_at: null },
+					{ id: "aaaaaaaaaa", roles: '["fleet"]', role: "lookup", expires_at: 1, access_expires_at: null },
+					{ id: "bbbbbbbbbb", roles: '["support"]', role: "lookup", expires_at: 1, access_expires_at: 4102444800000 },
+					{ id: "cccccccccc", roles: '[]', role: "lookup", expires_at: 1, access_expires_at: null },
 				]);
 				expect((await db.all("SELECT name FROM sqlite_master WHERE name IN ('groups', 'members')")).length).toBe(0);
 			}
@@ -354,43 +346,29 @@ describe("storage and config", () => {
 		}
 	});
 
-	test("rollback (SC10): the backend before roles reads rows this build wrote without a 500, never grants a key more than it holds here, and can still make keys", async () => {
+	test("a backend from before roles refuses every key (fail closed); a key it makes there gets its roles and expiry here", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "tt-perm-"));
 		try {
 			const db = await openSqlite(join(dir, "fleet.sqlite"));
 			const roles = await RoleStore.open(db);
 			const keys = await KeyStore.open(db, roles);
 			const allow = () => undefined;
-			await roles.create({ name: "ops", permissions: [...PERMISSIONS] }, "test");
 			const admin = await keys.create({ name: "admin-key", roles: ["admin"] }, "test", allow);
 			const fleet = await keys.create({ name: "fleet-key", roles: ["fleet"], expiresDays: 30 }, "test", allow);
-			const viewer = await keys.create({ name: "viewer-key", roles: ["viewer"] }, "test", allow);
-			const analyst = await keys.create({ name: "analyst-key", roles: ["analyst"] }, "test", allow);
-			const ops = await keys.create({ name: "ops-key", roles: ["ops"] }, "test", allow);
-			expect(ops.info.role).toBe("admin");
-			// SC10b: the custom role is cut down to reading only; the key must not come back as admin after a rollback.
-			await roles.update("ops", { permissions: ["explorer:read"] }, "test");
-			await keys.syncLegacy();
-
+			await keys.update(fleet.info.id, { roles: ["viewer"] }, allow);
 			const old = await LegacyKeyStore.open(db);
-			// SC10a: the old list and resolve never throw (every row has a role the old build knows).
-			const listed = old.list(true, { api: true, apiPrevious: false, lookup: false });
-			expect(listed.filter((k) => !k.builtIn).length).toBe(5);
-			const scopes = (token: string) => old.resolve(token)?.scopes ?? [];
-			expect(scopes(admin.key)).toContain("admin");
-			expect(old.resolve(fleet.key)?.role).toBe("game");
-			expect(old.resolve(analyst.key)?.role).toBe("analyst");
-			// No old role fits: refused there (a 401 like an unknown key), not a 500, and never admin.
-			expect(old.resolve(viewer.key)).toBeUndefined();
-			expect(old.resolve(ops.key)).toBeUndefined();
-			expect(listed.find((k) => k.id === ops.info.id)?.role).not.toBe("admin");
-
-			// An older build can still create a key (the new columns are nullable); this build picks it up at its next start.
-			const madeThere = await old.create({ name: "made-after-rollback", role: "support" }, "old build");
-			const again = await KeyStore.open(db, await RoleStore.open(db));
-			expect(again.resolve(madeThere.key)).toMatchObject({ roles: ["support"] });
-			expect(again.resolve(viewer.key)).toMatchObject({ roles: ["viewer"] });
-			expect(again.get(fleet.info.id)?.expiresAt).toBe(fleet.info.expiresAt);
+			expect(old.list(true, { api: true, apiPrevious: false, lookup: false }).filter((k) => !k.builtIn).length).toBe(2);
+			expect(old.resolve(admin.key)).toBeUndefined();
+			expect(old.resolve(fleet.key)).toBeUndefined();
+			const madeThere = await old.create({ name: "made-there", role: "support", expiresDays: 7 }, "old build");
+			// A reload (a handover) and a fresh start both fill it in, with its expiry.
+			await keys.reload();
+			for (const store of [keys, await KeyStore.open(db, roles)]) {
+				expect(store.resolve(madeThere.key)).toMatchObject({ roles: ["support"] });
+				expect(store.get(madeThere.info.id)?.expiresAt).toBe(madeThere.info.expiresAt);
+				expect(store.get(admin.info.id)).toMatchObject({ roles: ["admin"], role: "admin", expiresAt: null });
+				expect(store.get(fleet.info.id)).toMatchObject({ roles: ["viewer"], expiresAt: fleet.info.expiresAt });
+			}
 			await db.close();
 		} finally {
 			rmSync(dir, { recursive: true, force: true });

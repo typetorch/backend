@@ -553,7 +553,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		const g = geo.status();
 		if (config.geoip.mode !== "off") log(g.state === "ready" ? `geoip: ${g.source} (built ${g.built ?? "?"})` : `geoip: no database yet${config.geoip.mode === "dbip" ? " (downloading DB-IP Lite into the data folder a minute after start)" : ` (${config.geoip.city} is missing)`}: locations unknown until then`);
 	}
-	const access = AccessStore.at(config.dataDir, clock);
+	const access = AccessStore.at(config.dataDir);
 	// Backend alerts: once a minute, rules over the error tables, the fleet, ingest, these metrics and the disk, raised
 	// through the fleet's alert store (the Fleet page, the stream, the bus and the webhook, like the kernel's).
 	// Its fleet sample each minute is the mobile app's CCU history (mobile-live.ts); a CCU milestone also goes out as a
@@ -713,7 +713,6 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	const users = await UserStore.open(sqlite, roles, clock);
 	const keys = await KeyStore.open(sqlite, roles, clock);
 	await migrateLegacyAccess();
-	mirrorLegacyOwners();
 	await importEnvKeys();
 	const auth = new Auth({
 		keys,
@@ -756,31 +755,17 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	/**
 	 * The sweep after any change to users, roles or keys: everyone who holds nothing any more (a removed user, the last
 	 * role taken away, a role cut down to nothing, a revoked key) loses their explorer sessions, their mobile app tokens
-	 * and, with the tokens, their push registrations, at once. Also mirrors the users who hold every permission into
-	 * access.json, the owner list an older build reads after a rollback (fail closed: never more than this build gives).
+	 * and, with the tokens, their push registrations, at once.
 	 */
 	async function endLostAccess(): Promise<number> {
-		mirrorLegacyOwners();
 		const ended = sessions.endWhere((s) => auth.userGrants(s.user, s.role) === undefined);
 		const revoked = await mobileTokens.revokeWhere((t) => auth.userGrants(t.user, t.role) === undefined, "no access left").catch(() => 0);
 		return ended + revoked;
 	}
-	/** access.json's owners for an older build: the users holding every permission now (see endLostAccess). */
-	function mirrorLegacyOwners(): void {
-		const admins = users.ids().filter((id) => {
-			const held = users.permissionsOf(id);
-			return PERMISSIONS.every((p) => held.has(p));
-		});
-		try {
-			access.mirrorOwners(admins);
-		} catch (error) {
-			log(`warning: access.json (the owner list an older build reads) could not be written: ${(error as Error).message.slice(0, 160)}`);
-		}
-	}
 	/**
 	 * One-time moves into users (plans/38; each runs once, recorded in access_meta, so removing what it added sticks):
 	 *   - the old Viewers setting (TYPETORCH_WEB_VIEWERS and the Settings page's list) -> users with the viewer role;
-	 *   - the CLI's owner list (access.json) -> users with the admin role (the CLI keeps syncing it: PUT /v1/access).
+	 *   - the CLI's owner list (access.json) -> users with the admin role.
 	 */
 	async function migrateLegacyAccess(): Promise<void> {
 		const by = "migration (plans/38)";
@@ -3548,15 +3533,6 @@ ${goesTo}
 	/** Who has a role: active keys and users (a role in use can't be deleted). */
 	const roleUse = (name: string) => ({ keys: keys.withRole(name).length, users: users.usersOfRole(name).length });
 
-	/**
-	 * After a role's permissions change or it goes: the legacy columns of the keys (rollback safety, keys.ts) and the sweep
-	 * (who holds nothing any more loses sessions, app tokens and pushes at once).
-	 */
-	async function afterRoleChange(): Promise<number> {
-		await keys.syncLegacy();
-		return endLostAccess();
-	}
-
 	/** GET|POST /v1/admin/roles, PATCH|DELETE /v1/admin/roles/<name> (access:manage). admin and fleet are fixed. */
 	async function rolesRoute(req: Request, path: string, admin: SignedIn): Promise<Response> {
 		const method = req.method;
@@ -3595,7 +3571,7 @@ ${goesTo}
 					if (!without.has("access:manage")) throw new RoleError("you would lose access:manage: ask another admin", 403);
 				}
 				const { before, after } = await roles.update(name, body, actorOf(admin).who);
-				const ended = await afterRoleChange();
+				const ended = await endLostAccess();
 				noteAudit(req, { action, details: { name, before: before.permissions, after: after.permissions, ...(ended ? { sessionsEnded: ended } : {}) } });
 				log(`role ${name} changed by ${actorOf(admin).who}`);
 				return json(200, { ok: true, role: { ...after, ...roleUse(name) }, sessionsEnded: ended });
@@ -3603,7 +3579,7 @@ ${goesTo}
 			const use = roleUse(name);
 			if (current && (use.keys || use.users)) throw new RoleError(`role ${name} is in use (${use.keys} key(s), ${use.users} user(s)): give them other roles first`, 409);
 			const gone = await roles.delete(name);
-			await afterRoleChange();
+			await endLostAccess();
 			noteAudit(req, { action, details: { name, permissions: gone.permissions } });
 			log(`role ${name} deleted by ${actorOf(admin).who}`);
 			return json(200, { ok: true, name });
@@ -3625,7 +3601,6 @@ ${goesTo}
 				const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
 				grantable(admin, permsOf(roleNames(b.roles)));
 				const made = await users.add(body, actorOf(admin).who);
-				mirrorLegacyOwners();
 				noteAudit(req, { action: "users.add", details: { userId: made.userId, roles: made.roles } });
 				log(`user ${made.userId} (${made.roles.join(",")}) added by ${actorOf(admin).who}`);
 				return json(201, { user: view(made) });
