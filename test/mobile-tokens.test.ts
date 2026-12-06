@@ -375,12 +375,20 @@ describe("mobile app tokens", () => {
 		expect((await check(viewer.token)).status).toBe(401);
 	});
 
-	test("a viewer taken off the list loses its web token", async () => {
+	test("a removed user loses their app token and its push registration at once (before the app calls again)", async () => {
 		const s = await signIn({ sub: OTHER_VIEWER });
-		const { token } = await asJson(await redeem(s.code, s.p.verifier));
+		const answer = await asJson(await redeem(s.code, s.p.verifier));
+		const { token, id } = answer as { token: string; id: string };
 		expect((await check(token)).status).toBe(200);
-		const patch = await h.call("/v1/admin/settings", { method: "PATCH", ...json({ webViewers: [VIEWER] }), headers: { "content-type": "application/json", ...bearer(ADMIN) } });
-		expect(patch.status).toBe(200);
+		const push = await h.call("/v1/mobile/push", { method: "POST", ...json({ token: "ExponentPushToken[removeduser0000000000]", milestones: true }), headers: { "content-type": "application/json", ...bearer(token) }, ip: freshIp() });
+		expect(push.status).toBe(200);
+		expect(await h.app.mobilePush.get(id)).toBeTruthy();
+		const removed = await h.call(`/v1/admin/users/${OTHER_VIEWER}`, { method: "DELETE", headers: bearer(ADMIN) });
+		expect(removed.status).toBe(200);
+		expect((await asJson(removed)).sessionsEnded).toBeGreaterThanOrEqual(1);
+		// Gone already: no push goes to a removed user, whether or not their phone calls again.
+		for (let i = 0; i < 100 && (await h.app.mobilePush.get(id)); i++) await new Promise((r) => setTimeout(r, 10));
+		expect(await h.app.mobilePush.get(id)).toBeFalsy();
 		expect((await check(token)).status).toBe(401);
 	});
 

@@ -144,7 +144,7 @@ const ROUTES: Route[] = [
 		roles: ["open"],
 		summary: "Who am I",
 		description:
-			'`{ ok, role: "game" | "admin" | "web" | "lookup", via, permissions: string[], groups: string[], user?, key?: { id, name, role, groups, builtIn }, mobile?: { id, expiresAt }, service, version, parts: { analytics, fleet }, game: { universeId, label }, dashboard?, untrustedOwner?, trustWithToken? }`; the lookup token also gets `routes`; `401 { login: { token, roblox, typetorch?, dashboard? }, game: { universeId, label }, mobileLogin }` without valid credentials (`game.universeId`: TYPETORCH_UNIVERSE_ID or null; `mobileLogin`: the app\'s browser sign-in is on). Rate limited.',
+			'`{ ok, role: "game" | "admin" | "web" | "lookup", via, permissions: string[], roles: string[], user?, key?: { id, name, role, roles, builtIn }, mobile?: { id, expiresAt }, service, version, parts: { analytics, fleet }, game: { universeId, label }, dashboard?, untrustedOwner?, trustWithToken? }`; the lookup token also gets `routes`; `401 { login: { token, roblox, typetorch?, dashboard? }, game: { universeId, label }, mobileLogin }` without valid credentials (`game.universeId`: TYPETORCH_UNIVERSE_ID or null; `mobileLogin`: the app\'s browser sign-in is on). Rate limited.',
 	},
 	{
 		method: "get",
@@ -152,7 +152,7 @@ const ROUTES: Route[] = [
 		tag: "auth",
 		roles: ["open"],
 		summary: "Who am I (the same answer as GET /v1/auth/check)",
-		description: "`{ ok, role, via, permissions: string[], groups: string[], user?, key?: { id, name, role, groups, builtIn }, mobile?, ... }`. Check `permissions`; `role` stays for older clients.",
+		description: "`{ ok, role, via, permissions: string[], roles: string[], user?, key?: { id, name, role, roles, builtIn }, mobile?, ... }`. Check `permissions`; `role` stays for older clients.",
 	},
 	{
 		method: "post",
@@ -354,41 +354,41 @@ const ROUTES: Route[] = [
 		summary: "The newest sends of everyone, newest first (default 100, at most 500), with the cached username / display name",
 		params: [q("limit", "1..500, default 100"), q("kind", "only this kind")],
 	},
-	{ method: "get", path: "/v1/admin/keys", tag: "admin", roles: ["admin"], summary: "Keys (plans/31, plans/38): id, name, groups, permissions, the old role, dates; the built-in env keys too (`builtIn`, `about`); never a secret or hash", params: [q("all", "1 = include revoked keys")] },
+	{ method: "get", path: "/v1/admin/keys", tag: "admin", roles: ["admin"], summary: "API keys (plans/31, plans/38): id, name, roles, permissions, dates; the built-in env keys too (`builtIn`, `about`); never a secret or hash", description: "`role` and `scopes` are deprecated (the plans/31 role, `none` when no old role fits; `scopes` = `permissions`).", params: [q("all", "1 = include revoked keys")] },
 	{
 		method: "post",
 		path: "/v1/admin/keys",
 		tag: "admin",
 		roles: ["admin"],
-		summary: "Create a key in groups: `201 { id, key, name, groups, permissions, role, createdAt, expiresAt }` (the key only here, once)",
-		description: "`role` (game | lookup | support | analyst | admin) is still accepted instead of `groups` (game = the fleet group). A caller gives only permissions it holds itself (403 otherwise).",
-		body: obj({ name: str(), groups: arr(str(), "group names (GET /v1/admin/groups)"), role: str("game | lookup | support | analyst | admin: an alias of one group"), expiresDays: int("1..3650") }, ["name"]),
+		summary: "Create an API key with roles: `201 { id, key, name, roles, permissions, role, scopes, createdAt, expiresAt }` (the key only here, once)",
+		description: "`role` (one name: a role, or a plans/31 name: game = fleet, lookup, support, analyst, admin) is still accepted instead of `roles`. A caller gives only permissions it holds itself (403 otherwise).",
+		body: obj({ name: str(), roles: arr(str(), "role names (GET /v1/admin/roles)"), role: str("one role name (deprecated alias)"), expiresDays: int("1..3650") }, ["name"]),
 	},
-	{ method: "patch", path: "/v1/admin/keys/{id}", tag: "admin", roles: ["admin"], summary: "Change a key's groups: `{ ok, key }`. Built-in keys answer 400; the key you call with, 403", params: [p("id", "the key id")], body: obj({ groups: arr(str()), role: str("an alias of one group") }) },
+	{ method: "patch", path: "/v1/admin/keys/{id}", tag: "admin", roles: ["admin"], summary: "Change a key's roles: `{ ok, key }`. Built-in keys answer 400; the key you call with, 403", params: [p("id", "the key id")], body: obj({ roles: arr(str()), role: str("one role name (deprecated alias)") }) },
 	{ method: "delete", path: "/v1/admin/keys/{id}", tag: "admin", roles: ["admin"], summary: "Revoke a key (built-in ids answer 400; the key you call with, 403)", params: [p("id", "the key id")] },
 	{
 		method: "get",
-		path: "/v1/admin/groups",
+		path: "/v1/admin/roles",
 		tag: "admin",
 		roles: ["admin"],
-		summary: "Groups: `{ groups: [{ name, description, permissions, builtIn, keys, members, createdAt, createdBy, updatedAt }], permissions: [{ name, description }] }`",
-		description: "Built-in groups (admin, fleet, viewer, analyst, support, lookup) always exist and their permissions are fixed; custom groups are editable.",
+		summary: "Roles: `{ roles: [{ name, description, permissions, builtIn, editable, keys, users, createdAt, createdBy, updatedAt }], permissions: [{ name, description }] }`",
+		description: "Built-in roles always exist: admin (every permission) and fleet (ingest:write) are fixed; viewer, analyst, support and lookup start with defaults and may be edited. Custom roles are editable and deletable.",
 	},
-	{ method: "post", path: "/v1/admin/groups", tag: "admin", roles: ["admin"], summary: "Create a custom group: `201 { group }` (a name of a built-in group answers 409)", body: obj({ name: str("1-32 of a-z 0-9 . _ -"), description: str(), permissions: arr(str()) }, ["name", "permissions"]) },
-	{ method: "patch", path: "/v1/admin/groups/{name}", tag: "admin", roles: ["admin"], summary: "Change a custom group's description or permissions: `{ ok, group }` (built-in groups answer 400)", params: [p("name", "the group")], body: obj({ description: str(), permissions: arr(str()) }) },
-	{ method: "delete", path: "/v1/admin/groups/{name}", tag: "admin", roles: ["admin"], summary: "Delete a custom group (409 while a key or a member is in it)", params: [p("name", "the group")] },
+	{ method: "post", path: "/v1/admin/roles", tag: "admin", roles: ["admin"], summary: "Create a custom role: `201 { role }` (a built-in name answers 409)", body: obj({ name: str("1-32 of a-z 0-9 . _ -"), description: str(), permissions: arr(str()) }, ["name", "permissions"]) },
+	{ method: "patch", path: "/v1/admin/roles/{name}", tag: "admin", roles: ["admin"], summary: "Change a role's permissions (and a custom role's description): `{ ok, role, sessionsEnded }` (admin and fleet answer 400)", description: "Keys and users with the role follow at once; whoever is left with nothing loses their sessions, app tokens and pushes.", params: [p("name", "the role")], body: obj({ description: str(), permissions: arr(str()) }) },
+	{ method: "delete", path: "/v1/admin/roles/{name}", tag: "admin", roles: ["admin"], summary: "Delete a custom role (409 while a key or a user has it; built-ins answer 400)", params: [p("name", "the role")] },
 	{
 		method: "get",
-		path: "/v1/admin/members",
+		path: "/v1/admin/users",
 		tag: "admin",
 		roles: ["admin"],
-		summary: "Members: Roblox users in groups, `{ members: [{ userId, groups, permissions, source, note, addedAt, addedBy, readOnly }] }`",
-		description: "`source`: explorer (added here), settings (the CLI's owner list: group admin), env (the Viewers setting / TYPETORCH_WEB_VIEWERS: group viewer). Rows from settings and env are read-only here.",
+		summary: "Users: Roblox users with roles, `{ users: [{ userId, roles, permissions, source, note, addedAt, addedBy }] }`",
+		description: "`source`: explorer (added here or with `typetorch users`), cli (the CLI's owner sync gave them the admin role), migrated (moved once from the old Viewers setting or owner list). All are ordinary, editable users.",
 	},
-	{ method: "post", path: "/v1/admin/members", tag: "admin", roles: ["admin"], summary: "Add a member: `201 { member }`", body: obj({ userId: int("a Roblox UserId"), groups: arr(str()), note: str() }, ["userId", "groups"]) },
-	{ method: "patch", path: "/v1/admin/members/{userId}", tag: "admin", roles: ["admin"], summary: "Change a member's groups or note: `{ ok, member }`", params: [p("userId", "a Roblox UserId")], body: obj({ groups: arr(str()), note: str() }) },
-	{ method: "delete", path: "/v1/admin/members/{userId}", tag: "admin", roles: ["admin"], summary: "Remove a member added in the explorer (their sessions lose access on their next request)", params: [p("userId", "a Roblox UserId")] },
-	{ method: "get", path: "/v1/admin/permissions", tag: "admin", roles: ["admin"], summary: "The permission list with descriptions, the groups, and the route table (method, path, permission, only)" },
+	{ method: "post", path: "/v1/admin/users", tag: "admin", roles: ["admin"], summary: "Add a user: `201 { user }`", body: obj({ userId: int("a Roblox UserId"), roles: arr(str()), note: str() }, ["userId", "roles"]) },
+	{ method: "patch", path: "/v1/admin/users/{userId}", tag: "admin", roles: ["admin"], summary: "Change a user's roles (at least one) or note: `{ ok, user, sessionsEnded }`", params: [p("userId", "a Roblox UserId")], body: obj({ roles: arr(str()), note: str() }) },
+	{ method: "delete", path: "/v1/admin/users/{userId}", tag: "admin", roles: ["admin"], summary: "Remove a user: their explorer sessions, mobile app tokens and push registrations end at once: `{ ok, userId, sessionsEnded }`", params: [p("userId", "a Roblox UserId")] },
+	{ method: "get", path: "/v1/admin/permissions", tag: "admin", roles: ["admin"], summary: "The permission list with descriptions, the roles, and the route table (method, path, permission, only)" },
 	{
 		method: "get",
 		path: "/v1/notify/users",
@@ -683,7 +683,7 @@ const ROUTES: Route[] = [
 		tag: "players",
 		roles: ["admin", "web"],
 		summary: "The player's Roblox bans: the current experience-wide one and the history (bans and unbans, per place too)",
-		description: "Open Cloud user restrictions, read with OPENCLOUD_API_KEY (scope universe.user-restriction:read), cached a minute. Owners get `privateReason` and `by` (a moderator's UserId, or a game server script); viewers get `by: { kind: \"hidden\" }` and no private reasons. `linked: false` without a UserId; `configured: false` without the key.",
+		description: "Open Cloud user restrictions, read with OPENCLOUD_API_KEY (scope universe.user-restriction:read), cached a minute. Callers with sensitive:read get `privateReason` and `by` (a moderator's UserId, or a game server script); others get `by: { kind: \"hidden\" }` and no private reasons. `linked: false` without a UserId; `configured: false` without the key.",
 		params: [p("pid", "a pid"), q("fresh", "1 skips the minute cache")],
 	},
 	{ method: "get", path: "/v1/servers/{jobId}/errors", tag: "errors", roles: ["admin", "web"], summary: "The error kinds one game server reported", params: [JOB, ...WINDOW, q("limit", "at most 200", int())] },
@@ -865,7 +865,7 @@ const ROUTES: Route[] = [
 
 	// Admin ---------------------------------------------------------------------------------------------------------------------
 	{ method: "get", path: "/v1/admin/settings", tag: "admin", roles: ["admin"], summary: "Runtime settings: values, sources, bounds, audit list" },
-	{ method: "patch", path: "/v1/admin/settings", tag: "admin", roles: ["admin"], summary: "Change runtime settings", description: "`{ key: value | null }` (null = back to the environment), applied at once, with lockout guards.", body: obj() },
+	{ method: "patch", path: "/v1/admin/settings", tag: "admin", roles: ["admin"], summary: "Change runtime settings", description: "`{ key: value | null }` (null = back to the environment), applied at once, with lockout guards. Each setting also needs its own permission: tokenLogin, adminAllowIps, keys.* and players.supportEvents need access:manage; notify.* notify:manage; the retention settings (except errorDropRules) data:manage; the rest settings:write (403 `{ error, key, permission }`, nothing applied). The full settings come back only with sensitive:read.", body: obj() },
 	{ method: "post", path: "/v1/admin/settings/test-alert", tag: "admin", roles: ["admin"], summary: "Send one test alert through the saved webhook (3 a minute)" },
 	{ method: "get", path: "/v1/admin/alert-rules", tag: "admin", roles: ["admin"], summary: "Backend alert rules: the state of each (ok, waiting, firing, off, unavailable), the last run, raised / deduped / throttled", description: "The rules themselves (on/off, level, thresholds) are the `backendAlerts` runtime setting. 404 without the fleet part." },
 	{
@@ -874,7 +874,7 @@ const ROUTES: Route[] = [
 		tag: "admin",
 		roles: ["admin"],
 		summary: "The audit log: who did what on the admin side, newest first",
-		description: "Sign-ins (success and failure), sign-outs, lockouts, settings changes (old and new values; secrets as set / not set), owner and viewer changes, trusted browsers, alert acks, erasure, the identity backfill, backups, remote debug, release starts. `next` is the `before` of the next page.",
+		description: "Sign-ins (success and failure), sign-outs, lockouts, settings changes (old and new values; secrets as set / not set), users, roles and API key changes, trusted browsers, alert acks, erasure, the identity backfill, backups, remote debug, release starts. `next` is the `before` of the next page.",
 		params: [
 			q("actor", "exactly as listed (`admin token`, `roblox user <id> (<name>)`, ...)"),
 			q("action", "an action, or a prefix ending in `*` (`settings.*`)"),
@@ -924,8 +924,8 @@ const ROUTES: Route[] = [
 			'`{ action: "start", from: { kind: "backend", url, token }, rowsPerSecond? }` (an old server and its admin token), `{ action: "start", from: { kind: "basin", accountId, bucket, token, namespace? } }` (Basin\'s tables through the Basin SQL API, the SQL token), `{ action: "start", to: { kind: "basin", events, recordings, token } }` (this server\'s history into Basin\'s streams, the send token). Tokens are sealed with instance.key, never echoed, logged or audited. `{ action: "pause" | "resume" | "cancel" }`; `{ action: "resolve", page, choice: "resend" | "skip" }` answers a page cut off mid-send to Basin (`needs_decision`; 409 otherwise). Answers the status.',
 		body: obj({ action: { type: "string", enum: ["start", "pause", "resume", "cancel", "resolve", "status"] }, from: obj(), to: obj(), rowsPerSecond: int(), page: str("resolve: the page id the status names"), choice: { type: "string", enum: ["resend", "skip"] } }, ["action"]),
 	},
-	{ method: "get", path: "/v1/access", tag: "admin", roles: ["admin"], summary: "The owner list" },
-	{ method: "put", path: "/v1/access", tag: "admin", roles: ["adminToken"], summary: "Replace the owner list", body: obj({ seq: int(), owners: arr(int(), "UserIds") }, ["seq", "owners"]) },
+	{ method: "get", path: "/v1/access", tag: "admin", roles: ["admin"], summary: "The CLI's last owner sync: `{ seq, owners, updatedAt }` (deprecated)" },
+	{ method: "put", path: "/v1/access", tag: "admin", roles: ["adminToken"], summary: "The CLI's owner sync (deprecated): owners new to the list get the admin role as users, owners dropped from it lose it", body: obj({ seq: int(), owners: arr(int(), "UserIds") }, ["seq", "owners"]) },
 	{ method: "get", path: "/v1/access/keys", tag: "admin", roles: ["admin"], summary: "The signing keys a trust link may use" },
 	{ method: "put", path: "/v1/access/keys", tag: "admin", roles: ["adminToken"], summary: "Replace the trust link keys", body: obj({ keys: arr(str("base64 raw Ed25519 public key"), "4 at most") }, ["keys"]) },
 	{ method: "get", path: "/v1/admin/devices", tag: "admin", roles: ["admin"], summary: "Trusted browsers" },
@@ -943,16 +943,16 @@ const TAGS = [
 	["fleet", "Live game servers, deploy reports, alerts, remote debug"],
 	["roblox", "Lookups at Roblox, done by the server"],
 	["maps", "Exported map geometry for the 2D and 3D maps (plans/33)"],
-	["notify", "Experience notifications (plans/29): intents from game servers, the queue and sends for owners"],
+	["notify", "Experience notifications (plans/29): intents from game servers, the queue and sends (notify:manage)"],
 	["live", "The event bus"],
-	["admin", "Managing this server (owners)"],
+	["admin", "Managing this server (the admin role, or the permission each route names)"],
 ] as const;
 
 const ROLE_TEXT: Record<Role, string> = {
 	open: "open",
 	game: "game (API key)",
-	admin: "admin (admin token or an owner's session)",
-	web: "web (read-only viewer session)",
+	admin: "admin (the admin role: the admin token, or a user with it)",
+	web: "web (read-only: a user or key with the viewer role)",
 	lookup: "lookup token",
 	adminToken: "the admin token only (not a session)",
 	support: "a named key with players:read (support or admin role)",
@@ -971,7 +971,7 @@ function security(roles: Role[]): Record<string, string[]>[] {
 	return out;
 }
 
-const ONLY_TEXT = { key: "a Bearer key: the env fleet key or a named key in a group with it, never the env admin token", envAdmin: "the env admin token as a Bearer only", noNamedKey: "not a named key", mobile: "a mobile app token only" } as const;
+const ONLY_TEXT = { key: "a Bearer key: the env fleet key or a named key with a role that holds it, never the env admin token", envAdmin: "the env admin token as a Bearer only", noNamedKey: "not a named key", mobile: "a mobile app token only" } as const;
 
 function operation(r: Route): Schema {
 	const ok = r.ok ?? { status: 200, description: "OK" };
@@ -1021,7 +1021,7 @@ export function openApiSpec(o: DocsOptions = {}): Schema {
 			version: PACKAGE.version,
 			summary: "Fleet status, analytics, error logs, an event bus and the web explorer for a TypeTorch game.",
 			description:
-				"One server for everything a TypeTorch game needs from the outside. Every caller holds permissions from its groups (`x-permission` on each route): game servers write with the fleet key (`TYPETORCH_FLEET_KEY`, also read as `TYPETORCH_API_KEY`: group fleet); the CLI reads and manages with the admin key (`TYPETORCH_ADMIN_TOKEN`: group admin); keys `ttk_...` are in groups; Roblox members sign in to the explorer and the app with their groups' permissions; `TYPETORCH_LOOKUP_TOKEN` (group lookup) reaches `GET /v1/identity/resolve` only. " +
+				"One server for everything a TypeTorch game needs from the outside. Every caller holds permissions from its roles (`x-permission` on each route): game servers write with the fleet key (`TYPETORCH_FLEET_KEY`, also read as `TYPETORCH_API_KEY`: role fleet); the CLI reads and manages with the admin key (`TYPETORCH_ADMIN_TOKEN`: role admin); API keys `ttk_...` have roles; users (Roblox accounts) sign in to the explorer and the app with their roles' permissions; `TYPETORCH_LOOKUP_TOKEN` (role lookup) reaches `GET /v1/identity/resolve` only. " +
 				"Every route under /v1 is also reachable as /api/v1/... (the explorer's prefix). The full reference is the README: https://github.com/typetorch/backend#readme",
 			license: { name: "MIT", identifier: "MIT" },
 		},
@@ -1034,13 +1034,13 @@ export function openApiSpec(o: DocsOptions = {}): Schema {
 				apiKey: { type: "http", scheme: "bearer", description: "The game API key (TYPETORCH_API_KEY, or the previous key): writes only." },
 				adminToken: { type: "http", scheme: "bearer", description: "The admin token (TYPETORCH_ADMIN_TOKEN): reads and manages everything." },
 				lookupToken: { type: "http", scheme: "bearer", description: "TYPETORCH_LOOKUP_TOKEN: GET /v1/identity/resolve only (for scripts and LLM agents)." },
-				namedKey: { type: "http", scheme: "bearer", description: "A key `ttk_<id>_<secret>` (POST /v1/admin/keys) in one or more groups: it holds their permissions; a route outside them answers 403 { error: forbidden, need }." },
+				namedKey: { type: "http", scheme: "bearer", description: "A key `ttk_<id>_<secret>` (POST /v1/admin/keys) with one or more roles: it holds their permissions; a route outside them answers 403 { error: forbidden, need }." },
 				mobileToken: {
 					type: "http",
 					scheme: "bearer",
-					description: "A mobile app token (`ttm_<id>_<secret>`, 30 to 90 days): its user's permissions (capped to a viewer's for a read-only sign-in), re-checked on every request. Never reaches the admin-token-only routes.",
+					description: "A mobile app token (`ttm_<id>_<secret>`, 30 to 90 days): its user's permissions (capped to read-only for a read-only sign-in), re-checked on every request. Never reaches the admin-token-only routes.",
 				},
-				session: { type: "apiKey", in: "cookie", name: "tt_session", description: "An explorer session: its user's permissions (a member's groups, the pasted key's groups, or the admin token's), re-checked on every request. A mutation from a cookie needs a same-origin request." },
+				session: { type: "apiKey", in: "cookie", name: "tt_session", description: "An explorer session: its user's permissions (a user's roles, the pasted key's roles, or the admin token's), re-checked on every request. A mutation from a cookie needs a same-origin request." },
 			},
 			schemas: SCHEMAS,
 			responses: {
@@ -1090,7 +1090,7 @@ export function llmsTxt(o: DocsOptions = {}): string {
 
 Key facts for agents:
 - The API is described by the OpenAPI spec below; read it instead of crawling the docs. Every /v1 route is also served as /api/v1/....
-- Credentials are Bearer keys in groups, and each route needs one permission (\`x-permission\` in the spec; \`GET /v1/auth/me\` lists what a key holds). Built-in groups: admin (everything; the admin token), fleet (game servers write; the fleet key), viewer (reads the explorer, read-only SQL), analyst (viewer + pid <-> UserId), support (one player's rows by UserId + the lookup), lookup (\`GET /v1/identity/resolve\` only; the lookup token). An agent should get a key in the smallest group that does the job (viewer or analyst for MCP, lookup for pid <-> UserId), never the admin token.
+- Credentials are API keys with roles, and each route needs one permission (\`x-permission\` in the spec; \`GET /v1/auth/me\` lists what a key holds). Built-in roles: admin (everything; the admin token), fleet (game servers write; the fleet key), viewer (reads the explorer, read-only SQL), analyst (viewer + pid <-> UserId), support (one player's rows by UserId + the lookup), lookup (\`GET /v1/identity/resolve\` only; the lookup token). An agent should get a key with the smallest role that does the job (viewer or analyst for MCP, lookup for pid <-> UserId), never the admin token.
 - Never handle or ask for these secrets in chat; the operator sets them. Ask the operator to run any request that changes the server (settings, access, erasure, remote debug commands).
 - For analytics, \`GET /v1/queries\` lists the logical queries and \`POST /v1/query/<name>\` runs one (\`{ filters, options }\`); \`POST /v1/sql\` runs one read-only SELECT.
 - MCP: \`POST ${base}/v1/mcp\` is an MCP server (Streamable HTTP, Bearer auth, read-only) with the recorded sessions as tools: \`render_frame\` and \`contact_sheet\` return images of what the player's screen showed (the recorded UI, no 3D world), \`ui_lint\` / \`ui_lint_recent\` / \`ui_lint_diff\` find layout problems (UI over the crosshair, off-screen text, small tap targets on phones), \`last_screens\` shows what quitters last saw, \`build_report\` is the post-deploy check (new UI problems against the previous build, new errors, alerts), plus \`error_logs\`, \`live_servers\`, \`deploys\`, \`alerts\`, \`experiments\`, \`replay_summary\` and \`run_query\`; tools act with the caller's own role. The same as plain routes: \`GET /v1/recordings/<sid>/frame.png?t=12.5s\`, \`sheet.png\`, \`ui\`, \`ui-lint\`, \`summary\`, and \`GET /v1/recordings/ui-lint\`.

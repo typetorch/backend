@@ -213,7 +213,7 @@ describe("Sign in with Roblox", () => {
 		expect(res.status).toBe(302);
 		expect(res.headers.get("location")).toBe("/?login_error=not_owner");
 		expect(sessionOf(res)).toBeUndefined();
-		expect(h.logs.some((l) => l.includes("not an owner") && l.includes(String(OTHER)))).toBe(true);
+		expect(h.logs.some((l) => l.includes("is not a user here") && l.includes(String(OTHER)))).toBe(true);
 	});
 
 	test("bad state: no cookie, a different cookie, an unknown state, a replay", async () => {
@@ -355,36 +355,32 @@ describe("Sign in with Roblox", () => {
 		expect((await tokenLogin()).status).toBe(200);
 	});
 
-	test("a viewer (the webViewers setting) signs in with the read-only web role; off the list, the session ends; an owner outranks the list", async () => {
+	test("a user with the viewer role signs in read-only; removed, the session ends and a new sign-in is refused; more roles, more access", async () => {
 		const VIEWER = 4004;
-		const patch = (body: unknown) => h.call("/v1/admin/settings", { method: "PATCH", ...json(body), headers: { "content-type": "application/json", ...bearer(ADMIN) } });
-		expect((await patch({ webViewers: [VIEWER] })).status).toBe(200);
+		const users = (method: string, path: string, body?: unknown) => h.call(path, { method, ...(body !== undefined ? json(body) : {}), headers: { "content-type": "application/json", ...bearer(ADMIN) } });
+		expect((await users("POST", "/v1/admin/users", { userId: VIEWER, roles: ["viewer"] })).status).toBe(201);
 		const res = await signIn((c) => ({ ...c, sub: String(VIEWER), preferred_username: "ViewerName" }));
 		expect(res.headers.get("location")).toBe("/");
 		const cookie = (sessionOf(res) as string).split(";")[0] as string;
-		expect(await asJson(await h.call("/v1/auth/check", { headers: { cookie } }))).toMatchObject({ ok: true, role: "web", via: "cookie", user: { kind: "roblox", userId: VIEWER, name: "ViewerName" } });
+		expect(await asJson(await h.call("/v1/auth/check", { headers: { cookie } }))).toMatchObject({ ok: true, role: "web", via: "cookie", roles: ["viewer"], user: { kind: "roblox", userId: VIEWER, name: "ViewerName" } });
 		expect((await h.call("/v1/queries", { headers: { cookie } })).status).toBe(200);
-		// Reads yes, changes no: the owner list and the settings are for owners.
+		// Reads yes, changes no: the CLI's owner sync and the settings need more than the viewer role.
 		expect((await h.call("/v1/access", { headers: { cookie } })).status).toBe(403);
 		expect((await h.call("/v1/admin/settings", { headers: { cookie } })).status).toBe(403);
 		const current = await asJson(await h.call("/v1/access", { headers: bearer(ADMIN) }));
 		expect((await putAccess(current.seq, current.owners, { cookie, "x-typetorch": "1" })).status).toBe(403);
-		// The owner list being sent again (the sessions of owners who are gone end) does not touch a viewer's session.
+		// The owner sync being sent again does not touch a viewer's session.
 		expect((await putAccess(current.seq, current.owners)).status).toBe(200);
 		expect((await h.call("/v1/queries", { headers: { cookie } })).status).toBe(200);
-		// Off the viewer list: the session ends on the next request, and a new sign-in is refused.
-		const removed = await patch({ webViewers: [] });
+		// The admin role added: the same live session gets it on its next request (the roles decide, not the sign-in).
+		expect((await users("PATCH", `/v1/admin/users/${VIEWER}`, { roles: ["viewer", "admin"] })).status).toBe(200);
+		expect(await asJson(await h.call("/v1/auth/check", { headers: { cookie } }))).toMatchObject({ role: "admin" });
+		// Removed: the session ends at once, and a new sign-in is refused.
+		const removed = await users("DELETE", `/v1/admin/users/${VIEWER}`);
 		expect(removed.status).toBe(200);
 		expect((await asJson(removed)).sessionsEnded).toBeGreaterThanOrEqual(1);
 		expect((await h.call("/v1/queries", { headers: { cookie } })).status).toBe(401);
 		expect((await signIn((c) => ({ ...c, sub: String(VIEWER) }))).headers.get("location")).toBe("/?login_error=not_owner");
-		// An owner who is also listed as a viewer is an admin.
-		expect((await patch({ webViewers: [OWNER] })).status).toBe(200);
-		const owner = (sessionOf(await signIn()) as string).split(";")[0] as string;
-		expect(await asJson(await h.call("/v1/auth/check", { headers: { cookie: owner } }))).toMatchObject({ role: "admin" });
-		expect((await patch({ webViewers: null })).status).toBe(200);
-		// The owner's session is untouched by the viewer list changing.
-		expect((await h.call("/v1/queries", { headers: { cookie: owner } })).status).toBe(200);
 	});
 
 	test("an owner removed from the list loses a live session at once; one never listed gets none", async () => {
@@ -444,12 +440,17 @@ describe("Sign in with Roblox", () => {
 		expect((await asJson(await h.call("/v1/access", { headers: bearer(ADMIN) }))).owners).toEqual([5, 1001]);
 		// It survives a restart (the file is in the data folder).
 		expect(existsSync(join(h.dir, "access.json"))).toBe(true);
-		expect(JSON.parse(readFileSync(join(h.dir, "access.json"), "utf8"))).toMatchObject({ seq: 11, owners: [5, 1001] });
+		// The file keeps the CLI's list, and for an older build after a rollback the users who hold every permission.
+		const file = JSON.parse(readFileSync(join(h.dir, "access.json"), "utf8"));
+		expect(file).toMatchObject({ seq: 11, cliOwners: [5, 1001] });
+		expect(file.owners).toEqual(expect.arrayContaining([5, 1001]));
+		expect(file.owners).not.toContain(77);
 		const again = await startApp(loadConfig([], { TYPETORCH_API_KEY: API, TYPETORCH_ADMIN_TOKEN: ADMIN, TYPETORCH_DATA_DIR: h.dir, PORT: "0", TYPETORCH_PARTS: "fleet", TYPETORCH_EXPLORER: "off", ...env }), { manualJobs: true, log: () => {}, fetch: roblox.fetch });
 		try {
 			expect(again.access.get()).toMatchObject({ seq: 11, owners: [5, 1001] });
-			expect(again.access.isOwner(1001)).toBe(true);
-			expect(again.access.isOwner(OTHER)).toBe(false);
+			const listed = (await asJson(await again.handle(new Request("http://backend.test/v1/admin/users", { headers: bearer(ADMIN) }), "127.0.0.1"))).users as { userId: number; roles: string[] }[];
+			expect(listed.find((u) => u.userId === 1001)?.roles).toContain("admin");
+			expect(listed.some((u) => u.userId === OTHER)).toBe(false);
 		} finally {
 			await again.stop().catch(() => {});
 		}

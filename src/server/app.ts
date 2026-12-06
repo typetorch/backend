@@ -1,7 +1,6 @@
 /**
  * The TypeTorch backend: analytics (DuckDB), the fleet API (SQLite), error logs, the event bus, the explorer, in one
- * process. Three roles (server/auth.ts): `game` (the API key) writes; `admin` (the admin token, or an owner's explorer
- * session) reads and manages; `web` (a Roblox viewer's explorer session) reads only.
+ * process. Callers are users and API keys with roles; each route needs one permission (server/permissions.ts, auth.ts).
  *
  *   game routes (API key)
  *   POST /v1/ingest                 gzip JSON { events, recordings, identities? } -> 202 after the raw write
@@ -2308,7 +2307,8 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			const ref = principal.via === "bearer" && "mobile" in principal ? principal.mobile : undefined;
 			const permissions = PERMISSIONS.filter((p) => principal.permissions.has(p));
 			// A support key said role "support" before roles (plans/31); kept for its clients.
-			const role = stored?.role === "support" && principal.role === "lookup" ? "support" : principal.role;
+			// `role` (deprecated): "web" for a caller that only reads, as before roles, so a released app hides the admin side.
+			const role = stored?.role === "support" && principal.role === "lookup" ? "support" : principal.role === "admin" && permissions.every((p) => READ_ONLY_PERMISSIONS.has(p)) ? "web" : principal.role;
 			return json(200, {
 				ok: true,
 				role,
@@ -2832,7 +2832,10 @@ button.primary{background:var(--primary);color:var(--primary-fg);border-color:va
 		const { login, device, redirectUri } = m.pending;
 		const label = gameInfo().label ?? "this backend";
 		const who = login.user.kind === "roblox" ? login.user.name : "the admin token";
-		const roleText = login.role === "admin" ? "admin (reads and manages)" : "web (read-only)";
+		// What the user's roles give under this sign-in's cap, in plain words (their roles decide, not the cap alone).
+		const grants = auth.userGrants(login.user, login.role);
+		const roleNamesText = (grants?.roles ?? []).join(", ").slice(0, 120) || "none";
+		const roleText = !grants || [...grants.permissions].every((p) => READ_ONLY_PERMISSIONS.has(p)) ? `${roleNamesText} (read-only)` : `${roleNamesText} (reads and manages)`;
 		const target = new URL(redirectUri);
 		const dev = target.protocol !== "typetorch:";
 		// The device name is whatever the app sent: shown as its claim, never as a fact; where the code goes is the fact.
@@ -2919,7 +2922,9 @@ ${goesTo}
 		const view = viewOf(record);
 		noteAudit(req, { actor: actorOfUser(record.user), role: record.role, via: "bearer", action, outcome: "ok", details: { mobile: record.id, device: record.device, role: record.role, ...details } });
 		log(`mobile app token ${record.id} ${replacing ? `refreshed (was ${replacing.id})` : "made"} for ${actorOfUser(record.user).label}, role ${record.role}`);
-		return json(200, { token, id: record.id, expiresAt: view.expiresAt, role: record.role, user: view.user });
+		// `role` (deprecated) as auth/check says it: "web" for a user whose roles only read.
+		const shownRole = record.role === "admin" && record.user.kind === "roblox" && !auth.robloxHoldsMoreThanReadOnly(record.user.userId) ? "web" : record.role;
+		return json(200, { token, id: record.id, expiresAt: view.expiresAt, role: shownRole, user: view.user });
 	}
 
 	/**

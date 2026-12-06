@@ -92,7 +92,8 @@ export function parsePermissions(value: unknown): Permission[] {
 		if (!isPermission(p)) throw new RoleError(`unknown permission ${JSON.stringify(String(p).slice(0, 40))}`, 400);
 		if (!out.includes(p)) out.push(p);
 	}
-	return out;
+	// In the list's order, so answers and audit entries read the same way every time.
+	return PERMISSIONS.filter((p) => out.includes(p));
 }
 
 export class RoleStore {

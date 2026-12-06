@@ -1,6 +1,6 @@
 /** Every route has a permission (plans/38 test 1): each route of the OpenAPI spec maps to exactly one ROUTES entry. */
 import { describe, expect, test } from "bun:test";
-import { BUILTIN_GROUPS, PERMISSIONS, PERMISSION_INFO, ROUTES, legacyRole, roleFor, ruleFor } from "../src/server/permissions.ts";
+import { BUILTIN_ROLES, PERMISSIONS, PERMISSION_INFO, READ_ONLY_PERMISSIONS, ROUTES, legacyRole, legacyRoleFor, ruleFor } from "../src/server/permissions.ts";
 import { specRoutes } from "./permissions-matrix.ts";
 
 describe("the route table", () => {
@@ -30,19 +30,26 @@ describe("the route table", () => {
 		expect(ruleFor("GET", "/v1/nothing-here")).toBeUndefined();
 	});
 
-	test("permissions have descriptions; built-in groups name real permissions; admin holds them all", () => {
+	test("permissions have descriptions; built-in roles name real permissions; admin holds them all; admin and fleet are fixed", () => {
 		for (const p of PERMISSIONS) expect(PERMISSION_INFO[p].length).toBeGreaterThan(10);
-		for (const g of BUILTIN_GROUPS) for (const p of g.permissions) expect(PERMISSIONS).toContain(p);
-		expect(BUILTIN_GROUPS.find((g) => g.name === "admin")?.permissions).toEqual(PERMISSIONS);
-		expect(BUILTIN_GROUPS.find((g) => g.name === "fleet")?.permissions).toEqual(["ingest:write"]);
+		for (const g of BUILTIN_ROLES) for (const p of g.permissions) expect(PERMISSIONS).toContain(p);
+		expect(BUILTIN_ROLES.find((g) => g.name === "admin")?.permissions).toEqual(PERMISSIONS);
+		expect(BUILTIN_ROLES.find((g) => g.name === "fleet")?.permissions).toEqual(["ingest:write"]);
+		expect(BUILTIN_ROLES.filter((g) => !g.editable).map((g) => g.name)).toEqual(["admin", "fleet"]);
+		// The read-only cap is fixed in code, not the (editable) viewer role.
+		expect([...READ_ONLY_PERMISSIONS].sort()).toEqual(["analytics:sql", "explorer:read"]);
 	});
 
 	test("the old role kept for a rollback never reaches more than the key holds", () => {
-		expect(roleFor(new Set(PERMISSIONS))).toBe("admin");
-		expect(roleFor(new Set(["ingest:write"]))).toBe("game");
-		expect(roleFor(new Set(["identity:resolve", "players:read"]))).toBe("support");
-		expect(roleFor(new Set(["explorer:read", "analytics:sql", "identity:resolve"]))).toBe("analyst");
-		expect(roleFor(new Set(["explorer:read", "analytics:sql"]))).toBe("none");
+		expect(legacyRoleFor(new Set(PERMISSIONS))).toEqual({ role: "admin", faithful: true });
+		expect(legacyRoleFor(new Set(["ingest:write"]))).toEqual({ role: "game", faithful: true });
+		expect(legacyRoleFor(new Set(["identity:resolve", "players:read"]))).toEqual({ role: "support", faithful: true });
+		expect(legacyRoleFor(new Set(["explorer:read", "analytics:sql", "identity:resolve"]))).toEqual({ role: "analyst", faithful: true });
+		// SC10c: the old analyst also read /v1/query and /v1/queries (explorer:read here): without it, not analyst.
+		expect(legacyRoleFor(new Set(["analytics:sql", "identity:resolve"]))).toEqual({ role: "lookup", faithful: true });
+		// No old role fits: a valid value an older build knows, marked unfaithful (keys.ts makes it expired there).
+		expect(legacyRoleFor(new Set(["explorer:read", "analytics:sql"]))).toEqual({ role: "lookup", faithful: false });
+		expect(legacyRoleFor(new Set(["settings:write"]))).toEqual({ role: "lookup", faithful: false });
 		expect(legacyRole(new Set(PERMISSIONS))).toBe("admin");
 		expect(legacyRole(new Set(["explorer:read"]))).toBe("web");
 		expect(legacyRole(new Set(["ingest:write"]))).toBe("game");

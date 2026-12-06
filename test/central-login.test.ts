@@ -311,7 +311,7 @@ describe("Sign in with typetorch.dev", () => {
 		// Read-only: nothing that changes something, nothing of the server's configuration.
 		expect((await h.call("/v1/admin/settings", { headers: { cookie: r.session as string } })).status).toBe(403);
 		expect((await h.call("/v1/admin/settings", { method: "PATCH", ...json({ ipPerMinute: 5000 }), headers: { "content-type": "application/json", cookie: r.session as string, ...XT } })).status).toBe(403);
-		expect(h.logs.some((l) => l.includes(`login: typetorch.dev user ${OWNER} role web`))).toBe(true);
+		expect(h.logs.some((l) => l.includes(`login: typetorch.dev user ${OWNER} read-only`))).toBe(true);
 	});
 
 	test("the check tells an owner on an unblessed browser so (untrustedOwner); blessing that browser upgrades its session in place", async () => {
@@ -666,7 +666,7 @@ describe("Sign in with typetorch.dev: settings and switches", () => {
 
 	test("on by default with an https public URL; explicit off turns it off", () => {
 		const unset = loadConfig([], { ...base, TYPETORCH_PUBLIC_URL: PUBLIC });
-		expect(unset.centralLogin).toEqual({ issuer: "https://dash.typetorch.dev", unblessed: "admin", label: "backend.example.com" });
+		expect(unset.centralLogin).toEqual({ issuer: "https://dash.typetorch.dev", unblessed: "viewer", label: "backend.example.com" });
 		expect(unset.warnings.join(" ")).not.toContain("typetorch.dev");
 		for (const off of ["off", "0", "false", "no", "OFF"]) {
 			const c = loadConfig([], { ...base, TYPETORCH_PUBLIC_URL: PUBLIC, TYPETORCH_CENTRAL_LOGIN: off });
@@ -702,9 +702,9 @@ describe("Sign in with typetorch.dev: settings and switches", () => {
 
 	test("on needs only the public URL (no Roblox client id); the pins are optional; the issuer is an origin", () => {
 		const on = loadConfig([], { ...base, ...ENV });
-		expect(on.centralLogin).toEqual({ issuer: BROKER, unblessed: "web", label: "backend.example.com" });
+		expect(on.centralLogin).toEqual({ issuer: BROKER, unblessed: "viewer", label: "backend.example.com" });
 		expect(on.warnings.join(" ")).not.toContain("TYPETORCH_ROBLOX_BROKER_CLIENT_ID");
-		expect(loadConfig([], { ...base, ...ENV, ...PINS }).centralLogin).toEqual({ issuer: BROKER, unblessed: "web", robloxClientId: BROKER_CLIENT_ID, robloxDiscoveryUrl: ROBLOX_DISCOVERY, label: "backend.example.com" });
+		expect(loadConfig([], { ...base, ...ENV, ...PINS }).centralLogin).toEqual({ issuer: BROKER, unblessed: "viewer", robloxClientId: BROKER_CLIENT_ID, robloxDiscoveryUrl: ROBLOX_DISCOVERY, label: "backend.example.com" });
 		expect(loadConfig([], { ...base, TYPETORCH_CENTRAL_LOGIN: "on" }).warnings.join(" ")).toContain("set TYPETORCH_PUBLIC_URL");
 		expect(() => loadConfig([], { ...base, ...ENV, TYPETORCH_ROBLOX_BROKER_CLIENT_ID: "not a client id" })).toThrow(/TYPETORCH_ROBLOX_BROKER_CLIENT_ID/);
 		expect(loadConfig([], { ...base, ...ENV }).centralLogin?.issuer).toBe(BROKER);
@@ -713,12 +713,13 @@ describe("Sign in with typetorch.dev: settings and switches", () => {
 		for (const bad of ["http://broker.example.com", "https://broker.test/path", "https://user:pw@broker.test", "nope"]) {
 			expect(() => loadConfig([], { ...base, ...ENV, TYPETORCH_CENTRAL_LOGIN_ISSUER: bad })).toThrow(/TYPETORCH_CENTRAL_LOGIN_ISSUER/);
 		}
-		for (const [value, mode] of [["admin", "admin"], ["web", "web"], ["refuse", "refuse"], ["REFUSE", "refuse"], ["", "admin"]] as const) {
+		// viewer is the default (it was admin before plans/38); web is its old name.
+		for (const [value, mode] of [["admin", "admin"], ["viewer", "viewer"], ["web", "viewer"], ["refuse", "refuse"], ["REFUSE", "refuse"], ["", "viewer"]] as const) {
 			expect(loadConfig([], { ...base, ...ENV, TYPETORCH_CENTRAL_LOGIN_UNBLESSED: value }).centralLogin?.unblessed).toBe(mode);
 		}
-		expect(loadConfig([], { ...base, ...ENV, TYPETORCH_CENTRAL_LOGIN_UNBLESSED: undefined as never }).centralLogin?.unblessed).toBe("admin");
+		expect(loadConfig([], { ...base, ...ENV, TYPETORCH_CENTRAL_LOGIN_UNBLESSED: undefined as never }).centralLogin?.unblessed).toBe("viewer");
 		for (const bad of ["owner", "read-only", "yes", "admin,web"]) {
-			expect(() => loadConfig([], { ...base, ...ENV, TYPETORCH_CENTRAL_LOGIN_UNBLESSED: bad })).toThrow(/admin, web or refuse/);
+			expect(() => loadConfig([], { ...base, ...ENV, TYPETORCH_CENTRAL_LOGIN_UNBLESSED: bad })).toThrow(/viewer \(the default\), admin or refuse/);
 		}
 		expect(loadConfig([], { ...base, ...ENV, TYPETORCH_CENTRAL_LOGIN_KIDS: "a1, b2" }).centralLogin?.kids).toEqual(["a1", "b2"]);
 		expect(() => loadConfig([], { ...base, ...ENV, TYPETORCH_ROBLOX_BROKER_DISCOVERY: "http://roblox.example.com/x" })).toThrow(/TYPETORCH_ROBLOX_BROKER_DISCOVERY/);
@@ -992,12 +993,12 @@ describe("Sign in with typetorch.dev: settings and switches", () => {
 	});
 });
 
-describe("Sign in with typetorch.dev: TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin (the default)", () => {
+describe("Sign in with typetorch.dev: TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin (no longer the default)", () => {
 	let h: Harness;
 	let fakes: Fakes;
 	const c = client(() => ({ h, fakes }));
 	const check = async (session: string | undefined) => asJson(await h.call("/v1/auth/check", { headers: session ? { cookie: session } : {} }));
-	const { TYPETORCH_CENTRAL_LOGIN_UNBLESSED: _web, ...DEFAULT_ENV } = ENV;
+	const DEFAULT_ENV = { ...ENV, TYPETORCH_CENTRAL_LOGIN_UNBLESSED: "admin" };
 
 	beforeAll(async () => {
 		fakes = new Fakes();
@@ -1010,7 +1011,7 @@ describe("Sign in with typetorch.dev: TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin (t
 
 	test("the startup line names the mode and says owners get admin without device trust", () => {
 		expect(h.app.central).toBeDefined();
-		expect(describeConfig(loadConfig([], { TYPETORCH_API_KEY: API, TYPETORCH_ADMIN_TOKEN: ADMIN, TYPETORCH_DATA_DIR: "/tmp/never-used", TYPETORCH_EXPLORER: "off", ...DEFAULT_ENV }))).toContain("unblessed owners: admin (typetorch.dev logins grant owners admin without device trust)");
+		expect(describeConfig(loadConfig([], { TYPETORCH_API_KEY: API, TYPETORCH_ADMIN_TOKEN: ADMIN, TYPETORCH_DATA_DIR: "/tmp/never-used", TYPETORCH_EXPLORER: "off", ...DEFAULT_ENV }))).toContain("unblessed browsers: admin (typetorch.dev logins get their roles in full without device trust)");
 		expect(describeConfig(loadConfig([], { TYPETORCH_API_KEY: API, TYPETORCH_ADMIN_TOKEN: ADMIN, TYPETORCH_DATA_DIR: "/tmp/never-used", TYPETORCH_EXPLORER: "off", ...ENV }))).not.toContain("without device trust");
 	});
 
@@ -1025,7 +1026,7 @@ describe("Sign in with typetorch.dev: TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin (t
 		expect(info.untrustedOwner).toBeUndefined();
 		expect(info.trustWithToken).toBeUndefined();
 		expect((await h.call("/v1/admin/settings", { headers: { cookie: r.session as string } })).status).toBe(200);
-		expect(h.logs.some((l) => l.includes(`login: typetorch.dev user ${OWNER} role admin (unblessed device, TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin)`))).toBe(true);
+		expect(h.logs.some((l) => l.includes(`login: typetorch.dev user ${OWNER} full roles (unblessed device, TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin)`))).toBe(true);
 		expect(h.logs.join("\n")).not.toContain((r.session as string).slice("tt_session=".length));
 	});
 
@@ -1051,7 +1052,7 @@ describe("Sign in with typetorch.dev: TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin (t
 		const ok = await c.login({}, { device });
 		expect(ok.device).toBeDefined();
 		expect((await check(ok.session)).role).toBe("admin");
-		expect(h.logs.some((l) => l.includes(`login: typetorch.dev user ${OWNER} role admin (blessed device)`))).toBe(true);
+		expect(h.logs.some((l) => l.includes(`login: typetorch.dev user ${OWNER} full roles (blessed device)`))).toBe(true);
 	});
 });
 

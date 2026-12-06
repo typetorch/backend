@@ -45,13 +45,13 @@ describe("audit log helpers", () => {
 	});
 
 	test("settingChanges: old and new values, lists as added / removed, the secret as set / not set", () => {
-		const before: Record<string, unknown> = { alertWebhookUrl: "", ipPerMinute: 6000, webViewers: [1, 2] };
-		const after: Record<string, unknown> = { alertWebhookUrl: HOOK, ipPerMinute: 8000, webViewers: [2, 3] };
-		const changes = settingChanges(["alertWebhookUrl", "ipPerMinute", "webViewers"], (k) => before[k], (k) => after[k], () => "dashboard");
+		const before: Record<string, unknown> = { alertWebhookUrl: "", ipPerMinute: 6000, adminAllowIps: ["10.0.0.1", "10.0.0.2"] };
+		const after: Record<string, unknown> = { alertWebhookUrl: HOOK, ipPerMinute: 8000, adminAllowIps: ["10.0.0.2", "10.0.0.3"] };
+		const changes = settingChanges(["alertWebhookUrl", "ipPerMinute", "adminAllowIps"], (k) => before[k], (k) => after[k], () => "dashboard");
 		expect(changes).toEqual([
 			{ key: "alertWebhookUrl", from: "not set", to: "set", source: "dashboard" },
 			{ key: "ipPerMinute", from: 6000, to: 8000, source: "dashboard" },
-			{ key: "webViewers", added: [3], removed: [1], source: "dashboard" },
+			{ key: "adminAllowIps", added: ["10.0.0.3"], removed: ["10.0.0.1"], source: "dashboard" },
 		]);
 		expect(JSON.stringify(changes)).not.toContain("hooks.example.test");
 	});
@@ -102,14 +102,14 @@ describe("the audit log in the server", () => {
 	});
 
 	test("a settings save: the keys with old and new values, the webhook only as set; refusals too", async () => {
-		const res = await h.call("/v1/admin/settings", { method: "PATCH", ...json({ alertWebhookUrl: HOOK, ipPerMinute: 8000, webViewers: [VIEWER, 9009] }), headers: { ...JSON_TYPE, ...owner } });
+		const res = await h.call("/v1/admin/settings", { method: "PATCH", ...json({ alertWebhookUrl: HOOK, ipPerMinute: 8000, "players.supportEvents": ["join", "feedback"] }), headers: { ...JSON_TYPE, ...owner } });
 		expect(res.status).toBe(200);
 		const e = await latest("settings.change");
 		expect(e).toMatchObject({ actor: `roblox user ${OWNER} (Owner_Name)`, actorKind: "roblox", role: "admin", via: "cookie", outcome: "ok" });
 		expect(e.details?.changes).toEqual([
 			{ key: "alertWebhookUrl", from: "not set", to: "set", source: "dashboard" },
-			{ key: "webViewers", added: [9009], removed: [], source: "dashboard" },
 			{ key: "ipPerMinute", from: 6000, to: 8000, source: "dashboard" },
+			expect.objectContaining({ key: "players.supportEvents", source: "dashboard" }),
 		]);
 		// The lockout guard's refusal is recorded (its message names the rule, never a value).
 		expect((await h.call("/v1/admin/settings", { method: "PATCH", ...json({ adminAllowIps: ["10.9.9.9"] }), headers: { ...JSON_TYPE, ...bearer(ADMIN) } })).status).toBe(409);

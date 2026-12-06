@@ -9,13 +9,13 @@ The TypeTorch backend: one server for everything a game's TypeTorch needs from t
   queries, the server for a 1 GB VPS;
 - **error logs**: game servers post error kinds (names and ids already replaced), the backend counts them per minute;
 - an in-process **event bus** between them, and a live stream of it (`GET /v1/live`);
-- the **web explorer** (`web/`), served at `/`, with login (the admin token, or Sign in with Roblox for owners; a read-only **web** role for Roblox viewers);
+- the **web explorer** (`web/`), served at `/`, with login (the admin token, a pasted API key, or Sign in with Roblox for users: what they may do comes from their roles);
 - a small programmatic API for the CLI: `createStore`, `store.query`, `writeBackendSettings` (through the game's TypeTorch
   CLI), `createFleetClient`, `graph.toMermaid()`.
 
 Two keys, nothing else to remember: game servers write with the **fleet key** (`TYPETORCH_FLEET_KEY`, also read as
 `TYPETORCH_API_KEY`); the CLI and the explorer read and manage with the **admin key** (`TYPETORCH_ADMIN_TOKEN`). Everything
-else (bots, agents, people who sign in with Roblox) gets [groups and permissions](#permissions-groups-and-members). Runs on Bun and on Node 20+ (the fleet part needs Node 22.5+ for `node:sqlite`,
+else (bots, agents, people who sign in with Roblox) gets [roles and permissions](#permissions-roles-and-users). Runs on Bun and on Node 20+ (the fleet part needs Node 22.5+ for `node:sqlite`,
 or Bun). Ships as one Docker image that works as a Coolify app. It is not published to npm (`"private": true`): run it from
 a checkout or the image.
 
@@ -110,9 +110,9 @@ See [Runtime settings](#runtime-settings-the-settings-page).
 
 | Variable | Required | What |
 |---|---|---|
-| `TYPETORCH_API_KEY` (or `TYPETORCH_FLEET_KEY`) | yes | The fleet key (built-in key `env:fleet`, group **fleet**): game servers write events, heartbeats, deploy reports, alerts and error logs with it. 32+ characters. It reads nothing. `TYPETORCH_FLEET_KEY` is its newer name; set either (both only with the same value). |
-| `TYPETORCH_ADMIN_TOKEN` | yes | The admin key (built-in key `env:admin`, group **admin**): the CLI (Bearer) and the explorer's token login read and manage with it. 32+ characters, **different** from the API key. |
-| `TYPETORCH_WEB_VIEWERS` | no | Comma-separated Roblox UserIds who may **Sign in with Roblox** as read-only viewers (the **web** role: they see everything, change nothing). Owners (the access list) are admins regardless. Also settable on the Settings page. See [Read-only access](#read-only-access-the-web-role). |
+| `TYPETORCH_API_KEY` (or `TYPETORCH_FLEET_KEY`) | yes | The fleet key (built-in key `env:fleet`, role **fleet**): game servers write events, heartbeats, deploy reports, alerts and error logs with it. 32+ characters. It reads nothing. `TYPETORCH_FLEET_KEY` is its newer name; set either (both only with the same value). |
+| `TYPETORCH_ADMIN_TOKEN` | yes | The admin key (built-in key `env:admin`, role **admin**): the CLI (Bearer) and the explorer's token login read and manage with it. 32+ characters, **different** from the API key. |
+| `TYPETORCH_WEB_VIEWERS` | removed | No longer read. Its UserIds became users with the viewer role once, at the first start of this version (with the Settings page's Viewers list); after that it is ignored with a warning: remove it. See [Read-only access](#read-only-access-the-viewer-role). |
 | `TYPETORCH_LOOKUP_TOKEN` | no | A narrow token for scripts and LLM agents: it reaches `GET /v1/identity/resolve` (pid <-> UserId) and nothing else. 32+ characters, different from the API key and the admin token. Unset = that route takes the admin role only. See [The lookup token](#the-lookup-token-for-scripts-and-llm-agents). |
 | `TYPETORCH_API_KEY_PREVIOUS` (or `TYPETORCH_FLEET_KEY_PREVIOUS`) | no | Also accepted as a game key (built-in key `env:fleet-previous`), for a rotation without downtime: put the old key here, update the games, remove it. The server prints a reminder at every start while it is set. |
 | `TYPETORCH_DATA_DIR` | no | Where the data lives. `/data` in Docker, `./data` otherwise. |
@@ -126,7 +126,7 @@ See [Runtime settings](#runtime-settings-the-settings-page).
 | `ROBLOX_OAUTH_CLIENT_ID`, `ROBLOX_OAUTH_CLIENT_SECRET` | no | Sign in with Roblox (both, plus `TYPETORCH_PUBLIC_URL`). The secret is never logged. |
 | `TYPETORCH_CENTRAL_LOGIN` | no | [Sign in with typetorch.dev](#sign-in-with-typetorchdev). **On by default**; it only turns on with `TYPETORCH_PUBLIC_URL` over https (or http on loopback), otherwise it stays off with a warning and the backend starts as usual (nothing Roblox-specific is needed: the broker publishes TypeTorch's Roblox client id). `off` turns it off: no button, no dashboard link, every route of it answers 404, no instance key is made and no report is sent. |
 | `TYPETORCH_CENTRAL_LOGIN_ISSUER` | no | The broker's origin (default `https://dash.typetorch.dev`; plain `http` only on `localhost` / `127.0.0.1`, for a local broker). |
-| `TYPETORCH_CENTRAL_LOGIN_UNBLESSED` | no | What an owner gets on a browser that was never trusted: `admin` (full admin, the default), `web` (read-only until the browser is trusted) or `refuse` (no session). See the trade-off under [Sign in with typetorch.dev](#sign-in-with-typetorchdev). |
+| `TYPETORCH_CENTRAL_LOGIN_UNBLESSED` | no | What a user gets on a browser that was never trusted: `viewer` (read-only until the browser is trusted, **the default since plans/38**; `web` is its old name), `admin` (their roles in full, the old default) or `refuse` (no session). See the trade-off under [Sign in with typetorch.dev](#sign-in-with-typetorchdev). |
 | `TYPETORCH_CENTRAL_LOGIN_KIDS` | no | Comma-separated broker key ids to pin: an assertion signed by any other key is refused even if the broker publishes it. |
 | `TYPETORCH_CENTRAL_LOGIN_LABEL` | no | The name the origin report gives typetorch.dev (64 characters; default the public URL's host). |
 | `TYPETORCH_ROBLOX_BROKER_CLIENT_ID` | no | Not needed: the backend reads TypeTorch's Roblox OAuth client id (the audience of the Roblox ID token the broker passes on) from `<issuer>/.well-known/typetorch-login`. Set, this and `TYPETORCH_ROBLOX_BROKER_DISCOVERY` are **pins**: they are used, and a published value that differs refuses every typetorch.dev login (logged once). |
@@ -179,7 +179,7 @@ See [Runtime settings](#runtime-settings-the-settings-page).
 | `TYPETORCH_AUDIT_KEEP_DAYS` | `365` | Days of [audit log](#audit-log) entries kept (also on the Settings page). |
 | `TYPETORCH_BACKUP_DIR`, `TYPETORCH_BACKUP_KEEP`, `TYPETORCH_BACKUP_HOURS` | `<data dir>/backups`, `3`, `24` | [Local backups](#backups-and-restore): where, how many are kept, hours between them (`0` = no schedule). |
 | `TYPETORCH_DISK_WARN_PERCENT`, `TYPETORCH_DISK_CRITICAL_PERCENT` | `15`, `5` | [Disk space](#disk-space): free percent of the data disk under which the explorer warns and a `disk_low` alert is raised (`0` = never). |
-| `TYPETORCH_KEYS_RATE_PER_MINUTE` | `120` | Requests a minute per [named API key](#permissions-groups-and-members) (`game`-role keys keep the ingest limits). Also on the Settings page. |
+| `TYPETORCH_KEYS_RATE_PER_MINUTE` | `120` | Requests a minute per [named API key](#permissions-roles-and-users) (keys with the fleet role keep the ingest limits). Also on the Settings page (`access:manage`). |
 | `TYPETORCH_PLAYERS_SUPPORT_EVENTS` | `ac_flag,ac_action,ac_honeypot,join,leave` | Comma-separated event names a `support` key may read per player (at most 64; `join` / `leave` / `device` are session rows, `feedback` the player feedback). Also on the Settings page. |
 | `TYPETORCH_NOTIFY_*` | see [Experience notifications](#experience-notifications) | The notification switches' defaults (`ENABLED`, `DRY_RUN`, `RATE`, `CLOCK`, `PRESENCE_STALE_HOURS`, `KINDS_OFF`), `TYPETORCH_NOTIFY_KEY`, and `OPENCLOUD_NOTIFY_KEY`. |
 | `TYPETORCH_RUNTIME_SETTINGS` | `on` | `off` ignores what the Settings page saved (the file stays) and makes the page read only: the way back in after locking yourself out. |
@@ -208,7 +208,6 @@ as noted for the token login).
 | Backend alert rules (`backendAlerts`) | `TYPETORCH_BACKEND_ALERTS` and `TYPETORCH_ALERT_<RULE>_*` | the master switch, the repeat window, the hourly cap, and per rule on/off, level and thresholds ([Backend alerts](#backend-alerts)) |
 | Admin allow list (`adminAllowIps`) | `TYPETORCH_ADMIN_ALLOW_IPS` | up to 64 addresses / CIDR ranges; empty = any address. **Guarded**, below |
 | Admin token login (`tokenLogin`) | `TYPETORCH_TOKEN_LOGIN` | on / off. **Guarded**, below |
-| Viewers (`webViewers`) | `TYPETORCH_WEB_VIEWERS` | up to 200 Roblox UserIds who sign in with Roblox as read-only viewers (the web role); a viewer taken off the list is signed out at once |
 | Ingest per address (`ipPerMinute`) | `TYPETORCH_IP_PER_MINUTE` | 100 to 1,000,000 a minute |
 | Ingest per server (`jobPerMinute`) | `TYPETORCH_JOB_PER_MINUTE` | 10 to 100,000 a minute |
 | Busy: raw backlog (`busyBytes`) | `TYPETORCH_BUSY_BYTES` | 1 MB to 1 TB in bytes, or 0 = off ([the busy 503](#limits-and-the-busy-503)) |
@@ -348,15 +347,15 @@ alerts, error logs) and nothing else: no read route accepts it, so a leaked game
 token** lives on your PC (the game repo's `.env`) and in the explorer's login; it reads and manages. The two must differ
 and be 32+ random characters, or the server won't start. Tokens are compared in constant time and are only accepted in
 the `Authorization: Bearer` header, never in a URL. `GET /v1/auth/check` tells a caller which role its token has (no side
-effects; the CLI checks before it signs settings). A third role, **web**, has no token at all: it is a Roblox viewer's
-session and only reads; see [Read-only access](#read-only-access-the-web-role).
+effects; the CLI checks before it signs settings). Everyone else is a user (a Roblox
+account, no token) or an API key with roles; see [Permissions, roles and users](#permissions-roles-and-users).
 
 **The explorer's login.** You paste the admin token once (or sign in with Roblox, below); the backend answers with a
 session cookie and forgets the token. The session is a signed JWT (HS256) that lasts 3 days from sign-in
 (`TYPETORCH_SESSION_MAX_DAYS`). Its key comes from a secret in `<data dir>/sessions.json` (mode 0600) and the admin token,
 so a restart or a deploy keeps everyone signed in, while changing `TYPETORCH_ADMIN_TOKEN` ends every session (so does
-deleting `sessions.json`). Removing an owner or viewer, revoking a blessed device or turning the token login off ends the
-sessions they affect on their next request. The cookie is `HttpOnly`, `SameSite=Strict`, `Path=/` and `Secure` whenever the request
+deleting `sessions.json`). Removing a user (at once), revoking a blessed device or turning the token login off ends the
+sessions they affect. The cookie is `HttpOnly`, `SameSite=Strict`, `Path=/` and `Secure` whenever the request
 came over https (also behind a trusted proxy that says so, or with an https `TYPETORCH_PUBLIC_URL`). Sign out ends it on the
 server: the token's id goes on a short list in `sessions.json` until it would have expired, so a copy of the cookie
 stops working too. A request that changes something and is authenticated by the cookie must also carry the header `X-TypeTorch: 1`
@@ -409,46 +408,49 @@ ever sent.
 
 **What is public.** `GET /healthz` answers only `{ ok: true }` without the admin role (the server's state, memory, loader lag
 and the bus counters need it), also while a deploy hands over. The explorer's files are public (they hold no data); its data
-needs the admin or the web role. `GET /v1/auth/check` and the login routes only say yes or no.
+needs a key, a session or an app token whose roles give its permission. `GET /v1/auth/check` and the login routes only say yes or no.
 
-### Read-only access (the web role)
+### Read-only access (the viewer role)
 
-To let someone look at the explorer without letting them change anything, give them the **web** role: the built-in
-**viewer** group (list them in the Viewers setting, or add them as members in the viewer group on Settings, Access; see
-[Permissions, groups and members](#permissions-groups-and-members)). It sees the game's
-data (the queries, the SQL page, the rollups, error logs, the live stream, the fleet lists and streams, a server's page with
-its heartbeats and its location) and nothing about the server itself. Game servers' IP addresses are for owners: the web
-role gets every server's location but no `ip` / `firstIp` (lists, a server's view, deploy reports, the fleet stream).
-Two rules, both enforced in the backend before any handler runs:
+To let someone look at the explorer without letting them change anything, add them as a **user** with the built-in
+**viewer** role (Settings, Access, Users; or `typetorch users add <UserId> --role viewer`; see
+[Permissions, roles and users](#permissions-roles-and-users)). With the viewer role's default permissions they see the
+game's data (the queries, the SQL page, the rollups, error logs, the live stream, the fleet lists and streams, a server's
+page with its heartbeats and its location) and nothing about the server itself. Game servers' IP addresses need
+`sensitive:read`: a viewer gets every server's location but no `ip` / `firstIp` (lists, a server's view, deploy reports,
+the fleet stream). Two rules, both enforced in the backend before any handler runs:
 
-- **Reads only, by method.** A web session may send `GET` / `HEAD`, plus the two read-only query routes that take their
-  filters in a `POST` body (`POST /v1/query/<name>`, `POST /v1/sql`: one SELECT over the two analytics views, in a
-  separate DuckDB with file access off). Every other `POST` / `PUT` / `PATCH` / `DELETE` answers `403 read-only access`
-  whatever the route: the identity backfill, the alert acknowledgement, remote debug watches and commands (they run on a
-  live game server), the settings, the owner list, erasure.
+- **Reads only, by method.** A caller that holds nothing beyond `explorer:read` and `analytics:sql` may send `GET` /
+  `HEAD`, plus the two read-only query routes that take their filters in a `POST` body (`POST /v1/query/<name>`,
+  `POST /v1/sql`: one SELECT over the two analytics views, in a separate DuckDB with file access off). Every other
+  `POST` / `PUT` / `PATCH` / `DELETE` answers `403 read-only access` whatever the route.
 - **Never the server's configuration.** The settings file's live dials (`GET /v1/settings`), the data folder and disk
-  (`GET /v1/storage`), the runtime settings (`GET /v1/admin/settings`, the Settings page), the owner list (`GET /v1/access`),
-  the remote debug audit with its addresses and a command's answer, and `/healthz`'s admin view are owners only. No route
-  reads `.env` or the environment for anyone; secrets are never returned to the admin either.
+  (`GET /v1/storage`), the runtime settings (`GET /v1/admin/settings`), the CLI's owner sync (`GET /v1/access`), the
+  remote debug audit with its addresses and a command's answer, and `/healthz`'s admin view need more than the viewer
+  role. No route reads `.env` or the environment for anyone; secrets are never returned to the admin either.
 
-It is **Sign in with Roblox only**: there is no token for it to leak. List the viewers' Roblox UserIds in `TYPETORCH_WEB_VIEWERS`, or on the Settings
-page under **Viewers (read-only)** (saved while the server runs; see
-[Runtime settings](#runtime-settings-the-settings-page)). They sign in like owners do and get the web role; an owner on
-both lists is an admin. Taking a viewer off the list ends their session on the next request.
+The viewer role is an ordinary role: its permissions may be edited (Settings, Access, Roles). The read-only cap of a
+typetorch.dev sign-in on a browser that was never trusted is fixed in code (`explorer:read`, `analytics:sql`), whatever
+the viewer role holds. Removing a user ends their sessions, app tokens and pushes at once.
 
-A web session shows **read-only** next to the name in the sidebar, hides the Settings page, and sends no watches or commands
-from a server's page. The backend enforces all of it regardless of what the page hides: `GET /v1/auth/check` answers
-`role: "web"` for these credentials.
+A read-only caller sees **read-only** next to the name in the sidebar and no controls it can't use. The backend enforces
+all of it regardless of what the page hides: `GET /v1/auth/me` answers the caller's `permissions` and `roles`.
 
-### Permissions, groups and members
+There is no Viewers list any more: `TYPETORCH_WEB_VIEWERS` and the Settings page's Viewers setting are gone. At the first
+start of this version their UserIds become users with the viewer role, once (recorded in `access_meta`, so removing one
+sticks); after that the variable is ignored with a startup warning. **Remove `TYPETORCH_WEB_VIEWERS` on Coolify.**
 
-Plans/38 (`plans/38-permissions-groups.md`; code `src/server/permissions.ts`, `groups.ts`, `keys.ts`). Every caller holds
-**permissions**, the union of its **groups'**. **Keys** are for machines (game servers, the CLI, bots, agents); **members**
-are Roblox users who sign in to the explorer or the TypeTorch app. Each route needs exactly one permission (the route
-table `ROUTES` in `permissions.ts`; the spec's `x-permission`; `GET /v1/admin/permissions`), checked in one gate before any
-handler: `401` without a known credential, `403 { error, need }` without the permission. Field-level owner details (server
-IPs, private ban reasons, a debug bundle's player logs) need `sensitive:read`. `GET /v1/auth/me` (= `GET /v1/auth/check`)
-answers the caller's `permissions` and `groups`, plus the derived `role` for older clients.
+### Permissions, roles and users
+
+Plans/38 (`plans/38-permissions-groups.md`; code `src/server/permissions.ts`, `roles.ts`, `keys.ts`). There are
+**users**, **roles**, **permissions** and **API keys**, nothing else. Every caller holds **permissions**, the union of
+its **roles'**. **API keys** are for machines (game servers, the CLI, bots, agents); **users** are Roblox accounts that
+sign in to the explorer or the TypeTorch app. Each route needs exactly one permission (the route table `ROUTES` in
+`permissions.ts`; the spec's `x-permission`; `GET /v1/admin/permissions`), checked in one gate before any handler: `401`
+without a known credential, `403 { error, need }` without the permission. Field-level details (server IPs, private ban
+reasons, a debug bundle's player logs) need `sensitive:read`. `GET /v1/auth/me` (= `GET /v1/auth/check`) answers the
+caller's `permissions` and `roles`, plus the derived `role` (deprecated: `admin` / `web` / `game` / `lookup`) for older
+clients.
 
 | Permission | What it allows |
 |---|---|
@@ -457,62 +459,91 @@ answers the caller's `permissions` and `groups`, plus the derived `role` for old
 | `players:read` | `GET /v1/players/by-uid/<uid>/events`, `/summary` |
 | `explorer:read` | every read the explorer makes (analytics, recordings, error logs, servers, maps, experiments, live events, `POST /v1/query/<name>`, the MCP server) |
 | `analytics:sql` | `POST /v1/sql` (saved-query runs) |
-| `sensitive:read` | owner-only details: server IPs, private ban reasons and moderators, notify per-player views, `GET /v1/settings`, `/v1/storage`, `/v1/admin/settings`, `/v1/admin/alert-rules`, `/v1/admin/audit` |
-| `settings:write` | `PATCH /v1/admin/settings`, the test alert, error drop-rule previews, alert acks |
+| `sensitive:read` | sensitive details: server IPs, private ban reasons and moderators, notify per-player views, `GET /v1/settings`, `/v1/storage`, `/v1/admin/settings`, `/v1/admin/alert-rules`, `/v1/admin/audit` |
+| `settings:write` | `PATCH /v1/admin/settings` (for the settings no other permission covers), the test alert, error drop-rule previews, alert acks |
 | `experiments:write` | experiment changes, live events |
-| `notify:manage` | the `/v1/notify/*` admin routes (config, status, keys, test, send) |
+| `notify:manage` | the `/v1/notify/*` admin routes (config, status, keys, test, send), the `notify.*` runtime settings |
 | `maps:manage` | map and animation exports, map overrides |
 | `queries:write` | saved queries: create, edit, delete |
 | `fleet:debug` | remote debug: watch, commands, streams, the live map, the debug audit |
-| `data:manage` | erasure, the identity backfill, exports (the env admin token only), backups, the migration (not a named key), `/v1/admin/stats` |
-| `access:manage` | keys, groups, members, devices, every mobile app token, `GET /v1/access`; `PUT /v1/access` and `PUT /v1/access/keys` take the env admin token only |
+| `data:manage` | erasure, the identity backfill, exports (the env admin token only), backups, the migration (not a named key), `/v1/admin/stats`, the retention runtime settings |
+| `access:manage` | API keys, roles, users, devices, every mobile app token, `GET /v1/access`, the sign-in runtime settings (`tokenLogin`, `adminAllowIps`) and the key settings (`keys.ratePerMinute`, `players.supportEvents`); `PUT /v1/access` and `PUT /v1/access/keys` take the env admin token only |
 
-**Built-in groups** are the same on every backend and can't be edited or deleted:
+**Settings need their own permission.** `PATCH /v1/admin/settings` needs `settings:write` to reach, and then each setting
+it touches needs its own: `access:manage` for the sign-in and key settings, `notify:manage` for `notify.*`, `data:manage`
+for the retention settings (every `*KeepDays`, `keepDays`, the error storage limits; not `errorDropRules`),
+`settings:write` for the rest (alerts, ingest limits, drop rules). One setting the caller may not change refuses the
+whole body (`403 { error, key, permission }`, nothing applied). The answer carries the full settings only for a caller
+with `sensitive:read`.
 
-| Group | Permissions | Who is in it |
-|---|---|---|
-| `admin` | all | the admin key (`env:admin`), the owners (the CLI's access list), admin keys |
-| `fleet` | `ingest:write` | the fleet key (`env:fleet`, `env:fleet-previous`), game keys |
-| `viewer` | `explorer:read`, `analytics:sql` | the Viewers setting (`TYPETORCH_WEB_VIEWERS`) |
-| `analyst` | `explorer:read`, `analytics:sql`, `identity:resolve` | analyst keys (MCP agents that resolve ids) |
-| `support` | `identity:resolve`, `players:read` | support bots |
-| `lookup` | `identity:resolve` | the lookup token (`env:lookup`), lookup keys |
+**Built-in roles** always exist and can't be deleted or renamed. `admin` and `fleet` are fixed; the others start with
+these permissions and may be edited (their description stays):
 
-**Custom groups** (`POST /v1/admin/groups { name, description?, permissions }`, `PATCH`, `DELETE /v1/admin/groups/<name>`)
-are stored in `fleet.sqlite` (`groups`). A group with keys or members in it can't be deleted (409). Changing a group's
-permissions applies to everyone in it on their next request.
+| Role | Permissions (default) | Editable | Who has it |
+|---|---|---|---|
+| `admin` | all | no | the admin key (`env:admin`), admin keys, users the CLI's owner sync made admins |
+| `fleet` | `ingest:write` | no | the fleet key (`env:fleet`, `env:fleet-previous`), game keys |
+| `viewer` | `explorer:read`, `analytics:sql` | yes | read-only users, MCP / agent keys |
+| `analyst` | `explorer:read`, `analytics:sql`, `identity:resolve` | yes | analyst keys (MCP agents that resolve ids) |
+| `support` | `identity:resolve`, `players:read` | yes | support bots |
+| `lookup` | `identity:resolve` | yes | the lookup token (`env:lookup`), lookup keys |
 
-**Keys.** `POST /v1/admin/keys { name, groups, expiresDays? }` (`role` is still accepted instead of `groups`: game =
-fleet, the others by name) makes a key `ttk_<id>_<secret>`: the id is public, the secret is shown once and never stored
-(the `api_keys` table holds the SHA-256 of the whole key), logged or audited. `PATCH /v1/admin/keys/<id> { groups }`
-changes its groups; `DELETE /v1/admin/keys/<id>` revokes it. `GET /v1/admin/keys` lists them, the env tokens first as
+**Custom roles** (`POST /v1/admin/roles { name, description?, permissions }`, `PATCH`, `DELETE /v1/admin/roles/<name>`)
+are stored in `fleet.sqlite` (`roles`, which also keeps the edited permissions of the editable built-ins). A role that
+keys or users have can't be deleted (409). Changing a role's permissions applies to every key and user with it at once.
+
+**API keys.** `POST /v1/admin/keys { name, roles, expiresDays? }` (`role`, one name, is still accepted: a role name, or a
+plans/31 name, `game` = fleet) makes a key `ttk_<id>_<secret>`: the id is public, the secret is shown once and never
+stored (the `api_keys` table holds the SHA-256 of the whole key), logged or audited. `PATCH /v1/admin/keys/<id> { roles }`
+changes its roles; `DELETE /v1/admin/keys/<id>` revokes it. `GET /v1/admin/keys` lists them, the env tokens first as
 built-in keys (`env:admin`, `env:fleet`, `env:fleet-previous`, `env:lookup`) with what each is for (`about`); those are
 rotated on Coolify, never through the API. Revoked and expired keys answer 401 like unknown ones; `last_used_at` is written
-at most once a minute. `api_keys.groups` (JSON) was added by an additive migration that fills it from `role`; `role` is
-still written, as the widest old role the key's permissions cover (`none` when no old role fits, which an older build
-refuses), so a rollback never grants more.
+at most once a minute. In the answers `role` and `scopes` are deprecated (the plans/31 role, `none` when none fits; the
+permissions).
 
-**Members.** `GET /v1/admin/members` lists Roblox users with their groups and `source`: `settings` (the CLI's access list:
-group admin), `env` (the Viewers setting: group viewer) and `explorer` (added with `POST /v1/admin/members { userId,
-groups, note? }`, changed with `PATCH`, removed with `DELETE /v1/admin/members/<userId>`, stored in `fleet.sqlite`
-`members`). The first two are read-only here (change them where they come from). A Roblox user with no group can't sign in.
-Sessions and mobile app tokens carry a role that caps them: `admin` holds what the user's groups give, `web` at most what a
-viewer holds (a viewer, or an owner on a typetorch.dev browser that was never trusted). Membership is resolved on every
-request: a removed member or a changed group takes effect on the next one.
+**Users.** `GET /v1/admin/users` lists Roblox users with their roles, permissions and `source`: `explorer` (added with
+`POST /v1/admin/users { userId, roles, note? }` or `typetorch users add`), `cli` (the CLI's owner sync gave them the
+admin role) or `migrated` (moved once from the old Viewers setting or owner list). All are ordinary users: `PATCH
+/v1/admin/users/<userId> { roles?, note? }` (at least one role) and `DELETE /v1/admin/users/<userId>`, stored in
+`fleet.sqlite` (`users`). A Roblox account that is not a user can't sign in. Roles are resolved on every request, so a
+change applies to a live session at once. **Removing a user, or a change that leaves them with no permission (a role cut
+down to nothing), ends their explorer sessions, mobile app tokens and push registrations at once** (the answer says how
+many: `sessionsEnded`); a push also goes only to tokens whose user still reads the explorer.
+
+**The CLI's owner sync** (`PUT /v1/access { seq, owners }`, deprecated, kept for the released CLI: it sends the signed
+record's owners after every settings write, with the env admin token). There is no owner list: owners new to the CLI's
+list get the admin role as users (source `cli`), owners dropped from it lose the admin role (and are removed when that
+was their last role). Owners already on the list are not touched again, so a change made in the explorer sticks until
+the CLI's list itself changes. A lower `seq` is refused (409). `GET /v1/access` answers the CLI's last list.
 
 **No granting up.** `access:manage` is needed for any of it, and a caller only gives (or takes away) permissions it holds
-itself: a key, group or member with more than the caller is out of its reach (403). Nobody can revoke or edit the key they
-are calling with, or remove or demote their own admin membership; the env admin token always exists, so the admin group
-always keeps a way in. Every change is audited (`keys.create|update|revoke`, `groups.*`, `members.*`: who, and the groups
-or permissions before and after; never a key).
+itself: a key, role or user with more than the caller is out of its reach (403). Nobody can revoke or edit the key they
+are calling with, or remove or demote themselves while they manage access; the env admin token always exists, so the
+admin role always keeps a way in. Every change is audited (`keys.create|update|revoke`, `roles.*`, `users.*`,
+`access.owners`: who, and the roles or permissions before and after; never a key).
 
-**Pasting a key.** The explorer's token login also takes a key whose groups give `explorer:read`: the session follows the
-key (revoked = signed out on the next request; it ends while the token login is off, like the admin token's). A fleet-only
-key can't sign in.
+**Pasting a key.** The explorer's token login also takes a key whose roles give `explorer:read`: the session follows the
+key (revoked = signed out at once; it ends while the token login is off, like the admin token's). A fleet-only key can't
+sign in.
+
+**A deploy's handover.** The server that takes over from the previous one (a rolling deploy) reads roles, users and API
+keys again once the previous one lets go, so a key made or a user removed on the old server meanwhile applies at once.
+
+**Rollback to a backend before roles (before plans/38).** It reads `api_keys.role`, `expires_at` and `access.json`'s
+`owners` only; this version keeps those for it, never granting more than it gives:
+- `api_keys.role` is the widest plans/31 role whose whole reach the key holds now (analyst also needs `explorer:read`),
+  recomputed whenever a key or a role changes and at every start, so a key cut down can't come back as admin. A key no
+  old role fits (e.g. viewer only) gets `role = lookup` (a value the old build knows: any other answers 500 there) and
+  `expires_at = 1`: the old build refuses it with a 401. This version reads the real expiry from `access_expires_at`.
+- `access.json`'s `owners` is the users who hold every permission now (`cliOwners` keeps the CLI's own list). The old
+  build's viewers list is empty (fail closed: viewers can't sign in there until it is set again).
+- The new columns are nullable, so the old build still makes keys; their rows get roles from `role` at this version's
+  next start. Users and custom roles stay in `fleet.sqlite` for the roll-forward. `TYPETORCH_FLEET_KEY` alone is unknown
+  to the old build: set `TYPETORCH_API_KEY` too before rolling back.
 
 ### Named keys: details
 
-- Admin keys act like the admin token, except the owner list
+- Keys in the admin role act like the admin token, except the CLI's owner sync
   (`PUT /v1/access`), the trust-link signing keys (`PUT /v1/access/keys`), the export API (`/v1/admin/export/*`) and
   starting or steering a migration (`POST /v1/admin/migrate`): those take the env admin token only (403 for a named key).
 - The CLI's key commands (`typetorch apikeys`) are built against these routes; the routes work today.
@@ -546,7 +577,7 @@ curl -H "Authorization: Bearer $TYPETORCH_LOOKUP_TOKEN" "https://backend.example
 - Every other route answers the lookup token `403` before any handler runs, without counting it as a failed login. It
   can't read the explorer's data, run SQL, open a server's debug view or erase anyone. `GET /v1/auth/check` answers
   `role: "lookup"` for it.
-- The admin role (token or an owner's session) can call the route too; the **web** role can't.
+- Anyone whose roles give `identity:resolve` can call the route too (the admin token, a user in the admin role); the viewer role can't.
 - `TYPETORCH_ADMIN_ALLOW_IPS` and the 5-failure lockout apply as on admin routes; 60 requests a minute per address.
 - Each call is logged as `identity resolve: <n> pid(s), <m> UserId(s) by <lookup token | admin token | owner <UserId>> from <address>`,
   with counts only, never the ids.
@@ -558,11 +589,10 @@ play history into chat or social platforms, a ticket another company reads, or a
 
 ### Sign in with Roblox
 
-The game's **owners** get in this way as admins: the owner list is the access list in the game's signed settings record,
-which the CLI sends to the backend with the admin token whenever it writes the settings (`PUT /v1/access`, below). Roblox
-users on the **viewer** list (`TYPETORCH_WEB_VIEWERS`, or the Settings page) get in too, with the read-only web role; anyone
-else is refused. The admin-token login stays as the way in before any owner list has reached the backend, and for the
-CLI; `TYPETORCH_TOKEN_LOGIN=off` hides it in the browser.
+Every [user](#permissions-roles-and-users) gets in this way, with what their roles give; anyone else is refused. Users
+are added on the explorer's **Users** page, with `typetorch users add`, or by the CLI's owner sync (the game's owners in the
+signed settings record get the admin role once: `PUT /v1/access`, below). The admin-token login stays as the way in before
+any user exists, and for the CLI; `TYPETORCH_TOKEN_LOGIN=off` hides it in the browser.
 
 1. On <https://create.roblox.com/dashboard/credentials> create an **OAuth 2.0 app** (a confidential client). Scopes:
    **`openid`** and **`profile`** only. Redirect URL: `<your public URL>/v1/auth/roblox/callback`, e.g.
@@ -570,17 +600,17 @@ CLI; `TYPETORCH_TOKEN_LOGIN=off` hides it in the browser.
    `bun run local`). Copy the client id and generate a client secret.
 2. Set `ROBLOX_OAUTH_CLIENT_ID`, `ROBLOX_OAUTH_CLIENT_SECRET` and `TYPETORCH_PUBLIC_URL` (Coolify: environment variables of
    the app; the secret as a secret). The login page shows **Sign in with Roblox** only when all three are set.
-3. Send the owners: the CLI does it on every settings write; by hand, `curl -X PUT -H "Authorization: Bearer
-   $TYPETORCH_ADMIN_TOKEN" -H 'content-type: application/json' -d '{"seq":1,"owners":[1234567]}' https://<host>/v1/access`.
+3. Add the users: on the explorer's **Users** page or `typetorch users add <UserId> --role admin`; the CLI's settings
+   writes also add the game's owners with the admin role (`PUT /v1/access`).
 
 The flow is the standard authorization code with PKCE (S256), `state` (bound to a short-lived `HttpOnly`, `SameSite=Lax`
 cookie: `Lax` is what lets the cookie come back with Roblox's redirect) and `nonce`, using the endpoints from Roblox's
 OpenID discovery document (cached with its signing keys). The callback checks the state and the cookie, exchanges the code
 with the client secret and the PKCE verifier, verifies the ID token (signature against Roblox's keys, issuer, audience = your
-client id, expiry, nonce), takes `sub` as the Roblox user id, checks it is an owner, and starts the same kind of session as the
+client id, expiry, nonce), takes `sub` as the Roblox user id, checks it is a user (holds a role), and starts the same kind of session as the
 token login (with the user's name and avatar for the explorer's header). Roblox's own access and refresh tokens are dropped
-unread. A failure goes back to the login page with a plain sentence, never a stack. Removing an owner (a higher-`seq`
-`PUT /v1/access` without them) ends their sessions at once.
+unread. A failure goes back to the login page with a plain sentence, never a stack. Removing a user (or an owner dropped by a higher-`seq`
+`PUT /v1/access`) ends their sessions, app tokens and push registrations at once.
 
 ### Sign in with typetorch.dev
 
@@ -620,10 +650,11 @@ Roblox are untouched by it. While it is on, the explorer shows a **TypeTorch Das
   the admin token and the per-game sign-in are unaffected. `TYPETORCH_ROBLOX_BROKER_CLIENT_ID` and
   `TYPETORCH_ROBLOX_BROKER_DISCOVERY` optionally pin the values: a published value that differs from a pin refuses
   logins and is logged once.
-- **The role.** A viewer gets `web`; anyone not on the lists is refused like a wrong token. An owner gets admin on a
-  trusted ("blessed") browser; anywhere else `TYPETORCH_CENTRAL_LOGIN_UNBLESSED` decides: `admin` (the default), `web`
-  (read-only) or `refuse`. **Trade-off:** with `admin`, anyone who controls an owner's Roblox account (and passes the admin
-  allow list, if set) can administer the backend; set `web` or `refuse` to require trusted browsers for admin.
+- **The role.** A user who only reads (the viewer role) gets their roles anywhere; anyone who is not a user is refused
+  like a wrong token. A user whose roles do more gets them in full on a trusted ("blessed") browser; anywhere else
+  `TYPETORCH_CENTRAL_LOGIN_UNBLESSED` decides: `viewer` (read-only until the browser is trusted, **the default**; `web`
+  is its old name), `admin` (their roles in full, the default before plans/38) or `refuse`. **Trade-off:** with `admin`,
+  anyone who controls such a user's Roblox account (and passes the admin allow list, if set) can do what that user can.
   Every login makes a fresh session (a session id from before is ended), is counted toward the five-failure lockout when it
   fails, and logs `login: typetorch.dev user <id> role <role>`.
 - **Trusting a browser** (once per browser; the broker never sees it): the admin token in the Settings page's form
@@ -649,11 +680,11 @@ then calls the same `/v1/...` routes as the explorer with `Authorization: Bearer
 
 - **The token.** `ttm_<id>_<secret>` (`id`: 10 characters `[0-9a-z]`; `secret`: base64url of 32 random bytes). The server
   keeps only its SHA-256 (SQLite `mobile_tokens`, compared in constant time), never logs it and shows it once. It lasts
-  `TYPETORCH_MOBILE_TOKEN_DAYS` (60; 30 to 90). It has the role its sign-in gave: **admin** or **web** (read-only), the
+  `TYPETORCH_MOBILE_TOKEN_DAYS` (60; 30 to 90). It has what its sign-in gave: the user's roles, or read-only (the cap of an untrusted browser), the
   same gates as a session (it never reaches the admin-token-only routes, `PUT /v1/access`, `PUT /v1/access/keys` and the
   export API `/v1/admin/export/*`). It is re-checked on every request like an explorer session and revoked for good when
-  a check fails: a Roblox user's token needs its role still held (admin: still an owner; web: a viewer or an owner); one
-  made with the admin token dies when the admin token changes or the token login is turned off; one an owner made
+  a check fails: a Roblox user's token needs the user still to hold a role (removing a user revokes it at once, with its
+  push registration); one made with the admin token dies when the admin token changes or the token login is turned off; one a user made
   through typetorch.dev on a trusted browser dies when that browser is revoked. Changing the admin token does **not** end a
   Roblox user's token: use **Revoke all** (below). 20 active tokens per user (the one used longest ago goes), 2,000 in
   all; revoked and expired rows are kept 30 days for the list. Wrong tokens count toward the 5-failure lockout like any
@@ -661,8 +692,8 @@ then calls the same `/v1/...` routes as the explorer with `Authorization: Bearer
 - **Sign in (browser, PKCE).** The app opens `GET /auth/mobile/start?redirect_uri=typetorch://...&state=&code_challenge=
   <S256 of the verifier>&code_challenge_method=S256&device=<name>` in the phone's browser. The backend keeps the request
   for 10 minutes under an `HttpOnly`, `SameSite=Lax` cookie (`tt_mobile`) and sends the browser through its own login:
-  typetorch.dev when that is on, else Sign in with Roblox. The role is exactly what that browser login would give (an
-  owner on a browser that was never trusted gets web, as in the explorer). Instead of an explorer session the browser
+  typetorch.dev when that is on, else Sign in with Roblox. The role is exactly what that browser login would give (a
+  user on a browser that was never trusted gets read-only by default, as in the explorer). Instead of an explorer session the browser
   then shows a consent page ("Sign in to <game> on the TypeTorch app as <name>, role <role>?", where the code goes, and
   the device name only as the app's own claim: `The app calls itself "<device>"`); Continue
   redirects to `redirect_uri?code=<one-time, 60 s>&state=`, Cancel to `redirect_uri?error=access_denied&state=` (a
@@ -677,7 +708,7 @@ then calls the same `/v1/...` routes as the explorer with `Authorization: Bearer
   192.168/16, `localhost`, `::1`, `fc00::/7`: a first group of exactly four hex digits `fcXX` or `fdXX`), anything else (an Expo tunnel such as `abc-anon-8081.exp.direct`) must be
   listed as `host[:port]`. An Expo Go address can name anyone's development server, so it is off in production (a
   startup warning while it is set with a public `TYPETORCH_PUBLIC_URL`), a sign-in through one never gets the admin role
-  (an owner gets web), and the consent page names the Expo Go host. A bad `redirect_uri` gets an error page, never a
+  (read-only at most), and the consent page names the Expo Go host. A bad `redirect_uri` gets an error page, never a
   redirect.
 - **With the admin token.** `POST /v1/auth/mobile/token` with the admin token as Bearer and `{ device }` makes an admin
   token, so the app's "paste the admin token" path never keeps the admin token itself. It follows the token login: `403`
@@ -802,14 +833,14 @@ The full steps are in [Deploy on Coolify](#deploy-on-coolify).
 
 ## Routes and roles
 
-Each route needs one permission ([Permissions, groups and members](#permissions-groups-and-members); `x-permission` in
-`/openapi.json`); the roles below are the built-in groups' view of it.
-**game** = the fleet key (or the previous key), or a key in a group with `ingest:write`. **admin** = the admin token as a Bearer header, or an owner's explorer session
-cookie. **web** = the read-only role: a Roblox viewer's session cookie (no token); it gets every route marked `admin, web`
+Each route needs one permission ([Permissions, roles and users](#permissions-roles-and-users); `x-permission` in
+`/openapi.json`); the labels below are the built-in roles' view of it.
+**game** = the fleet key (or the previous key), or a key in a role with `ingest:write`. **admin** = the admin token as a Bearer header, or the session of a user in the admin role.
+**web** = the read-only view (the viewer role, or a session capped read-only); it gets every route marked `admin, web`
 below, `403` on the rest of the admin routes, and `403` on any `POST` / `PUT` / `PATCH` other than the two query routes.
-A [mobile app token](#mobile-app) (`ttm_...`) as a Bearer header is admin or web, as its sign-in was.
+A [mobile app token](#mobile-app) (`ttm_...`) as a Bearer header has what its user's roles give.
 **lookup** = `TYPETORCH_LOOKUP_TOKEN` as a Bearer header: the routes marked `lookup` only, `403` everywhere else.
-**Named keys** (`ttk_<id>_<secret>`, [API keys](#permissions-groups-and-members)): a Bearer with a role; each route needs one
+**Named keys** (`ttk_<id>_<secret>`, [API keys](#permissions-roles-and-users)): a Bearer with a role; each route needs one
 scope, and a key outside its role's scopes gets `403 { error: "forbidden", need }`.
 **open** = no credentials.
 
@@ -836,12 +867,12 @@ scope, and a key outside its role's scopes gets `403 { error: "forbidden", need 
 | `GET /v1/roblox/servers/<job>/logs` | admin, web | Roblox's [server logs](#roblox-server-logs) for one JobId (Open Cloud) |
 | `GET /v1/roblox/demographics?from&to&dev&players` | admin, web | Creator Hub's Demographics from Roblox: daily active users per age group, gender, locale, country, platform and OS over the range's full UTC days; device / players as Roblox's Platform / IsNewUser (matched on the values Roblox reports; `applied`, `notApplied` say what happened) |
 | `GET /v1/roblox/analytics/acquisition?days=7` | admin, web | Roblox's own play-through rate, impressions and qualified plays ([Roblox acquisition numbers](#roblox-acquisition-numbers), Open Cloud) |
-| `GET /v1/players/by-uid/<uid>/events`, `GET /v1/players/by-uid/<uid>/summary` | admin, `players:read` key | one player's support rows / summary ([API keys](#permissions-groups-and-members)); audited |
-| `GET /v1/admin/keys`, `POST /v1/admin/keys`, `PATCH /v1/admin/keys/<id>`, `DELETE /v1/admin/keys/<id>` | admin (`access:manage`) | [keys](#permissions-groups-and-members): list (built-ins too, `?all=1` with revoked), create in groups (the key once), change groups, revoke |
-| `GET /v1/admin/groups`, `POST /v1/admin/groups`, `PATCH /v1/admin/groups/<name>`, `DELETE /v1/admin/groups/<name>` | admin (`access:manage`) | groups: built-in (fixed) and custom, with the permission list |
-| `GET /v1/admin/members`, `POST /v1/admin/members`, `PATCH /v1/admin/members/<userId>`, `DELETE /v1/admin/members/<userId>` | admin (`access:manage`) | members: Roblox users in groups (owners and viewers read-only, from their sources) |
-| `GET /v1/admin/permissions` | admin (`access:manage`) | the permission list with descriptions, the groups, the route table |
-| `GET /v1/auth/me` | open | the same as `GET /v1/auth/check`: who the caller is, its `permissions` and `groups` |
+| `GET /v1/players/by-uid/<uid>/events`, `GET /v1/players/by-uid/<uid>/summary` | admin, `players:read` key | one player's support rows / summary ([API keys](#permissions-roles-and-users)); audited |
+| `GET /v1/admin/keys`, `POST /v1/admin/keys`, `PATCH /v1/admin/keys/<id>`, `DELETE /v1/admin/keys/<id>` | admin (`access:manage`) | [keys](#permissions-roles-and-users): list (built-ins too, `?all=1` with revoked), create in roles (the key once), change its roles, revoke |
+| `GET /v1/admin/roles`, `POST /v1/admin/roles`, `PATCH /v1/admin/roles/<name>`, `DELETE /v1/admin/roles/<name>` | admin (`access:manage`) | roles: built-in (admin and fleet fixed, the others editable) and custom, with the permission list and how many keys and users hold each |
+| `GET /v1/admin/users`, `POST /v1/admin/users`, `PATCH /v1/admin/users/<userId>`, `DELETE /v1/admin/users/<userId>` | admin (`access:manage`) | users: Roblox users and their roles; a removal ends their sessions, app tokens and push registrations (`sessionsEnded`) |
+| `GET /v1/admin/permissions` | admin (`access:manage`) | the permission list with descriptions, the roles, the route table |
+| `GET /v1/auth/me` | open | the same as `GET /v1/auth/check`: who the caller is, its `permissions` and `roles` |
 | `GET /v1/identity/resolve` | admin, lookup | `?pid=a,b&uid=1,2` (<= 100): `{ byPid: [{ pid, uid \| null }], byUid: [{ uid, pids }] }`; the [lookup token](#the-lookup-token-for-scripts-and-llm-agents)'s only route |
 | `GET /v1/identity/<pid>/profile` | admin, web | the pid's UserId and its Roblox username, display name and headshot, looked up by the server (see [Player profiles](#player-profiles)) |
 | `GET /v1/errors`, `GET /v1/errors/<fp>`, `GET /v1/errors/<fp>/players` | admin, web | error kinds with counts; one kind; the players who hit it |
@@ -869,8 +900,8 @@ scope, and a key outside its role's scopes gets `403 { error: "forbidden", need 
 | `POST .../watch`, `POST .../commands`, `GET .../commands/<id>`, `GET /v1/fleet/debug/audit` | admin | [remote debug](#remote-debug) of one server: read-only ops only, each command audited, answers in memory only |
 | `GET /v1/fleet/servers/<jobId>/streams`, `POST /v1/fleet/live-map/watch`, `GET /v1/fleet/live-map` | admin | [streams and the live map](#game-defined-debug-streams-and-the-live-map) (player names and positions, memory only) |
 | `GET /v1/fleet/columns` | admin, web | the game's [custom fleet columns](#game-defined-debug-streams-and-the-live-map) (the live servers' declarations) |
-| `GET /v1/access` | admin | the owner list |
-| `PUT /v1/access` | admin token only (not a session) | `{ seq, owners: [UserId, ...] }` |
+| `GET /v1/access` | admin | the CLI's last owner list (deprecated: users are the access list) |
+| `PUT /v1/access` | admin token only (not a session) | `{ seq, owners: [UserId, ...] }` (deprecated, for the CLI's settings writes): owners new to the list get the admin role, dropped ones lose it |
 | `GET /v1/admin/settings` | admin | runtime settings: values, sources, bounds, audit list; the webhook only as `{ set, source }` |
 | `PATCH /v1/admin/settings` | admin | `{ key: value \| null }`, applied at once; lockout guards (see [Runtime settings](#runtime-settings-the-settings-page)) |
 | `POST /v1/admin/settings/test-alert` | admin | one test alert through the saved webhook (3 a minute) |
@@ -946,9 +977,9 @@ the image; `test/deploy-files.test.ts` reads the Dockerfile and compose file and
      `ROBLOX_OAUTH_CLIENT_ID` / `ROBLOX_OAUTH_CLIENT_SECRET`, `ROBLOX_WEBHOOK_SECRET`, `OPENCLOUD_API_KEY` (also the [instant wake](#instant-wake)),
      `TYPETORCH_UNIVERSE_ID`, `TYPETORCH_ALERT_WEBHOOK_URL`
    With **Docker Compose**, only the variables `compose.yaml` lists reach the container (each as `${NAME:-default}`).
-   `TYPETORCH_TRUSTED_PROXIES`, `TYPETORCH_CLOUDFLARE` / `TYPETORCH_CLOUDFLARE_IPS`, `TYPETORCH_WEB_VIEWERS` and the
+   `TYPETORCH_TRUSTED_PROXIES`, `TYPETORCH_CLOUDFLARE` / `TYPETORCH_CLOUDFLARE_IPS` and the
    advanced settings other than `TYPETORCH_MEMORY_LIMIT`, `TYPETORCH_THREADS` and `TYPETORCH_RUNTIME_SETTINGS` are not in it: add a line for each one you
-   set, or use the Dockerfile resource (every variable reaches it). Viewers can also be set on the Settings page.
+   set, or use the Dockerfile resource (every variable reaches it). Users and roles are set in the explorer.
 4. Deploy. The health check is `GET /healthz` inside the container (30 s start period); `docker logs` shows the startup
    line (what is set, never the values) and any old-variable warnings.
 5. Check: `curl https://backend.example.com/healthz` -> `{"ok":true}`;
@@ -1002,8 +1033,8 @@ read-only store (`openDuckDbStore`) on it is refused: query the running server o
 Every state-changing admin action is recorded in the SQLite file (`audit_log`): sign-ins (success and failure, with the
 method: `token`, `roblox`, `typetorch.dev`, `bearer` for a wrong token on a route, `device`), sign-outs, lockouts
 (`sign-in.lockout`), settings changes (`settings.change`: each key with its old and new value and its source; the webhook
-URL only as `set` / `not set`; lists such as viewers and the allow list as added / removed), refused saves (the lockout
-guards), test alerts, the owner list (`access.owners`: seq, added, removed) and the signing keys, trusted browsers
+URL only as `set` / `not set`; lists such as the allow list as added / removed), refused saves (the lockout
+guards), test alerts, the CLI's owner sync (`access.owners`: seq, added, removed), roles and users (`roles.*`, `users.*`) and the signing keys, trusted browsers
 (`device.trust`, `device.revoke`), mobile app sign-ins and tokens (`mobile.sign-in`, `mobile.token.mint`,
 `mobile.token.refresh`, `mobile.token.revoke`, `mobile.token.revoke-all`: the token's id and device, never the token), alert acks (`alert.ack`), erasure (`erasure`: counts only, never a pid or a UserId; the
 Roblox webhook too), the identity backfill, backups (`backup.create`, `backup.download`), live events (`live-events.create`,

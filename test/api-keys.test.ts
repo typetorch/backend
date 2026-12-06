@@ -6,7 +6,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { KeyStore } from "../src/server/keys.ts";
-import { BUILTIN_GROUPS, ruleFor } from "../src/server/permissions.ts";
+import { BUILTIN_ROLES, ruleFor } from "../src/server/permissions.ts";
 import { openApiSpec } from "../src/server/openapi.ts";
 import { ADMIN, API, asJson, bearer, harness, post, type Harness } from "./harness.ts";
 
@@ -31,7 +31,7 @@ describe("named API keys", () => {
 		const r = await asJson(await h.call("/v1/admin/keys", json("POST", ADMIN, { name: "bot.one", role: "support", expiresDays: 365 })));
 		expect(r.key).toMatch(/^ttk_[0-9a-z]{10}_[A-Za-z0-9_-]{43}$/);
 		expect(r.key.startsWith(`ttk_${r.id}_`)).toBe(true);
-		expect(r).toMatchObject({ name: "bot.one", role: "support", groups: ["support"], permissions: ["identity:resolve", "players:read"], scopes: ["identity:resolve", "players:read"] });
+		expect(r).toMatchObject({ name: "bot.one", role: "support", roles: ["support"], permissions: ["identity:resolve", "players:read"], scopes: ["identity:resolve", "players:read"] });
 		expect(Date.parse(r.expiresAt) - Date.parse(r.createdAt)).toBe(365 * DAY);
 		expect((await h.call("/v1/admin/keys", json("POST", ADMIN, { name: "bot.one", role: "support" }))).status).toBe(409);
 		expect((await h.call("/v1/admin/keys", json("POST", ADMIN, { name: "Bad Name", role: "support" }))).status).toBe(400);
@@ -59,8 +59,8 @@ describe("named API keys", () => {
 	});
 
 	test("the env tokens are listed as built-in keys, not revocable; they work as before", async () => {
-		const list = (await asJson(await h.call("/v1/admin/keys", { headers: bearer(ADMIN) }))).keys as { id: string; groups: string[]; builtIn: boolean; about: string }[];
-		expect(list.filter((k) => k.builtIn).map((k) => [k.id, k.groups])).toEqual([
+		const list = (await asJson(await h.call("/v1/admin/keys", { headers: bearer(ADMIN) }))).keys as { id: string; roles: string[]; builtIn: boolean; about: string }[];
+		expect(list.filter((k) => k.builtIn).map((k) => [k.id, k.roles])).toEqual([
 			["env:admin", ["admin"]],
 			["env:fleet", ["fleet"]],
 		]);
@@ -91,7 +91,7 @@ describe("named API keys", () => {
 		expect((await call("admin", "/v1/ingest", post(made.admin.key, { events: [] }))).status).toBe(202);
 		// auth check names the key
 		expect(await asJson(await call("support", "/v1/auth/check"))).toMatchObject({ ok: true, role: "support", key: { id: made.support.id, name: "support-key" } });
-		expect(await asJson(await call("analyst", "/v1/auth/check"))).toMatchObject({ ok: true, role: "web", key: { role: "analyst", groups: ["analyst"] }, permissions: ["identity:resolve", "explorer:read", "analytics:sql"], groups: ["analyst"] });
+		expect(await asJson(await call("analyst", "/v1/auth/check"))).toMatchObject({ ok: true, role: "web", key: { role: "analyst", roles: ["analyst"] }, permissions: ["identity:resolve", "explorer:read", "analytics:sql"], roles: ["analyst"] });
 	});
 
 	test("a support key reaches no admin route: every documented route outside its permissions answers 403", async () => {
@@ -108,7 +108,7 @@ describe("named API keys", () => {
 		];
 		const routes: [string, string][] = [...Object.entries(spec.paths).flatMap(([p, ops]) => Object.keys(ops).map((m): [string, string] => [m.toUpperCase(), p.replace(/\{[^}]+\}/g, "x1")])), ...extra];
 		expect(routes.length).toBeGreaterThan(60);
-		const allowed: readonly string[] = BUILTIN_GROUPS.find((g) => g.name === "support")?.permissions ?? [];
+		const allowed: readonly string[] = BUILTIN_ROLES.find((g) => g.name === "support")?.permissions ?? [];
 		let checked = 0;
 		for (const [method, path] of routes) {
 			const need = ruleFor(method, path)?.permission;

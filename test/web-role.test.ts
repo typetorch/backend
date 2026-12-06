@@ -1,9 +1,14 @@
 /**
- * The read-only `web` role over the routes: a viewer's session reads everything the explorer shows and is refused (403)
- * on everything that changes something or is for owners. The viewer sign-in itself is in oauth.test.ts; here the session
- * is made directly (sessions.create with the web role), with no Roblox in the loop. Every token is made up.
+ * Read-only over the routes: a user with the viewer role (or a read-only capped session) reads everything the explorer
+ * shows and is refused (403) on everything that changes something or is sensitive. The sign-in itself is in
+ * oauth.test.ts; here the session is made directly (sessions.create), with no Roblox in the loop. Also the one-time move
+ * of the removed Viewers list (TYPETORCH_WEB_VIEWERS and the Settings page's list) into users. Every token is made up.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { ADMIN, API, T0, asJson, bearer, harness, json, post, type Harness } from "./harness.ts";
 
@@ -24,11 +29,13 @@ describe("the web role", () => {
 	});
 	afterAll(() => h.close());
 
-	test("the config reads the viewer list; a bad entry stops the start", () => {
+	test("the config reads TYPETORCH_WEB_VIEWERS only for its one-time move; a bad entry is a warning, not a stop", () => {
 		const base = { TYPETORCH_API_KEY: API, TYPETORCH_ADMIN_TOKEN: ADMIN, TYPETORCH_DATA_DIR: "/tmp/never-used", TYPETORCH_EXPLORER: "off" };
-		expect(() => loadConfig([], { ...base, TYPETORCH_WEB_VIEWERS: "12, abc" })).toThrow(/TYPETORCH_WEB_VIEWERS: entries are Roblox UserIds/);
-		expect(loadConfig([], { ...base, TYPETORCH_WEB_VIEWERS: "30, 10,10 20" }).webViewers).toEqual([10, 20, 30]);
-		expect(loadConfig([], base).webViewers).toEqual([]);
+		const bad = loadConfig([], { ...base, TYPETORCH_WEB_VIEWERS: "12, abc" });
+		expect(bad.legacyWebViewers).toEqual([]);
+		expect(bad.warnings.join(" ")).toContain("TYPETORCH_WEB_VIEWERS is ignored");
+		expect(loadConfig([], { ...base, TYPETORCH_WEB_VIEWERS: "30, 10,10 20" }).legacyWebViewers).toEqual([10, 20, 30]);
+		expect(loadConfig([], base).legacyWebViewers).toEqual([]);
 	});
 
 	test("GET /v1/auth/check says role web; no token logs in as web (the admin token stays admin)", async () => {
@@ -136,23 +143,50 @@ describe("the web role", () => {
 		expect((await asJson(file)).error).not.toContain("root:");
 	});
 
-	test("the viewer list is a runtime setting: validated, saved from the dashboard, shown with its bounds; the env list is the default", async () => {
-		const patch = (body: unknown) => h.call("/v1/admin/settings", { method: "PATCH", ...json(body), headers: { ...JSON_TYPE, ...bearer(ADMIN) } });
-		const view = await asJson(await h.call("/v1/admin/settings", { headers: bearer(ADMIN) }));
-		expect(view.settings.find((s: { key: string }) => s.key === "webViewers")).toMatchObject({ kind: "users", group: "access", maxEntries: 200, value: [VIEWER], source: "env" });
-		for (const bad of [{ webViewers: "x" }, { webViewers: [0] }, { webViewers: [-1] }, { webViewers: [1.5] }, { webViewers: { a: 1 } }, { webViewers: new Array(201).fill(0).map((_, i) => i + 1) }]) {
-			const res = await patch(bad);
-			expect(res.status).toBe(400);
-			expect((await asJson(res)).key).toBe("webViewers");
-		}
-		const ok = await patch({ webViewers: ["42", 7, 42, VIEWER] });
-		expect(ok.status).toBe(200);
-		expect((await asJson(ok)).settings.find((s: { key: string }) => s.key === "webViewers")).toMatchObject({ value: [7, 42, VIEWER], source: "dashboard" });
-		expect((await h.call("/v1/queries", { headers: web })).status).toBe(200);
-		// Off the list (the dashboard's list wins over the env one): the session ends at once.
-		const removed = await patch({ webViewers: "7, 9" });
+	test("a viewer is a user with the viewer role: removing them ends the session at once", async () => {
+		const mine = { cookie: `tt_session=${h.app.sessions.create({ kind: "roblox", userId: VIEWER, name: "ViewerName" }, "admin")}` };
+		expect((await h.call("/v1/queries", { headers: mine })).status).toBe(200);
+		const removed = await h.call(`/v1/admin/users/${VIEWER}`, { method: "DELETE", headers: bearer(ADMIN) });
 		expect((await asJson(removed)).sessionsEnded).toBeGreaterThanOrEqual(1);
-		expect((await h.call("/v1/queries", { headers: web })).status).toBe(401);
-		expect((await patch({ webViewers: null })).status).toBe(200);
+		expect((await h.call("/v1/queries", { headers: mine })).status).toBe(401);
+		expect((await h.call("/v1/admin/users", { method: "POST", ...json({ userId: VIEWER, roles: ["viewer"] }), headers: { ...JSON_TYPE, ...bearer(ADMIN) } })).status).toBe(201);
 	});
+});
+
+describe("the removed Viewers list", () => {
+	test("its UserIds (env and the Settings page's file) become users with the viewer role once; a removal sticks across restarts", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "tt-viewers-"));
+		const logs: string[] = [];
+		const env = { TYPETORCH_API_KEY: API, TYPETORCH_ADMIN_TOKEN: ADMIN, TYPETORCH_DATA_DIR: dir, PORT: "0", TYPETORCH_MEMORY_LIMIT: "256MB", TYPETORCH_EXPLORER: "off", TYPETORCH_CENTRAL_LOGIN: "off", TYPETORCH_WEB_VIEWERS: "11,12" };
+		// What a backend before plans/38 saved from its Settings page.
+		writeFileSync(join(dir, "runtime-settings.json"), JSON.stringify({ version: 1, values: { webViewers: [12, 13], ipPerMinute: 7000 }, audit: [] }));
+		const start = async () => {
+			const app = await startApp(loadConfig([], env), { manualJobs: true, log: (l) => logs.push(l) });
+			const call = (path: string, init: RequestInit = {}) => app.handle(new Request(`http://backend.test${path}`, init), "127.0.0.1");
+			return { app, call };
+		};
+		try {
+			const first = await start();
+			const users = async (call: (p: string, i?: RequestInit) => Promise<Response>) => ((await asJson(await call("/v1/admin/users", { headers: bearer(ADMIN) }))).users as { userId: number; roles: string[]; source: string }[]).map((u) => [u.userId, u.roles, u.source]).sort();
+			expect(await users(first.call)).toEqual([
+				[11, ["viewer"], "migrated"],
+				[12, ["viewer"], "migrated"],
+				[13, ["viewer"], "migrated"],
+			]);
+			// The other saved settings stay; the list is gone from the file and from the settings.
+			expect(first.app.settings.get("ipPerMinute")).toBe(7000);
+			const file = await Bun.file(join(dir, "runtime-settings.json")).text();
+			expect(file).not.toContain("webViewers");
+			expect(logs.some((l) => l.includes("the old Viewers list became users with the viewer role (3 of 3)"))).toBe(true);
+			expect((await first.call(`/v1/admin/users/12`, { method: "DELETE", headers: bearer(ADMIN) })).status).toBe(200);
+			await first.app.stop();
+			// Started again with the variable still set: no re-add, a warning to remove it.
+			const second = await start();
+			expect((await users(second.call)).map((u) => u[0])).toEqual([11, 13]);
+			expect(logs.some((l) => l.includes("TYPETORCH_WEB_VIEWERS is set but no longer read"))).toBe(true);
+			await second.app.stop();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 30_000);
 });

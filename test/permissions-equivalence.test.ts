@@ -31,7 +31,7 @@ function changed(key: string, p: PrincipalName, row: Matrix[string]): Klass | un
 	// 1. Open routes (docs, sign-in pages) no longer refuse a named key before the handler: every named key gets what an
 	//    admin named key got (it passed that check), e.g. the docs, and the mint's own "a named key can't sign in".
 	if (roles.includes("open") && NAMED_KEYS.includes(p) && was(p) === "deny") return was("key-admin");
-	// 2. The analyst group holds explorer:read: an analyst key reads what a viewer reads (the plan's one widening).
+	// 2. The analyst role holds explorer:read: an analyst key reads what a viewer reads (the plan's one widening).
 	if (p === "key-analyst" && !roles.includes("open") && was("session-viewer") === "allow" && !roles.includes("mobile")) return "allow";
 	// 3. POST /v1/fleet/streams (a game route) now takes a fleet named key, as it takes the env fleet key (plans/31's scope
 	//    list missed it).
@@ -43,19 +43,19 @@ function changed(key: string, p: PrincipalName, row: Matrix[string]): Klass | un
 }
 
 /**
- * Routes added with groups (plans/38), not in the recording: each must answer every legacy principal like an old route
+ * Routes added with roles (plans/38), not in the recording: each must answer every legacy principal like an old route
  * with the same permission does.
  */
 const NEW_ROUTES: Record<string, string> = {
 	"GET /v1/auth/me": "GET /v1/auth/check",
-	"GET /v1/admin/groups": "GET /v1/admin/keys",
-	"POST /v1/admin/groups": "POST /v1/admin/keys",
-	"PATCH /v1/admin/groups/{name}": "DELETE /v1/admin/keys/{id}",
-	"DELETE /v1/admin/groups/{name}": "DELETE /v1/admin/keys/{id}",
-	"GET /v1/admin/members": "GET /v1/admin/keys",
-	"POST /v1/admin/members": "POST /v1/admin/keys",
-	"PATCH /v1/admin/members/{userId}": "DELETE /v1/admin/keys/{id}",
-	"DELETE /v1/admin/members/{userId}": "DELETE /v1/admin/keys/{id}",
+	"GET /v1/admin/roles": "GET /v1/admin/keys",
+	"POST /v1/admin/roles": "POST /v1/admin/keys",
+	"PATCH /v1/admin/roles/{name}": "DELETE /v1/admin/keys/{id}",
+	"DELETE /v1/admin/roles/{name}": "DELETE /v1/admin/keys/{id}",
+	"GET /v1/admin/users": "GET /v1/admin/keys",
+	"POST /v1/admin/users": "POST /v1/admin/keys",
+	"PATCH /v1/admin/users/{userId}": "DELETE /v1/admin/keys/{id}",
+	"DELETE /v1/admin/users/{userId}": "DELETE /v1/admin/keys/{id}",
 	"PATCH /v1/admin/keys/{id}": "DELETE /v1/admin/keys/{id}",
 	"GET /v1/admin/permissions": "GET /v1/admin/keys",
 };
