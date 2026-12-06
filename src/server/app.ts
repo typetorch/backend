@@ -36,6 +36,8 @@
  *   GET  /v1/errors?window=..       error kinds with counts, players, sparkline;  GET /v1/errors/<fp>: one kind;
  *        GET /v1/errors/<fp>/players: the players who hit it (at most 200)
  *   GET  /v1/players/<pid>/errors?window=..  the error kinds one player hit (at most 200), most occurrences first
+ *   GET  /v1/players/<pid>/bans[?fresh=1]   the player's Roblox bans (Open Cloud user restrictions): current + history
+ *   POST /v1/players/<pid>/ban | /unban     admins: ban or unban them in the whole experience (audited; player-bans.ts)
  *   GET  /v1/servers/<job>/errors?window=..  the error kinds one game server reported (at most 200)
  *   GET  /v1/saved-queries[/<id>]   the Query page's saved queries; POST, PATCH /<id>, DELETE /<id> for admins (saved-queries.ts)
  *   GET  /v1/experiments/<key>/players?variant=&from=&to=|window=&limit=..  the players in one experiment (at most 200):
@@ -167,6 +169,7 @@ import { BlessKeys, DEVICE_COOKIE, DEVICE_LIFE_MS, DeviceStore, agentLabel } fro
 import { InstanceKey } from "./instance-key.ts";
 import { RobloxPlace } from "./roblox-place.ts";
 import { MAX_PRODUCT_IDS, parseIdList, RobloxProducts } from "./roblox-products.ts";
+import { BAN_BODY_MAX, BanInputError, forViewer, parseBan, parseUnban, PlayerBansError, PlayerBansReader } from "./player-bans.ts";
 import { RobloxServers, RobloxServersError, SEARCH_MAX, SEVERITY_PATTERN } from "./roblox-servers.ts";
 import { ACQUISITION_DAYS, OFF_MESSAGE as ANALYTICS_OFF, RobloxAnalytics, RobloxAnalyticsError } from "./roblox-analytics.ts";
 import { RobloxProfiles, USERNAME_SEARCH } from "./roblox-profiles.ts";
@@ -315,6 +318,10 @@ const RESOLVE_PER_MINUTE = 60;
  */
 const WEB_POST_ALLOWED = /^\/v1\/(query\/[A-Za-z-]+|sql)$/;
 const READ_METHODS = new Set(["GET", "HEAD"]);
+/** POST /v1/players/<pid>/ban and /unban a minute: per address, and for the whole server. */
+const BAN_WRITES_PER_MINUTE = 10;
+const BAN_WRITES_ALL_PER_MINUTE = 30;
+const BAN_ROUTE = /^\/v1\/players\/([^/]+)\/(ban|unban)$/;
 const OAUTH_COOKIE = "tt_oauth";
 const OAUTH_PATH = "/v1/auth/roblox";
 /** Sign in with typetorch.dev: its routes and its short-lived state cookie (path-scoped like the Roblox one). */
@@ -874,6 +881,18 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		...(options.fetch ? { fetch: options.fetch } : {}),
 	});
 	const serversLimiter = new RateLimiter(PROFILE_PER_MINUTE, clock);
+	// One player's Roblox bans (server/player-bans.ts: Open Cloud user restrictions, cached a minute); admins ban and unban.
+	const playerBans = new PlayerBansReader({
+		...(config.openCloudKey ? { apiKey: config.openCloudKey } : {}),
+		...(config.universeId ? { universeId: config.universeId } : {}),
+		clock,
+		...(options.fetch ? { fetch: options.fetch } : {}),
+	});
+	const bansLimiter = new RateLimiter(PROFILE_PER_MINUTE, clock);
+	// Ban changes: per address, for the whole server, and how many refusals of keys that may not ban are audited.
+	const banWriteLimiter = new RateLimiter(BAN_WRITES_PER_MINUTE, clock);
+	const banWriteAllLimiter = new RateLimiter(BAN_WRITES_ALL_PER_MINUTE, clock);
+	const banRefusalLimiter = new RateLimiter(BAN_WRITES_PER_MINUTE, clock);
 	// Creator Hub's acquisition numbers (server/roblox-analytics.ts: Open Cloud's Analytics Query API with
 	// OPENCLOUD_API_KEY, a 1 h cache, a cap under Roblox's 30 queries a minute), and a per-IP cap on the requests.
 	const robloxAnalytics = new RobloxAnalytics({
@@ -1543,6 +1562,79 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		if (!found) return json(200, { pid, linked: false });
 		const { profile, status, cached } = await robloxProfiles.get(found.uid);
 		return json(200, { pid, linked: true, uid: found.uid, roblox: status, cached, name: profile.name, displayName: profile.displayName, avatar: profile.avatar });
+	}
+
+	/**
+	 * GET /v1/players/<pid>/bans[?fresh=1] (every signed-in role): the player's Roblox bans, current and history
+	 * (server/player-bans.ts). Owners get private reasons and who banned; viewers don't. `linked: false` without a UserId.
+	 */
+	async function playerBansRoute(pid: string, url: URL, ip: string, owner: boolean): Promise<Response> {
+		if (!PID_PATTERN.test(pid)) return json(400, { error: "bad pid" });
+		if (warehouse?.isErased(pid)) return json(404, { error: "no such player" });
+		if (!bansLimiter.take(ip)) return tooMany(bansLimiter.retryAfter(ip));
+		const found = await identities.byPid(pid);
+		if (!found) return json(200, { pid, linked: false, configured: playerBans.configured });
+		if (!playerBans.configured) return json(200, { pid, linked: true, uid: found.uid, configured: false });
+		try {
+			const bans = await playerBans.get(found.uid, url.searchParams.get("fresh") === "1");
+			return json(200, { pid, linked: true, configured: true, owner, ...(owner ? bans : forViewer(bans)) });
+		} catch (error) {
+			if (error instanceof PlayerBansError) return json(error.status, { error: error.message });
+			throw error;
+		}
+	}
+
+	/**
+	 * A ban or unban by a key that can never do it (the game's fleet key, a named key without the admin scope, the lookup
+	 * token) is turned away before anything notes its caller: named here so the refusal is audited too. Capped, so a leaked
+	 * key can't fill the audit log; callers without any valid key are not recorded.
+	 */
+	function noteBanRefusal(req: Request, path: string, ip: string): void {
+		const token = bearer(req);
+		if (token === undefined || !adminIpOk(ip) || blockedResponse(ip)) return;
+		const key = KeyStore.looksLikeKey(token) ? keys.resolve(token) : undefined;
+		const label = key ? (key.role === "admin" ? undefined : `key ${key.name} (${key.id})`) : auth.hasLookupBearer(req) ? "lookup token" : auth.hasGameKey(req) ? "api key" : undefined;
+		if (label === undefined || !banRefusalLimiter.take(label)) return;
+		noteAudit(req, { ...routeAction(req.method, path), actor: { kind: "api-key", label }, role: auth.hasGameKey(req) ? "game" : "none", via: "bearer" });
+	}
+
+	/**
+	 * POST /v1/players/<pid>/ban and /unban (admins): through Open Cloud, in the whole experience. The audit entry (written
+	 * after the answer, see `handle`) has the pid, UserId and duration, never a reason. Roblox is asked once, never again.
+	 */
+	async function changeBan(req: Request, pid: string, kind: "ban" | "unban", ip: string): Promise<Response> {
+		const note = (details: Record<string, unknown>) => noteAudit(req, { action: `player.${kind}`, details });
+		if (!PID_PATTERN.test(pid)) return json(400, { error: "bad pid" });
+		note({ pid });
+		if (!banWriteLimiter.take(ip)) return tooMany(banWriteLimiter.retryAfter(ip));
+		if (!/^application\/json\b/i.test(req.headers.get("content-type") ?? "")) return json(415, { error: "send JSON" });
+		const raw = await readCapped(req, BAN_BODY_MAX);
+		if (!raw) return json(413, { error: "body too large" });
+		let ban: ReturnType<typeof parseBan> | undefined;
+		let expected: number | undefined;
+		try {
+			const body: unknown = JSON.parse(Buffer.from(raw).toString("utf8"));
+			if (kind === "ban") ban = parseBan(body);
+			expected = ban ? ban.uid : parseUnban(body).uid;
+		} catch (error) {
+			return json(400, { error: error instanceof BanInputError ? error.message : "body is not JSON" });
+		}
+		if (ban) note({ duration: ban.durationSeconds === null ? "permanent" : `${ban.durationSeconds}s`, alts: !ban.excludeAltAccounts });
+		if (warehouse?.isErased(pid)) return json(404, { error: "no such player" });
+		const found = await identities.byPid(pid);
+		if (!found) return json(404, { error: "this player has no known UserId" });
+		note({ uid: found.uid });
+		if (expected !== undefined && expected !== found.uid) return json(409, { error: "this player belongs to another UserId now; reload the page" });
+		if (!banWriteAllLimiter.take("all")) return tooMany(banWriteAllLimiter.retryAfter("all"));
+		try {
+			const current = ban ? await playerBans.ban(found.uid, ban) : await playerBans.unban(found.uid);
+			return json(200, { ok: true, pid, uid: found.uid, current });
+		} catch (error) {
+			if (!(error instanceof PlayerBansError)) throw error;
+			// Roblox's answer never came: the log must not read as if nothing happened.
+			if (error.unknown) note({ result: "unknown" });
+			return json(error.status, { error: error.message, ...(error.unknown ? { unknown: true } : {}) });
+		}
 	}
 
 	/**
@@ -3901,6 +3993,7 @@ ${goesTo}
 	async function route(req: Request, url: URL, path: string, ip: string): Promise<Response> {
 		const method = req.method;
 		if (method === "OPTIONS") return json(405, { error: "no CORS here: use the same origin or a Bearer token" });
+		if (method === "POST" && BAN_ROUTE.test(path)) noteBanRefusal(req, path, ip);
 		if (path !== "/healthz" && path !== "/v1/auth/check") {
 			const refused = keyGate(req, path, ip);
 			if (refused) return refused;
@@ -4105,6 +4198,14 @@ ${goesTo}
 				if (!PID_PATTERN.test(pid)) return json(400, { error: "bad pid" });
 				if (warehouse?.isErased(pid)) return json(404, { error: "no such player" });
 				return handlePlayerErrors(errors, pid, url, { now: clock(), keepDays: runtime.get("errorKeepDays") });
+			}
+			const bans = /^\/v1\/players\/([^/]+)\/bans$/.exec(path);
+			if (bans) return method === "GET" ? playerBansRoute(bans[1] as string, url, ip, gate.principal.role === "admin") : json(405, { error: "GET only" });
+			const banChange = BAN_ROUTE.exec(path);
+			if (banChange) {
+				if (method !== "POST") return json(405, { error: "POST only" });
+				const admin = manage();
+				return admin instanceof Response ? admin : changeBan(req, banChange[1] as string, banChange[2] as "ban" | "unban", ip);
 			}
 			const serverErrors = /^\/v1\/servers\/([^/]+)\/errors$/.exec(path);
 			if (serverErrors) return method === "GET" ? handleServerErrors(errors, serverErrors[1] as string, url, { now: clock(), keepDays: runtime.get("errorKeepDays") }) : json(405, { error: "GET only" });

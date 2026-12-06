@@ -886,6 +886,70 @@ export interface PlayerProfile {
 	avatar?: string | null;
 }
 
+/** One player's Roblox ban (Open Cloud user restriction), GET /v1/players/<pid>/bans. */
+export interface BanState {
+	active: boolean;
+	start: string | null;
+	/** Seconds; null = permanent while active. */
+	durationSeconds: number | null;
+	ends: string | null;
+	displayReason: string | null;
+	/** Owners only. */
+	privateReason?: string | null;
+	excludeAltAccounts: boolean;
+	inherited: boolean;
+	updated: string | null;
+}
+
+export interface BanLog {
+	time: string | null;
+	/** true = banned, false = unbanned. */
+	active: boolean;
+	/** One place, or null for the whole experience. */
+	placeId: number | null;
+	start: string | null;
+	durationSeconds: number | null;
+	displayReason: string | null;
+	excludeAltAccounts: boolean;
+	/** Viewers get "hidden". */
+	by: { kind: "user"; uid: number } | { kind: "script" } | { kind: "unknown" } | { kind: "hidden" };
+	privateReason?: string | null;
+}
+
+/** POST /v1/players/<pid>/ban. */
+export interface BanRequest {
+	/** null = permanent. */
+	durationSeconds: number | null;
+	/** Shown to the player. */
+	displayReason: string;
+	privateReason?: string;
+	/** true = their alt accounts are left alone. */
+	excludeAltAccounts: boolean;
+	/** The UserId the confirmation named. */
+	uid: number;
+}
+
+/** The answer of a ban or unban: the new state, without the private reason. */
+export interface BanChanged {
+	ok: true;
+	pid: string;
+	uid: number;
+	current: BanState | null;
+}
+
+export interface PlayerBans {
+	pid: string;
+	linked: boolean;
+	configured?: boolean;
+	owner?: boolean;
+	uid?: number;
+	current?: BanState | null;
+	history?: BanLog[];
+	more?: boolean;
+	readAt?: string;
+	stale?: boolean;
+}
+
 export interface ValueCount {
 	value: string;
 	events: number;
