@@ -146,7 +146,7 @@ export class BackendAlerts {
 	private readonly sentTimes: number[] = [];
 	private readonly verdicts = new Map<RuleId, { state: RuleState; note: string }>();
 	/** The uiRegression lint: the last answer, when it was asked, and whether one is running. */
-	private ui: { last: UiRegressionInput | null; askedAt: number; running: boolean } = { last: null, askedAt: -Infinity, running: false };
+	private ui: { last: UiRegressionInput | null; askedAt: number; askedSeq?: number; running: boolean } = { last: null, askedAt: -Infinity, running: false };
 	private readonly raisedAt = new Map<RuleId, number>();
 	private diskSamples: DiskSample[] | undefined;
 	private lastDiskHour = -1;
@@ -222,10 +222,11 @@ export class BackendAlerts {
 				const deploy = await this.latestDeploy();
 				if (!this.o.uiRegression) return { state: "waiting", note: "not wired on this server" };
 				const inWindow = deploy && deploy.artifact && now <= deploy.at + p.hours * HOUR;
-				const stale = !this.ui.last || this.ui.last.deploy.seq !== deploy?.seq || now - this.ui.askedAt >= p.everyMinutes * MINUTE;
+				const stale = this.ui.askedSeq !== deploy?.seq || now - this.ui.askedAt >= p.everyMinutes * MINUTE;
 				if (inWindow && stale && !this.ui.running) {
 					this.ui.running = true;
 					this.ui.askedAt = now;
+					this.ui.askedSeq = deploy.seq;
 					const ask = this.o.uiRegression;
 					void ask()
 						.then((answer) => {
