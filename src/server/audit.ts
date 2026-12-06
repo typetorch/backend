@@ -164,6 +164,8 @@ export function routeAction(method: string, path: string): { action: string; det
 	if (method === "POST" && ack) return { action: "alert.ack", details: { alert: Number(ack[1]) } };
 	const debug = /^\/v1\/fleet\/servers\/([^/]{1,64})\/(watch|commands)$/.exec(path);
 	if (method === "POST" && debug) return { action: debug[2] === "watch" ? "debug.watch" : "debug.command", details: { job: debug[1] } };
+	const ban = /^\/v1\/players\/([A-Za-z0-9_-]{1,64})\/(ban|unban)$/.exec(path);
+	if (method === "POST" && ban) return { action: `player.${ban[2]}`, details: { pid: ban[1] } };
 	if (method === "POST" && path === "/v1/fleet/deploy") return { action: "deploy.start" };
 	if (method === "POST" && path === "/v1/fleet/mark") return { action: "deploy.mark" };
 	if (method === "POST" && path === "/v1/central/report") return { action: "central.report" };

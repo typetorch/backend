@@ -6,6 +6,7 @@
  * `sending` and the 2xx waits for a decision (resend: nothing lost, the page twice; skip: once), verify with and
  * without Basin read settings, 429 / 5xx retried. Every token is made up.
  */
+import { UnsafeUrl } from "../src/server/safe-fetch.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -425,6 +426,26 @@ describe("this server -> Basin, cut off mid-send", () => {
 			expect(st.days.find((d) => d.table === "events" && d.day === dayString(TODAY - 1))?.note).toContain("skipped");
 			const here = await dayStat(s.app.warehouse!, "events", TODAY - 1);
 			expect(await inBasin(b, "events", TODAY - 1)).toEqual({ rows: here.rows, distinct: here.rows });
+		} finally {
+			await s.app.stop();
+			await b.close();
+		}
+	}, 120_000);
+
+	test("a stream address that can't be checked (a DNS hiccup) is retried: nothing to decide", async () => {
+		const b = await fakeBasin();
+		let checks = 0;
+		const checkUrl = async () => {
+			// 1 and 2: both streams at the start. 3: the first page, retried.
+			if (++checks === 3) throw new UnsafeUrl("the host name does not resolve");
+		};
+		const s = await server(dir, seed.clock, { migrate: { basin: knobs(b), checkUrl } });
+		try {
+			expect((await toBasin(s, b)).status).toBe(200);
+			const st = await until(s, ["done", "failed", "needs_decision"]);
+			expect(checks).toBeGreaterThan(3);
+			expect(st.error).toBeNull();
+			expect(st.state).toBe("done");
 		} finally {
 			await s.app.stop();
 			await b.close();

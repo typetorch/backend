@@ -20,6 +20,7 @@ import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readF
 import { dirname, join } from "node:path";
 import { BACKEND_ALERTS_ENV, checkAlertSettings, defaultAlertSettings, rulesMeta, type BackendAlertSettings } from "../alerts/rules.ts";
 import { isHttpsUrl, parseUserIds, type ServerConfig } from "./config.ts";
+import { staticUrlProblem } from "./safe-fetch.ts";
 import { checkDropRules, DROP_RULES_MAX, type ErrorDropRule } from "../errors/drop-rules.ts";
 import { ipAllowed, parseIpRules, type IpRule } from "./ipfilter.ts";
 
@@ -290,6 +291,9 @@ export function checkSetting(def: SettingDef, raw: unknown, base?: unknown): Run
 			const value = raw.trim();
 			if (value === "") return "";
 			if (!isHttpsUrl(value)) throw new SettingsError(`${def.key} must be an https:// URL (or "" for none)`, 400, def.key);
+			// The server posts to it: never a private, loopback or link-local address (checked again, with DNS, at send time).
+			const problem = staticUrlProblem(value);
+			if (problem) throw new SettingsError(`${def.key} must be a public https:// address (${problem})`, 400, def.key);
 			return value;
 		}
 		case "choice":
@@ -619,6 +623,13 @@ export class RuntimeSettings {
 				continue;
 			}
 			try {
+				if (def.kind === "dropRules") {
+					// A rule saved under older checks (the 2026-12 regex guard) is switched off and named, not the whole list lost.
+					const disabled: { id: string; why: string }[] = [];
+					(this.stored as Record<string, unknown>)[def.key] = checkDropRules(raw, { disabled });
+					for (const d of disabled) this.log(`runtime settings: error drop rule ${d.id} is switched off: ${d.why}`);
+					continue;
+				}
 				(this.stored as Record<string, unknown>)[def.key] = checkSetting(def, raw, this.fallback[def.key]);
 			} catch (error) {
 				this.log(`runtime settings: ignored the stored ${def.key} (${(error as Error).message})`);

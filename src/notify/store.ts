@@ -65,6 +65,12 @@ export const OUTBOX_MAX = 200_000;
 export const PREFS_OFF_MAX = 32;
 /** Presence `at` under this is unix seconds (older senders); at or over it, unix ms. */
 export const SECONDS_BELOW = 1e11;
+/**
+ * How far a `rev` may run ahead of the clock. The framework's rev is `os.time() * 1000 + seq` (unix ms, then +1 per
+ * item past 1000 in a second), so it stays near now. A later one is refused at the door (bad_rev), and a stored one past
+ * it (written before this check, or by a fast clock) counts as 0: it can't block a player's later items forever.
+ */
+export const REV_AHEAD_MS = 3_600_000;
 
 /** A backend row waiting for the events table: the UserId stays in notify.db, the pid is looked up at publish. */
 export interface OutRow {
@@ -174,6 +180,11 @@ export interface OptinCounts {
 }
 
 const num = (v: unknown): number => Number(v ?? 0);
+/** A stored rev as the comparisons see it: one beyond now + REV_AHEAD_MS counts as 0 (see REV_AHEAD_MS). */
+const liveRev = (v: unknown, now: number): number => {
+	const rev = num(v);
+	return rev > now + REV_AHEAD_MS ? 0 : rev;
+};
 
 export class NotifyStore {
 	private configCache: { config: NotifyConfig; updatedAt: number; by: string } | null | undefined;
@@ -245,7 +256,7 @@ export class NotifyStore {
 				}
 				if (item.op === "want") {
 					const old = tx.first<{ rev: number; nid: string | null }>("SELECT rev, nid FROM notify_intents WHERE user_id = ? AND kind = ? AND key = ?", [item.u, item.k, item.key]);
-					if (old && num(old.rev) >= item.rev) {
+					if (old && liveRev(old.rev, now) >= item.rev) {
 						out.stale++;
 						continue;
 					}
@@ -287,7 +298,7 @@ export class NotifyStore {
 				}
 				let any = false;
 				for (const r of rows) {
-					if (num(r.rev) >= item.rev) continue;
+					if (liveRev(r.rev, now) >= item.rev) continue;
 					any = true;
 					if (r.nid && cancelPlanned(tx, r.nid, now, out, true)) outbox(tx, [{ uid: item.u, name: "skipped", props: { k: item.k, why: "dropped" } }], now);
 					tx.run("UPDATE notify_intents SET status = CASE WHEN status = 'pending' THEN 'dropped' ELSE status END, rev = ?, updated = ?, nid = NULL WHERE user_id = ? AND kind = ? AND key = ?", [item.rev, now, item.u, item.k, r.key]);
@@ -530,6 +541,9 @@ export class NotifyStore {
 			).changes;
 			// Prefs of users pruned above (their consent state went with them).
 			const p = (await this.db.run("DELETE FROM notify_prefs WHERE rowid IN (SELECT p.rowid FROM notify_prefs p WHERE NOT EXISTS (SELECT 1 FROM notify_users u WHERE u.user_id = p.user_id) LIMIT 2000)")).changes;
+			// Revs beyond now + REV_AHEAD_MS (they already count as 0) are set to 0 for good.
+			await this.db.run("UPDATE notify_intents SET rev = 0 WHERE rowid IN (SELECT rowid FROM notify_intents WHERE rev > ? LIMIT 2000)", [now + REV_AHEAD_MS]);
+			await this.db.run("UPDATE notify_prefs SET rev = 0 WHERE rowid IN (SELECT rowid FROM notify_prefs WHERE rev > ? LIMIT 2000)", [now + REV_AHEAD_MS]);
 			sends += a;
 			intents += b;
 			users += c;
@@ -663,6 +677,17 @@ export class NotifyStore {
 	}
 
 	/** Right to erasure: every row of the user in the three tables (and their queued sends). */
+	/**
+	 * Clears one player's revs (intents and prefs back to 0), so the next item from a game server wins whatever rev was
+	 * stored (an owner's fix for a player whose notifications a forged rev held back). Returns the rows changed.
+	 */
+	async resetRevs(userId: number): Promise<{ intents: number; prefs: number }> {
+		return this.db.transaction((tx) => ({
+			intents: tx.run("UPDATE notify_intents SET rev = 0 WHERE user_id = ? AND rev <> 0", [userId]).changes,
+			prefs: tx.run("UPDATE notify_prefs SET rev = 0 WHERE user_id = ? AND rev <> 0", [userId]).changes,
+		}));
+	}
+
 	async eraseUser(userId: number): Promise<number> {
 		this.pendingCache = undefined;
 		return this.db.transaction((tx) => {
@@ -711,7 +736,7 @@ function presence(tx: SyncTx, item: { u: number; online: boolean; at: number; st
  */
 function prefs(tx: SyncTx, item: { u: number; off: string[]; rev: number }, now: number, out: ApplyResult): boolean {
 	const old = tx.first<{ off: string; rev: number }>("SELECT off, rev FROM notify_prefs WHERE user_id = ?", [item.u]);
-	if (old && num(old.rev) >= item.rev) return false;
+	if (old && liveRev(old.rev, now) >= item.rev) return false;
 	const off = JSON.stringify(item.off);
 	tx.run("INSERT INTO notify_prefs (user_id, off, rev, updated) VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET off = excluded.off, rev = excluded.rev, updated = excluded.updated", [item.u, off, item.rev, now]);
 	if (old && old.off === off) return true;

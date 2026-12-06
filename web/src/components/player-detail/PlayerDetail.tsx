@@ -1,10 +1,10 @@
 /**
  * The player detail: one container under the Players list. The profile card on top (Roblox headshot and names from the
  * backend, UserId, pid, the range's numbers), its progress in each funnel, the view buttons (Spending, Playtime,
- * Sessions, Timeline, Errors), the chosen view below. The view and Chart / Table live in the URL (`view`, `show`), next to the page's pid and filters.
+ * Sessions, Timeline, Errors, Feedback, Bans), the chosen view below. The view and Chart / Table live in the URL (`view`, `show`), next to the page's pid and filters.
  */
 import { useQuery } from "@tanstack/react-query";
-import { Bell, Bug, CalendarDays, Clock, Coins, History, MessageSquareText, type LucideIcon } from "lucide-react";
+import { Ban, Bell, Bug, CalendarDays, Clock, Coins, History, MessageSquareText, type LucideIcon } from "lucide-react";
 import { useCallback } from "react";
 import { useSearchParams } from "react-router";
 import { QueryState } from "@/components/common";
@@ -16,6 +16,7 @@ import { FeedbackList } from "@/pages/feedback/shared";
 import { PlayerView as NotifyPlayerView } from "@/pages/notifications/PlayerPanel";
 import { describeRange } from "@/lib/filters";
 import { useAnalytics, useFilters } from "@/lib/hooks";
+import { BansView, usePlayerBans } from "./BansView";
 import { ErrorsView } from "./ErrorsView";
 import { PlayerFunnels } from "./PlayerFunnels";
 import { ProfileCard } from "./ProfileCard";
@@ -23,7 +24,7 @@ import type { Show } from "./SeriesView";
 import { PlaytimeView, SessionsView, SpendingView } from "./StatViews";
 import { TimelineView } from "./TimelineView";
 
-export const PLAYER_VIEWS = ["spending", "playtime", "sessions", "timeline", "errors", "feedback", "notifications"] as const;
+export const PLAYER_VIEWS = ["spending", "playtime", "sessions", "timeline", "errors", "feedback", "bans", "notifications"] as const;
 export type PlayerView = (typeof PLAYER_VIEWS)[number];
 
 const FEEDBACK_LIMIT = 100;
@@ -35,6 +36,7 @@ const VIEW_BUTTONS: { id: PlayerView; label: string; icon: LucideIcon }[] = [
 	{ id: "timeline", label: "Timeline", icon: History },
 	{ id: "errors", label: "Errors", icon: Bug },
 	{ id: "feedback", label: "Feedback", icon: MessageSquareText },
+	{ id: "bans", label: "Bans", icon: Ban },
 	{ id: "notifications", label: "Notifications", icon: Bell },
 ];
 
@@ -81,15 +83,18 @@ export function PlayerDetail({ pid }: { pid: string }) {
 	const { state } = useFilters();
 	const stats = useAnalytics("player-stats", { pid });
 	const profile = useQuery({ queryKey: ["player-profile", pid], queryFn: ({ signal }) => api.playerProfile(pid, signal), retry: false, staleTime: 5 * 60_000 });
+	const bans = usePlayerBans(pid);
 	// Notifications are an owner route: the read-only role doesn't get the button.
 	const owner = !isReadOnly(useAuth());
+	const p = profile.data;
+	const robloxName = p?.name ? (p.displayName && p.displayName !== p.name ? `${p.displayName} (@${p.name})` : `@${p.name}`) : undefined;
 	const buttons = VIEW_BUTTONS.filter((b) => b.id !== "notifications" || owner);
 	const onShow = (next: Show) => patch({ show: next === "table" ? "table" : null });
 	return (
 		<Card className="gap-0 py-0">
 			<section aria-label="Player detail">
 				<div className="border-b p-4 sm:p-6">
-					<ProfileCard pid={pid} profile={profile} stats={stats.data} statsLoading={stats.isPending} range={describeRange(state)} />
+					<ProfileCard pid={pid} profile={profile} bans={bans.data} stats={stats.data} statsLoading={stats.isPending} range={describeRange(state)} />
 				</div>
 				<section aria-label="Funnels" className="space-y-2 border-b px-4 py-3 sm:px-6">
 					<h3 className="text-xs font-medium text-muted-foreground">Funnels</h3>
@@ -112,9 +117,11 @@ export function PlayerDetail({ pid }: { pid: string }) {
 					</div>
 				</nav>
 				<div className="space-y-3 p-4 sm:p-6">
-					{stats.data?.window.clamped && view !== "timeline" && view !== "errors" && view !== "feedback" && view !== "notifications" ? <p className="text-xs text-muted-foreground">The range is longer than 400 days: these numbers cover its last 400.</p> : null}
+					{stats.data?.window.clamped && view !== "timeline" && view !== "errors" && view !== "feedback" && view !== "bans" && view !== "notifications" ? <p className="text-xs text-muted-foreground">The range is longer than 400 days: these numbers cover its last 400.</p> : null}
 					{view === "notifications" && owner ? (
 						<NotificationsView pid={pid} />
+					) : view === "bans" ? (
+						<BansView pid={pid} name={robloxName} />
 					) : view === "feedback" ? (
 						<FeedbackView pid={pid} />
 					) : view === "errors" ? (
