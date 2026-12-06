@@ -14,6 +14,10 @@ import { isImageClass, isTextClass, plainText, uiAt, type UiNodeAt, type Viewpor
 export interface FrameOptions {
 	/** Output width cap (px): the frame is scaled down to it, never up. Default 960. */
 	maxWidth?: number;
+	/** Output height cap (px), default FRAME_MAX_SIDE. A recorded viewport is untrusted (u16 sides): it scales down to fit. */
+	maxHeight?: number;
+	/** Output pixel cap (W x H), default FRAME_MAX_PIXELS. */
+	maxPixels?: number;
 	/** Draw each drawn node's `i` on a chip. */
 	labels?: boolean;
 	/** Mark the screen centre (default true). */
@@ -171,19 +175,42 @@ function drawNode(c: Canvas, n: UiNodeAt, k: number, image: FrameOptions["image"
 	}
 }
 
-/** The recorded screen at `t` (ms after the replay's start). */
-export function renderUiFrame(ext: Pick<ExtTimeline, "ui" | "view">, t: number, opts: FrameOptions = {}): { image: Canvas; view: Viewport; drawn: UiNodeAt[] } {
+/** A frame's longest side (px) and its pixels: a forged viewport (w / h are u16 on the wire) can't make a huge canvas. */
+export const FRAME_MAX_SIDE = 4096;
+export const FRAME_MAX_PIXELS = 2_500_000;
+/** Pixel visits per frame (the draw calls' clipped areas, about 20 full overdraws): past it the frame stops drawing nodes. */
+const FRAME_WORK_OVERDRAW = 20;
+/** A contact sheet's pixels (32 MB as RGBA): its frames are scaled to fit. */
+export const SHEET_MAX_PIXELS = 8_000_000;
+
+/** The output size of a `w` x `h` viewport under the caps: the scale `k` and the canvas size (at least 1 x 1). */
+export function frameSize(w: number, h: number, opts: Pick<FrameOptions, "maxWidth" | "maxHeight" | "maxPixels"> = {}): { k: number; W: number; H: number } {
+	const vw = Number.isFinite(w) && w >= 1 ? w : 1;
+	const vh = Number.isFinite(h) && h >= 1 ? h : 1;
+	const maxW = Math.max(1, Math.min(opts.maxWidth ?? 960, FRAME_MAX_SIDE));
+	const maxH = Math.max(1, Math.min(opts.maxHeight ?? FRAME_MAX_SIDE, FRAME_MAX_SIDE));
+	const maxPx = Math.max(1, Math.min(opts.maxPixels ?? FRAME_MAX_PIXELS, FRAME_MAX_PIXELS));
+	const k = Math.min(1, maxW / vw, maxH / vh, Math.sqrt(maxPx / (vw * vh)));
+	return { k, W: Math.max(1, Math.min(maxW, Math.round(vw * k))), H: Math.max(1, Math.min(maxH, Math.round(vh * k))) };
+}
+
+/** The recorded screen at `t` (ms after the replay's start). `truncated`: the frame's draw budget ran out (forged or huge UI). */
+export function renderUiFrame(ext: Pick<ExtTimeline, "ui" | "view">, t: number, opts: FrameOptions = {}): { image: Canvas; view: Viewport; drawn: UiNodeAt[]; truncated?: true } {
 	const { view, nodes } = uiAt(ext, t);
-	const k = Math.min(1, (opts.maxWidth ?? 960) / view.w);
-	const W = Math.max(1, Math.round(view.w * k));
-	const H = Math.max(1, Math.round(view.h * k));
+	const { k, W, H } = frameSize(view.w, view.h, opts);
 	const c = new Canvas(W, H, [38, 44, 56]);
+	const budget = FRAME_WORK_OVERDRAW * W * H;
+	let truncated = false;
 	// a faint horizon so the flat background reads as "the world is here"
 	c.fillRect(0, H / 2, W, H / 2, [30, 34, 42], 1);
 	// the top bar inset (Roblox's buttons live there)
 	if (view.inset > 0) c.fillRect(0, 0, W, view.inset * k, [0, 0, 0], 0.35);
 	const drawn: UiNodeAt[] = [];
 	for (const n of nodes) {
+		if (c.work > budget) {
+			truncated = true;
+			break;
+		}
 		drawNode(c, n, k, opts.image);
 		if (n.cls !== 0) drawn.push(n);
 	}
@@ -213,19 +240,32 @@ export function renderUiFrame(ext: Pick<ExtTimeline, "ui" | "view">, t: number, 
 			c.chip(String(n.i), n.box[0] * k, n.box[1] * k, size, [120, 255, 160]);
 		}
 	}
-	if (opts.caption) c.chip(opts.caption, 4, H - 18, 13, [255, 255, 255]);
-	return { image: c, view, drawn };
+	if (opts.caption) c.chip(truncated ? `${opts.caption} · cut` : opts.caption, 4, H - 18, 13, [255, 255, 255]);
+	return { image: c, view, drawn, ...(truncated ? { truncated: true as const } : {}) };
 }
 
-/** Several frames side by side (a contact sheet), each with its time; `cols` across. */
-export function contactSheet(frames: { image: Rgba; label: string }[], cols: number): Canvas {
+/** The largest frame each of `frames` cells may be so a sheet stays under SHEET_MAX_PIXELS (width `w` asked). */
+export function sheetFrameCaps(frames: number, w: number): { maxWidth: number; maxHeight: number; maxPixels: number } {
+	const per = Math.floor(SHEET_MAX_PIXELS / Math.max(1, frames));
+	const maxWidth = Math.max(16, Math.min(w, Math.floor(Math.sqrt(per * 4))));
+	return { maxWidth, maxHeight: Math.max(16, Math.floor(per / maxWidth)), maxPixels: per };
+}
+
+/**
+ * Several frames side by side (a contact sheet), each with its time; `cols` across. The cell is the largest frame, so
+ * one tall frame would grow every cell: a sheet over `maxPixels` throws (render the frames with sheetFrameCaps).
+ */
+export function contactSheet(frames: { image: Rgba; label: string }[], cols: number, maxPixels = SHEET_MAX_PIXELS): Canvas {
 	const cw = Math.max(1, ...frames.map((f) => f.image.width));
 	const ch = Math.max(1, ...frames.map((f) => f.image.height));
 	const n = Math.max(1, frames.length);
 	const across = Math.max(1, Math.min(cols, n));
 	const rows = Math.ceil(n / across);
 	const gap = 4;
-	const sheet = new Canvas(across * (cw + gap) + gap, rows * (ch + gap) + gap, [10, 10, 14]);
+	const sw = across * (cw + gap) + gap;
+	const sh = rows * (ch + gap) + gap;
+	if (sw * sh > maxPixels * 1.25) throw new RangeError(`contact sheet ${sw} x ${sh} is over its ${maxPixels} px budget`);
+	const sheet = new Canvas(sw, sh, [10, 10, 14]);
 	frames.forEach((f, i) => {
 		const x = gap + (i % across) * (cw + gap);
 		const y = gap + Math.floor(i / across) * (ch + gap);

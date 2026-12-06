@@ -38,7 +38,30 @@ export interface LintOptions {
 	minTouchPx?: number;
 	/** Session length (ms) when the UI's own times don't reach the end. */
 	duration?: number;
+	/**
+	 * Work caps (a recording is untrusted input: the decoder allows 20k nodes and 150k changes). Past each the lint keeps
+	 * going on less and says so in `truncated`. Moments are sampled evenly (default 400); nodes per moment (default
+	 * 3000); texts in the overlap pass (default 1000) and its pair checks per moment (default 100k); hits per moment
+	 * (default 300); distinct problems tracked (default 2000).
+	 */
+	maxMoments?: number;
+	/**
+	 * A session's whole UI (every node it ever had, and their changes) over this is not linted at all (cut "size"): one
+	 * moment of it would hold the event loop too long. Defaults 12000 nodes, 100000 changes.
+	 */
+	maxUiNodes?: number;
+	maxUiChanges?: number;
+	maxNodes?: number;
+	maxTexts?: number;
+	maxPairChecks?: number;
+	maxHitsPerMoment?: number;
+	maxOpen?: number;
+	/** CPU time (ms) the lint may use; past it the moments left are skipped (`truncated` time). Default 4000. */
+	budgetMs?: number;
 }
+
+/** Why a lint looked at less than the whole session. */
+export type LintCut = "size" | "moments" | "nodes" | "texts" | "hits" | "issues" | "time";
 
 export interface LintIssue {
 	rule: LintRule;
@@ -66,6 +89,8 @@ export interface LintResult {
 	viewports: { w: number; h: number; inset: number }[];
 	samples: number;
 	issues: LintIssue[];
+	/** Present when a cap cut the work (see LintOptions): the issues are a lower bound. */
+	truncated?: LintCut[];
 }
 
 const MOBILE = new Set(["phone", "tablet"]);
@@ -78,6 +103,8 @@ interface Hit {
 	view: Viewport;
 	detail: string;
 	text?: string;
+	/** The other node's text (text-overlap), taken at the moment of the hit. */
+	otherText?: string;
 }
 
 /** Whether a node draws anything (background, image, text or stroke) at its group alpha. */
@@ -131,8 +158,27 @@ interface FamilyStats {
 }
 
 /** One moment: the hits of every rule but center-occluded, its centre sample, and the crosshair stats. */
-function scan(ext: Pick<ExtTimeline, "ui" | "view">, t: number, o: { minTextPx: number; minTouchPx: number; mobile: boolean; memo: Memo; stats: FamilyStats }): { hits: Hit[]; centre: CentreSample } {
-	const { view, nodes } = uiAt(ext, t);
+interface ScanOptions {
+	minTextPx: number;
+	minTouchPx: number;
+	mobile: boolean;
+	memo: Memo;
+	stats: FamilyStats;
+	maxNodes: number;
+	maxTexts: number;
+	maxPairChecks: number;
+	maxHits: number;
+	cut: Set<LintCut>;
+}
+
+function scan(ext: Pick<ExtTimeline, "ui" | "view">, t: number, o: ScanOptions): { hits: Hit[]; centre: CentreSample } {
+	const at = uiAt(ext, t);
+	const view = at.view;
+	let nodes = at.nodes;
+	if (nodes.length > o.maxNodes) {
+		o.cut.add("nodes");
+		nodes = nodes.slice(0, o.maxNodes);
+	}
 	const hits: Hit[] = [];
 	const screen = view.w * view.h;
 	const short = Math.min(view.w, view.h);
@@ -205,20 +251,95 @@ function scan(ext: Pick<ExtTimeline, "ui" | "view">, t: number, o: { minTextPx: 
 		if (o.mobile && isButtonClass(n.cls) && Math.min(box[2], box[3]) < o.minTouchPx && Math.min(box[2], box[3]) > 0)
 			hits.push({ rule: "small-touch-target", node: n.i, box, view, text, detail: `${Math.round(box[2])} x ${Math.round(box[3])} px button (under ${o.minTouchPx} px)` });
 	}
-	// text-overlap: texts of different ScreenGuis
-	const texts = drawing.filter((n) => isTextClass(n.cls) && textOf(n));
-	for (let a = 0; a < texts.length; a++)
-		for (let b = a + 1; b < texts.length; b++) {
+	// text-overlap: texts of different ScreenGuis, the candidate pairs from a grid (no all-pairs scan)
+	let texts = drawing.filter((n) => isTextClass(n.cls) && textOf(n) && inks.has(n.i));
+	if (texts.length > o.maxTexts) {
+		o.cut.add("texts");
+		texts = texts.slice(0, o.maxTexts);
+	}
+	const textHits: Hit[] = [];
+	overlapPairs(
+		texts.map((n) => inks.get(n.i) as [number, number, number, number]),
+		texts.map((n) => n.screen),
+		Math.max(32, Math.min(view.w, view.h) / 16),
+		o,
+		(a, b) => {
 			const na = texts[a] as UiNodeAt;
 			const nb = texts[b] as UiNodeAt;
-			if (na.screen === nb.screen) continue;
-			const ia = inks.get(na.i);
-			const ib = inks.get(nb.i);
-			if (!ia || !ib) continue;
+			const ia = inks.get(na.i) as [number, number, number, number];
+			const ib = inks.get(nb.i) as [number, number, number, number];
 			const ov = overlap(ia, ib);
-			if (ov > 0.3 * Math.min(area(ia), area(ib))) hits.push({ rule: "text-overlap", node: na.i, other: nb.i, box: na.box, view, text: textOf(na), detail: `overlaps another ScreenGui's text by ${Math.round((ov / Math.min(area(ia), area(ib))) * 100)}%` });
-		}
+			if (ov > 0.3 * Math.min(area(ia), area(ib))) {
+				const otherText = textOf(nb);
+				textHits.push({ rule: "text-overlap", node: na.i, other: nb.i, box: na.box, view, text: textOf(na), ...(otherText ? { otherText } : {}), detail: `overlaps another ScreenGui's text by ${Math.round((ov / Math.min(area(ia), area(ib))) * 100)}%` });
+				if (hits.length + textHits.length >= o.maxHits) {
+					o.cut.add("hits");
+					return false;
+				}
+			}
+			return true;
+		},
+	);
+	hits.push(...textHits);
+	if (hits.length > o.maxHits) {
+		o.cut.add("hits");
+		hits.length = o.maxHits;
+	}
 	return { hits, centre: { view, r, inMenu, near } };
+}
+
+/**
+ * Calls `visit(a, b)` (a < b) once for each pair of boxes in different groups (ScreenGuis) that share a grid cell: the
+ * overlap test's candidates without comparing every pair. A box spanning more than 64 cells is paired with every box.
+ * Stops when `visit` answers false or after `maxPairChecks` candidates (cut "texts").
+ */
+function overlapPairs(boxes: [number, number, number, number][], groups: number[], cell: number, o: { maxPairChecks: number; cut: Set<LintCut> }, visit: (a: number, b: number) => boolean): void {
+	const grid = new Map<number, number[]>();
+	const cells: (number[] | null)[] = [];
+	const big: number[] = [];
+	for (let i = 0; i < boxes.length; i++) {
+		const b = boxes[i] as [number, number, number, number];
+		const x0 = Math.floor(b[0] / cell);
+		const y0 = Math.floor(b[1] / cell);
+		const x1 = Math.floor(b[2] / cell);
+		const y1 = Math.floor(b[3] / cell);
+		if (!Number.isFinite(x0 + y0 + x1 + y1) || (x1 - x0 + 1) * (y1 - y0 + 1) > 64) {
+			cells.push(null);
+			big.push(i);
+			continue;
+		}
+		const list: number[] = [];
+		// cell coordinates are small integers (screens are under 65k px); offset so negatives stay distinct
+		for (let x = x0; x <= x1; x++)
+			for (let y = y0; y <= y1; y++) {
+				const key = (x + 4096) * 16384 + (y + 4096);
+				list.push(key);
+				const at = grid.get(key);
+				if (at) at.push(i);
+				else grid.set(key, [i]);
+			}
+		cells.push(list);
+	}
+	let checks = 0;
+	const seen = new Int32Array(boxes.length).fill(-1);
+	const tryPair = (a: number, b: number): boolean => {
+		if (b <= a || seen[b] === a || groups[a] === groups[b]) return true;
+		seen[b] = a;
+		if (++checks > o.maxPairChecks) {
+			o.cut.add("texts");
+			return false;
+		}
+		return visit(a, b);
+	};
+	for (let a = 0; a < boxes.length; a++) {
+		const list = cells[a];
+		if (list === null || list === undefined) {
+			for (let b = a + 1; b < boxes.length; b++) if (!tryPair(a, b)) return;
+			continue;
+		}
+		for (const key of list) for (const b of grid.get(key) ?? []) if (!tryPair(a, b)) return;
+		for (const b of big) if (!tryPair(a, b)) return;
+	}
 }
 
 /**
@@ -328,49 +449,115 @@ function crosshairFamilies(stats: FamilyStats): Set<string> {
 /** The same problem on a ScreenGui the game re-created: the path without the ScreenGui's index, digits in text as #. */
 const sameKey = (i: LintIssue) => `${i.rule}|${i.path.replace(/^ScreenGui\[\d+\]/, "ScreenGui")}|${(i.text ?? "").replace(/\d+/g, "#")}|${i.other ? i.other.path.replace(/^ScreenGui\[\d+\]/, "ScreenGui") : ""}`;
 
-/** Lints a session's recorded UI; issues sorted by severity, then screen time. */
-export function lintUi(ext: Pick<ExtTimeline, "ui" | "view">, opts: LintOptions = {}): LintResult {
+/** Default caps (see LintOptions). */
+export const LINT_LIMITS = { maxUiNodes: 12_000, maxUiChanges: 100_000, maxMoments: 400, maxNodes: 3000, maxTexts: 1000, maxPairChecks: 100_000, maxHitsPerMoment: 300, maxOpen: 2000, budgetMs: 4000 } as const;
+
+/** A lint run's control: the driver sets `stop` when the time budget is spent; the steps then finish with what they have. */
+interface LintControl {
+	stop: boolean;
+}
+
+/**
+ * The lint as steps: it yields between moments (and while building issues) so a driver can hand the event loop back
+ * or stop it. The result is the same as one synchronous run until `ctl.stop` is set.
+ */
+function* lintSteps(ext: Pick<ExtTimeline, "ui" | "view">, opts: LintOptions, ctl: LintControl): Generator<void, LintResult> {
 	const device = opts.device ?? "unknown";
 	const mobile = MOBILE.has(device);
+	const cut = new Set<LintCut>();
 	// The crosshair, learned over the session: then its box is what must stay clear, and only while it is drawn.
 	const stats: FamilyStats = { near: new Map(), far: new Map(), centred: new Set() };
-	const o = { memo: newMemo(), stats, minMs: opts.minMs ?? 500, minTextPx: opts.minTextPx ?? 12, minTouchPx: opts.minTouchPx ?? 32, mobile };
+	const o = {
+		memo: newMemo(),
+		stats,
+		minMs: opts.minMs ?? 500,
+		minTextPx: opts.minTextPx ?? 12,
+		minTouchPx: opts.minTouchPx ?? 32,
+		mobile,
+		maxNodes: opts.maxNodes ?? LINT_LIMITS.maxNodes,
+		maxTexts: opts.maxTexts ?? LINT_LIMITS.maxTexts,
+		maxPairChecks: opts.maxPairChecks ?? LINT_LIMITS.maxPairChecks,
+		maxHits: opts.maxHitsPerMoment ?? LINT_LIMITS.maxHitsPerMoment,
+		cut,
+	};
+	const maxOpen = opts.maxOpen ?? LINT_LIMITS.maxOpen;
+	const viewportsOf = () => {
+		const out: LintResult["viewports"] = [];
+		for (const v of ext.view) {
+			if (out.length >= 50) break;
+			if (!out.some((x) => x.w === v[1] && x.h === v[2] && x.inset === v[3])) out.push({ w: v[1], h: v[2], inset: v[3] });
+		}
+		return out;
+	};
+	let uiChanges = 0;
+	for (const n of ext.ui) uiChanges += n.ch?.length ?? 0;
+	if (ext.ui.length > (opts.maxUiNodes ?? LINT_LIMITS.maxUiNodes) || uiChanges > (opts.maxUiChanges ?? LINT_LIMITS.maxUiChanges)) return { device, viewports: viewportsOf(), samples: 0, issues: [], truncated: ["size"] };
 	const changes = uiChangeTimes(ext.ui);
 	const end = Math.max(opts.duration ?? 0, changes.at(-1) ?? 0, ext.view.at(-1)?.[0] ?? 0);
 	// The UI only changes at these moments, so each one stands for the time until the next.
 	const times = new Set<number>([0, ...changes, ...ext.view.map((v) => v[0])]);
-	const sorted = [...times].filter((t) => t >= 0).sort((a, b) => a - b);
-	const open = new Map<string, { hit: Hit; spans: [number, number][]; best: { len: number; at: number; hit: Hit } }>();
-	const add = (hit: Hit, t: number, next: number) => {
-		{
-			const key = `${hit.rule}:${hit.node}:${hit.other ?? ""}`;
-			let entry = open.get(key);
-			if (!entry) {
-				entry = { hit, spans: [], best: { len: 0, at: t, hit } };
-				open.set(key, entry);
-			}
-			const last = entry.spans.at(-1);
-			if (last && last[1] >= t) last[1] = next;
-			else entry.spans.push([t, next]);
-			const span = entry.spans.at(-1) as [number, number];
-			if (span[1] - span[0] > entry.best.len) entry.best = { len: span[1] - span[0], at: Math.round((span[0] + span[1]) / 2), hit };
+	let sorted = [...times].filter((t) => t >= 0).sort((a, b) => a - b);
+	// Too many moments: an even sample, each standing for the time until the next sampled one.
+	const maxMoments = Math.max(2, opts.maxMoments ?? LINT_LIMITS.maxMoments);
+	if (sorted.length > maxMoments) {
+		cut.add("moments");
+		const all = sorted;
+		sorted = [];
+		for (let j = 0; j < maxMoments; j++) {
+			const t = all[Math.round((j * (all.length - 1)) / (maxMoments - 1))] as number;
+			if (sorted.at(-1) !== t) sorted.push(t);
 		}
+	}
+	const open = new Map<string, { hit: Hit; ms: number; spans: [number, number][]; best: { len: number; at: number; hit: Hit } }>();
+	const add = (hit: Hit, t: number, next: number) => {
+		const key = `${hit.rule}:${hit.node}:${hit.other ?? ""}`;
+		let entry = open.get(key);
+		if (!entry) {
+			if (open.size >= maxOpen) {
+				cut.add("issues");
+				return;
+			}
+			entry = { hit, ms: 0, spans: [], best: { len: 0, at: t, hit } };
+			open.set(key, entry);
+		}
+		entry.ms += next - t;
+		const last = entry.spans.at(-1);
+		let span: [number, number];
+		if (last && last[1] >= t) {
+			last[1] = next;
+			span = last;
+		} else {
+			span = [t, next];
+			// the screen time stays exact; only the list of spans stops growing
+			if (entry.spans.length < 200) entry.spans.push(span);
+		}
+		if (span[1] - span[0] > entry.best.len) entry.best = { len: span[1] - span[0], at: Math.round((span[0] + span[1]) / 2), hit };
 	};
 	// One pass over the moments; the centre rule waits for the crosshair, learned over the same pass.
 	const centres: { t: number; next: number; c: CentreSample }[] = [];
+	let linted = 0;
 	for (let k = 0; k < sorted.length; k++) {
+		if (ctl.stop) {
+			cut.add("time");
+			break;
+		}
 		const t = sorted[k] as number;
 		const next = sorted[k + 1] ?? Math.max(end, t);
 		if (next <= t) continue;
 		const { hits, centre } = scan(ext, t, o);
 		for (const hit of hits) add(hit, t, next);
 		centres.push({ t, next, c: centre });
+		linted++;
+		yield;
 	}
 	const crosshairs = crosshairFamilies(stats);
-	for (const { t, next, c } of centres) for (const hit of centreHits(c, crosshairs)) add(hit, t, next);
+	for (let k = 0; k < centres.length; k++) {
+		const { t, next, c } = centres[k] as (typeof centres)[number];
+		for (const hit of centreHits(c, crosshairs)) add(hit, t, next);
+		if (k % 50 === 49) yield;
+	}
 	const issues: LintIssue[] = [];
-	for (const { spans, best } of open.values()) {
-		const ms = spans.reduce((s, [a, b]) => s + (b - a), 0);
+	for (const { ms, spans, best } of open.values()) {
 		if (ms < o.minMs) continue;
 		const h = best.hit;
 		const issue: LintIssue = {
@@ -387,12 +574,10 @@ export function lintUi(ext: Pick<ExtTimeline, "ui" | "view">, opts: LintOptions 
 			detail: h.detail,
 		};
 		if (h.text) issue.text = h.text;
-		if (h.other !== undefined) {
-			const other = uiAt(ext, best.at).nodes.find((n) => n.i === h.other);
-			issue.other = { node: h.other, path: uiPath(ext.ui, h.other), ...(other && isTextClass(other.cls) ? { text: plainText(other.fields).trim().slice(0, 80) } : {}) };
-		}
+		if (h.other !== undefined) issue.other = { node: h.other, path: uiPath(ext.ui, h.other), ...(h.otherText ? { text: h.otherText } : {}) };
 		issues.push(issue);
 	}
+	yield;
 	// One issue per problem: the same node path and text on a re-created ScreenGui adds its time to the first.
 	const merged = new Map<string, LintIssue>();
 	for (const i of issues) {
@@ -408,7 +593,48 @@ export function lintUi(ext: Pick<ExtTimeline, "ui" | "view">, opts: LintOptions 
 	issues.push(...merged.values());
 	const rank = { high: 0, medium: 1, low: 2 } as const;
 	issues.sort((a, b) => rank[a.severity] - rank[b.severity] || b.ms - a.ms);
-	const viewports: LintResult["viewports"] = [];
-	for (const v of ext.view) if (!viewports.some((x) => x.w === v[1] && x.h === v[2] && x.inset === v[3])) viewports.push({ w: v[1], h: v[2], inset: v[3] });
-	return { device, viewports, samples: sorted.length, issues };
+	return { device, viewports: viewportsOf(), samples: linted, issues, ...(cut.size ? { truncated: [...cut] } : {}) };
+}
+
+/**
+ * Lints a session's recorded UI; issues sorted by severity, then screen time. Synchronous: for tests and small
+ * sessions. The server uses lintUiAsync, which hands the event loop back between slices.
+ */
+export function lintUi(ext: Pick<ExtTimeline, "ui" | "view">, opts: LintOptions = {}): LintResult {
+	const ctl: LintControl = { stop: false };
+	const steps = lintSteps(ext, opts, ctl);
+	const start = performance.now();
+	const budget = opts.budgetMs ?? LINT_LIMITS.budgetMs;
+	for (;;) {
+		const r = steps.next();
+		if (r.done) return r.value;
+		if (performance.now() - start > budget) ctl.stop = true;
+	}
+}
+
+/** A macrotask: lets timers and I/O run (a resolved promise would not). */
+const breathe = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/**
+ * lintUi off the event loop's critical path: it runs in slices of about `sliceMs` (default 15) and waits a macrotask
+ * between them, and stops after `budgetMs` of its own CPU time (truncated: time).
+ */
+export async function lintUiAsync(ext: Pick<ExtTimeline, "ui" | "view">, opts: LintOptions & { sliceMs?: number } = {}): Promise<LintResult> {
+	const ctl: LintControl = { stop: false };
+	const steps = lintSteps(ext, opts, ctl);
+	const budget = opts.budgetMs ?? LINT_LIMITS.budgetMs;
+	const sliceMs = opts.sliceMs ?? 15;
+	let used = 0;
+	let slice = performance.now();
+	for (;;) {
+		const r = steps.next();
+		if (r.done) return r.value;
+		const now = performance.now();
+		if (now - slice >= sliceMs) {
+			used += now - slice;
+			if (used > budget) ctl.stop = true;
+			await breathe();
+			slice = performance.now();
+		}
+	}
 }
