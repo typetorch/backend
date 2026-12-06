@@ -134,6 +134,24 @@ describe("alert webhook and migrate through the app", () => {
 			expect(text).not.toContain(ADMIN);
 		}
 	});
+	test("migrate: a source that resolves privately after the start is never requested", async () => {
+		let lookups = 0;
+		const asked: string[] = [];
+		const doFetch = (async (input: string | URL | Request) => {
+			asked.push(String(input));
+			return new Response("{}");
+		}) as unknown as typeof fetch;
+		const m = await harness({ TYPETORCH_MIGRATE_ALLOW_PRIVATE: "0" }, { fetch: doFetch, resolve: async () => [lookups++ === 0 ? "93.184.216.34" : "10.0.0.7"] });
+		try {
+			const r = await m.call("/v1/admin/migrate", { method: "POST", body: JSON.stringify({ action: "start", from: { kind: "backend", url: "https://old.example.test", token: ADMIN } }), headers: { ...JSON_TYPE, ...bearer(ADMIN) } });
+			expect(r.status).toBe(200);
+			await Bun.sleep(100);
+			expect(lookups).toBeGreaterThan(1);
+			expect(asked.filter((u) => u.includes("old.example.test"))).toEqual([]);
+		} finally {
+			await m.close();
+		}
+	});
 });
 
 describe("notify revs (S4)", () => {

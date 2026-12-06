@@ -34,12 +34,12 @@ export async function fakeResolve(host: string): Promise<string[]> {
 	return ["93.184.215.14"];
 }
 
-export async function harness(env: Record<string, string> = {}, options: { fetch?: typeof fetch; reportSleep?: (ms: number) => Promise<void>; diskUsage?: AppOptions["diskUsage"]; mapExport?: AppOptions["mapExport"]; queue?: AppOptions["queue"]; ssePingSeconds?: number } = {}): Promise<Harness> {
+export async function harness(env: Record<string, string> = {}, options: { fetch?: typeof fetch; reportSleep?: (ms: number) => Promise<void>; diskUsage?: AppOptions["diskUsage"]; mapExport?: AppOptions["mapExport"]; queue?: AppOptions["queue"]; ssePingSeconds?: number; resolve?: AppOptions["resolve"] } = {}): Promise<Harness> {
 	const dir = mkdtempSync(join(tmpdir(), "tt-backend-"));
 	let now = T0;
 	const logs: string[] = [];
 	const config = loadConfig([], { TYPETORCH_API_KEY: API, TYPETORCH_ADMIN_TOKEN: ADMIN, TYPETORCH_DATA_DIR: dir, PORT: "0", TYPETORCH_MEMORY_LIMIT: "256MB", TYPETORCH_EXPLORER: "off", TYPETORCH_CENTRAL_LOGIN: "off", ...env });
-	const app = await startApp(config, { clock: () => now, manualJobs: true, log: (l) => logs.push(l), resolve: fakeResolve, ...(options.fetch ? { fetch: options.fetch } : {}), ...(options.reportSleep ? { reportSleep: options.reportSleep } : {}), ...(options.diskUsage ? { diskUsage: options.diskUsage } : {}), ...(options.mapExport ? { mapExport: options.mapExport } : {}), ...(options.queue ? { queue: options.queue } : {}), ...(options.ssePingSeconds ? { ssePingSeconds: options.ssePingSeconds } : {}) });
+	const app = await startApp(config, { clock: () => now, manualJobs: true, log: (l) => logs.push(l), resolve: options.resolve ?? fakeResolve, ...(options.fetch ? { fetch: options.fetch } : {}), ...(options.reportSleep ? { reportSleep: options.reportSleep } : {}), ...(options.diskUsage ? { diskUsage: options.diskUsage } : {}), ...(options.mapExport ? { mapExport: options.mapExport } : {}), ...(options.queue ? { queue: options.queue } : {}), ...(options.ssePingSeconds ? { ssePingSeconds: options.ssePingSeconds } : {}) });
 	return {
 		app,
 		base: `http://127.0.0.1:${app.port}`,

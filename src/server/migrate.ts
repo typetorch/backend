@@ -757,6 +757,12 @@ export class Migration {
 		this.log("migrate: paused");
 	}
 
+	/** checkUrl on every request, not only at the start: a job resumed or restarted later, or a name that resolves elsewhere by then. */
+	private readonly fetcher = (async (url: string, init?: RequestInit) => {
+		await this.o.checkUrl?.(url);
+		return (this.o.fetch ?? fetch)(url, init);
+	}) as typeof fetch;
+
 	private async resume(): Promise<void> {
 		if (this.data?.state === "needs_decision") throw new MigrateError("a page waits for a decision: resolve it (resend or skip)", 409);
 		if (!this.data || !(this.data.state === "paused" || this.data.state === "failed")) throw new MigrateError(`nothing to resume (the migration is ${this.data?.state ?? "idle"})`, 409);
@@ -805,7 +811,7 @@ export class Migration {
 		const d = this.data!;
 		this.source = undefined;
 		this.flow = undefined;
-		if (d.source.kind === "backend") this.source = new BackendSource({ url: d.source.url, token: this.token!, ...(this.o.fetch ? { fetch: this.o.fetch } : {}), sleep: this.sleep, ...(this.o.tries ? { tries: this.o.tries } : {}) });
+		if (d.source.kind === "backend") this.source = new BackendSource({ url: d.source.url, token: this.token!, fetch: this.fetcher, sleep: this.sleep, ...(this.o.tries ? { tries: this.o.tries } : {}) });
 		else if (d.source.kind === "basin") this.flow = new FromBasinFlow(this.host(), { accountId: d.source.accountId, bucket: d.source.bucket, namespace: d.source.namespace, token: this.token! });
 		else if (d.target) this.flow = new ToBasinFlow(this.host(), { events: d.target.events, recordings: d.target.recordings });
 		this.loop = this.run(id).finally(() => {
@@ -1232,7 +1238,7 @@ export class Migration {
 			},
 			target: this.target,
 			dir: join(this.o.dataDir, "migrate"),
-			fetch: this.o.fetch ?? fetch,
+			fetch: this.fetcher,
 			knobs: {
 				endpoint: k.endpoint ?? BASIN_SQL_API,
 				pageRows: Math.max(1, Math.min(10_000, k.pageRows ?? 10_000)),
