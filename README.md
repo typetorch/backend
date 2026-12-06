@@ -2103,8 +2103,24 @@ phones for days and only a person watching a recording noticed.
   ```
 
 Every route takes `days` (how far back to find the session, default 30) or `from` / `to`; a session without tt-ext-1
-rows answers 409 (no UI to draw). The last 8 replays and 300 decoded images are kept in memory for a minute / until
-pushed out, so stepping through one session decodes it once.
+rows answers 409 (no UI to draw). The last 8 replays (for a minute) and up to 64 MB of decoded images (least recently
+used out first) are kept in memory, so stepping through one session decodes it once.
+
+**Limits.** A recording is untrusted input (any client or a fleet key can write one), so the work behind these routes is
+bounded (`src/server/work-gate.ts`, security audit 2026-12-06):
+
+- Each caller (a key's id, a Roblox user, the admin token, else the address) has 60 work tokens a minute: a frame or a
+  tree costs 1, a lint or summary 2, a sheet 3, `ui-lint` over sessions and `last-screens` 5, a diff or build report
+  10; an MCP request pays for all its tool calls up front (a batch of 20 costs 20). Two renders / lints run at once
+  server-wide, 8 more wait up to 20 s; past that, 429 with `retry-after`.
+- Frames: at most 4096 px a side and 2.5 M px whatever the recorded viewport says; a frame stops drawing after about
+  20 full overdraws (the caption says `cut`). A contact sheet fits its frames into 8 M px.
+- The UI lint samples 400 moments evenly, looks at 3000 nodes and 1000 texts per moment, and stops after 4 s of CPU,
+  in slices of about 15 ms with the event loop free between them; a session over 12k UI nodes or 100k changes is not
+  linted. A result cut by any of these says so in `truncated` (its issues are a lower bound); the uiRegression alert
+  doesn't fire from a diff whose base build's lint was cut.
+- MCP: bodies up to 256 KB, batches of 1-20 messages run two at a time in order; every tool call is in the audit log
+  as `mcp.tool` (tool, outcome, ms, key id; never its arguments).
 
 ## Cloudflare Basin setup
 
