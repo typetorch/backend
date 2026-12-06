@@ -1,7 +1,7 @@
 /**
  * The audit log: who did what on the admin side. One row per state-changing admin action (settings, the owner list,
  * viewers, trusted browsers, alert acks, erasure, the identity backfill, backups, remote debug, the CLI's release starts
- * and marks), every sign-in (success and failure, with the method and the address), sign-out and lockout, in the
+ * and marks, the game servers' run_luau decisions as `fleet.run_luau` (fleet/audit.ts)), every sign-in (success and failure, with the method and the address), sign-out and lockout, in the
  * backend's SQLite file (`audit_log`). app.ts records it in one place: the request handler writes an entry after the
  * route answered, from what the route's gate saw (the principal) plus what the handler noted (the action's name and
  * details); a write the handler didn't name is still recorded under its method and route.
@@ -61,6 +61,8 @@ export interface AuditInput {
 	outcome: AuditOutcome;
 	status?: number;
 	details?: Record<string, unknown>;
+	/** The longest string kept in the details (default 200; the fleet audit keeps its 500-character fields whole). */
+	textMax?: number;
 }
 
 export interface AuditEntry {
@@ -107,15 +109,15 @@ const REDACTED = "[redacted]";
 
 /**
  * A copy of `value` safe for the audit log: secret-looking keys and every string that holds a known secret become
- * "[redacted]"; strings are cut to 200 characters (control characters dropped), lists to 50 items, depth to 4.
+ * "[redacted]"; strings are cut to `textMax` characters (200; control characters dropped), lists to 50 items, depth to 4.
  */
-export function redact(value: unknown, secrets: readonly (string | undefined)[], depth = 0): unknown {
+export function redact(value: unknown, secrets: readonly (string | undefined)[], depth = 0, textMax = 200): unknown {
 	const known = secrets.filter((s): s is string => typeof s === "string" && s.length >= 8);
 	const walk = (v: unknown, d: number): unknown => {
 		if (v === null || typeof v === "number" || typeof v === "boolean") return v;
 		if (typeof v === "string") {
 			if (known.some((s) => v.includes(s))) return REDACTED;
-			return v.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200);
+			return v.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, textMax);
 		}
 		if (d >= 4) return "[...]";
 		if (Array.isArray(v)) {
@@ -257,7 +259,7 @@ export class AuditLog {
 	private async insert(at: number, input: AuditInput): Promise<void> {
 		let details: string | null = null;
 		if (input.details && Object.keys(input.details).length) {
-			details = JSON.stringify(redact(input.details, this.options.secrets()));
+			details = JSON.stringify(redact(input.details, this.options.secrets(), 0, input.textMax));
 			if (details.length > AUDIT_DETAILS_MAX) details = JSON.stringify({ truncated: true, keys: Object.keys(input.details).slice(0, 20) });
 		}
 		const secrets = this.options.secrets();

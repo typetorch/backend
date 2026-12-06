@@ -448,7 +448,7 @@ Revoked and expired keys answer 401 like unknown ones; `last_used_at` is written
 
 | Scope | Routes |
 |---|---|
-| `ingest:write` | `POST /v1/ingest`, `/v1/errors`, `/v1/identity`, `/v1/fleet/heartbeat\|report\|alert\|closing\|deploy\|mark\|bundle\|results`, `GET /v1/fleet/commands`, `POST /v1/notify/intents\|opened\|played` |
+| `ingest:write` | `POST /v1/ingest`, `/v1/errors`, `/v1/identity`, `/v1/fleet/heartbeat\|report\|alert\|closing\|deploy\|mark\|bundle\|results\|audit`, `GET /v1/fleet/commands`, `POST /v1/notify/intents\|opened\|played` |
 | `identity:resolve` | `GET /v1/identity/resolve` |
 | `players:read` | `GET /v1/players/by-uid/<uid>/events`, `/summary` |
 | `analytics:query` | `POST /v1/query/<name>`, `GET /v1/queries` |
@@ -770,6 +770,7 @@ scope, and a key outside its role's scopes gets `403 { error: "forbidden", need 
 | `POST /v1/errors` | game | error logs (see [Error logs](#error-logs)) |
 | `POST /v1/identity` | game | pid <-> UserId rows from Basin games |
 | `POST /v1/fleet/heartbeat`, `report`, `alert`, `closing`, `bundle`, `deploy`, `mark` | game | the kernel's fleet posts (`bundle`: a [debug bundle](#debug-bundles-and-offline-history)) and the CLI's release start, chart marks (`mark`: `j = "cli"` only) and alerts |
+| `POST /v1/fleet/audit` | game | a game server's `run_luau` decision into the [audit log](#audit-log) as `fleet.run_luau` (below) |
 | `POST /v1/notify/intents`, `opened`, `played` | game | [experience notifications](#experience-notifications): intents (want / drop / presence / prefs), a verified open (`first` / `repeat` / `unknown`), the session length after it |
 | `GET /v1/fleet/commands`, `POST /v1/fleet/results` | game | [remote debug](#remote-debug): a watched server's long-poll for read-only commands, and its answers |
 | `POST /v1/fleet/streams` | game | [streams](#game-defined-debug-streams-and-the-live-map): a watched server's samples (positions, the game's streams), in memory only |
@@ -957,6 +958,18 @@ experiment, the change and the CLI command; a refused body as `failed`), named A
 the id, name and role, never the secret), per-player support reads (`players.read`: the key, the route template, the
 status and a pid count, never the UserId), the opt-in list's CSV export (`notify.users.export`, counts only), and any other write by a
 signed-in caller under `<METHOD> <route>` (a write the web role tried is recorded as `refused`).
+
+**Game servers' `run_luau` decisions** (`fleet.run_luau`): the framework's remote Luau runner posts one record per
+decision to `POST /v1/fleet/audit` with the game key: `{ v: 1, kind: "run_luau", at (unix s), user, name, place, job,
+branch, artifact, session?, request, conversation?, description (<= 500), sha256 (64 hex), outcome: "ok" | "error" |
+"denied" | "timeout", error? (<= 500), ms? }` -> `200 { ok: true }`. Never the code, only its SHA-256. Strict: unknown
+fields, wrong types, non-finite numbers and strings over their caps (name, job, branch 64; artifact, session, request,
+conversation 128) are `400`, a body over 8 KB (sent or inflated: plain or `Content-Encoding: gzip`) `413`; 120 records a minute per key (taken before the body is read), then 60
+per JobId (Studio's empty JobId: per address) = `429`. A refused record writes nothing. The entry's actor is the key
+(`api key` or `key <name> (<id>)`), never the claimed user; the record's fields are its details (500-character fields
+kept whole); its outcome is `ok`, `refused` (denied) or `failed` (error, timeout), the record's own in `details.outcome`.
+Filter with `GET /v1/admin/audit?action=fleet.run_luau` or the Audit log page's action filter. These rows share the
+retention and the row cap below with the rest.
 
 Each entry has the time, the actor (`admin token`, `roblox user <id> (<name>)`, `typetorch.dev user <id> (<name>)`,
 `api key` (the game key), `key <name> (<id>)` (a named API key), `anonymous`, `server (scheduled)`), the role, how (`bearer` = the CLI, `cookie` = the explorer), the client

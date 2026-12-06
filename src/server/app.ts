@@ -8,6 +8,7 @@
  *   POST /v1/errors                 { j, errors: [{ fp, template, stack?, count, firstAt, lastAt, branch, build, realm, pids }] }
  *   POST /v1/identity               { identities: [{ pid, uid, t }] } (Basin games, via the fleet API's url)
  *   POST /v1/fleet/heartbeat | report | alert | closing | deploy | bundle   (fleet/http.ts; bundle: kernel 0.5.3 debug bundles)
+ *   POST /v1/fleet/audit            a run_luau decision (fleet/audit.ts) -> the audit log as `fleet.run_luau`; 8 KB, 60/min per JobId
  *   POST /v1/notify/intents | opened | played   experience notifications (plans/29, src/notify/routes.ts)
  *
  *   admin routes (admin token as Bearer, or the explorer's session cookie); the `web` role gets the game-data reads (GET,
@@ -119,6 +120,7 @@ import { DataFolderLocked } from "../duckdb/lock.ts";
 import { openSqlite } from "../fleet/db.ts";
 import { IdentityStore, parseIdentities, parseUid, PID_PATTERN } from "../fleet/identity.ts";
 import { GeoLocator } from "../fleet/geo.ts";
+import { FLEET_AUDIT_ACTION, FLEET_AUDIT_BODY_MAX, FLEET_AUDIT_PER_JOB_MINUTE, FLEET_AUDIT_PER_KEY_MINUTE, FleetAuditInputError, auditOutcomeOf, fleetAuditDetails, parseFleetAudit } from "../fleet/audit.ts";
 import { FLEET_LIMITS, handleFleet, NewJobLimiter } from "../fleet/http.ts";
 import { createNotifier, type Notifier } from "../fleet/notify.ts";
 import { FleetService, type Alert } from "../fleet/service.ts";
@@ -813,6 +815,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	const fleetLimiters = Object.fromEntries(Object.entries(FLEET_LIMITS).map(([k, n]) => [k, new RateLimiter(n, clock)])) as Record<keyof typeof FLEET_LIMITS, RateLimiter>;
 	const newFleetJobs = new NewJobLimiter(() => runtime.get("fleetNewJobsPerMinute"), clock);
 	const testAlertLimiter = new RateLimiter(TEST_ALERTS_PER_MINUTE, clock);
+	const fleetAuditLimiters = { key: new RateLimiter(FLEET_AUDIT_PER_KEY_MINUTE, clock), job: new RateLimiter(FLEET_AUDIT_PER_JOB_MINUTE, clock) };
 	const profileLimiter = new RateLimiter(PROFILE_PER_MINUTE, clock);
 	const resolveLimiter = new RateLimiter(RESOLVE_PER_MINUTE, clock);
 	// Roblox names and avatars for the player detail: fixed Roblox hosts, cached in memory, capped (server/roblox-profiles.ts).
@@ -1194,6 +1197,42 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			allOccurrences: recent(kinds),
 			matches: matched.slice(0, 50).map((k) => ({ fp: k.fp, template: k.template, realm: k.realm, lastAt: new Date(k.lastAt).toISOString(), occurrences: k.recent })),
 		});
+	}
+
+	/**
+	 * POST /v1/fleet/audit (API key): one run_luau decision from a game server (fleet/audit.ts), written to the audit log
+	 * as `fleet.run_luau` before the answer. The actor is the game key (never the claimed user: anyone holding the key
+	 * could send any UserId), the record's fields go in the details. Limits: per key first (before the body is read),
+	 * then per JobId (Studio's empty JobId: per address). Refused records (400, 413, 429) write nothing.
+	 */
+	async function postFleetAudit(req: Request, ip: string): Promise<Response> {
+		if (!auth.hasGameKey(req)) return badGameKey(req, ip, "fleet audit");
+		const named = auth.key(req);
+		const keyId = named ? `key:${named.id}` : "env";
+		if (!fleetAuditLimiters.key.take(keyId)) return tooMany(fleetAuditLimiters.key.retryAfter(keyId));
+		// Plain or gzip like the other game posts; 8 KB sent and 8 KB inflated.
+		const read = await readJsonBody(req, FLEET_AUDIT_BODY_MAX, FLEET_AUDIT_BODY_MAX);
+		if (read instanceof Response) return read;
+		let record;
+		try {
+			record = parseFleetAudit(read.value);
+		} catch (error) {
+			if (error instanceof FleetAuditInputError) return json(400, { error: error.message });
+			throw error;
+		}
+		const jobKey = record.job || `ip:${ip}`;
+		if (!fleetAuditLimiters.job.take(jobKey)) return tooMany(fleetAuditLimiters.job.retryAfter(jobKey));
+		await audit.record({
+			actor: named ? actorOfUser({ kind: "key", id: named.id, name: named.name, role: named.role }) : { kind: "api-key", label: "api key" },
+			role: "game",
+			via: "bearer",
+			ip,
+			action: FLEET_AUDIT_ACTION,
+			outcome: auditOutcomeOf(record.outcome),
+			details: fleetAuditDetails(record),
+			textMax: 500,
+		});
+		return json(200, { ok: true });
 	}
 
 	/** POST /v1/identity (API key): identity rows from Basin games (the framework posts them to the fleet API). */
@@ -3904,6 +3943,7 @@ ${goesTo}
 		if (path === "/v1/errors" && method === "POST") return postErrors(req, ip);
 		if (path === "/v1/identity" && method === "POST") return postIdentity(req, ip);
 		if (path === "/v1/notify/intents" || path === "/v1/notify/opened" || path === "/v1/notify/played") return notifyGame(req, path, ip);
+		if (path === "/v1/fleet/audit") return method === "POST" ? postFleetAudit(req, ip) : json(405, { error: "POST only" });
 		if (path.startsWith("/v1/fleet/") && isLiveDebugPath(path)) {
 			if (!fleet || !liveDebug) return json(404, { error: "the fleet part is off on this server" });
 			return handleLiveDebug(req, url, path, {
