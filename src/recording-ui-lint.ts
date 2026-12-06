@@ -15,7 +15,7 @@
  * Geometry comes from the recorded AbsolutePosition / AbsoluteSize; text ink is estimated (src/render/ui-frame.ts).
  */
 import type { ExtTimeline } from "./recording-ext.ts";
-import { isButtonClass, isImageClass, isTextClass, plainText, uiAt, uiChangeTimes, uiPath, visibleBox, type UiNodeAt, type Viewport } from "./recording-ui.ts";
+import { isButtonClass, isImageClass, isTextClass, plainText, uiAt, uiChangeTimes, uiClassName, uiPath, visibleBox, type UiNodeAt, type Viewport } from "./recording-ui.ts";
 import { layoutText } from "./render/ui-frame.ts";
 
 export type LintRule = "center-occluded" | "offscreen" | "small-text" | "small-touch-target" | "text-overlap" | "text-overflow";
@@ -565,7 +565,7 @@ function* lintSteps(ext: Pick<ExtTimeline, "ui" | "view">, opts: LintOptions, ct
 			severity: LINT_RULES[h.rule].severity,
 			node: h.node,
 			path: uiPath(ext.ui, h.node),
-			cls: uiPath(ext.ui, h.node).split("/").at(-1)?.replace(/\[\d+\]$/, "") ?? "",
+			cls: uiClassName(ext.ui.find((n) => n.i === h.node)?.cls ?? -1),
 			ms: Math.round(ms),
 			spans: spans.slice(0, 20).map(([a, b]) => [Math.round(a), Math.round(b)]),
 			at: best.at,

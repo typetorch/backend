@@ -133,9 +133,9 @@ See [Runtime settings](#runtime-settings-the-settings-page).
 | `TYPETORCH_ROBLOX_BROKER_CLIENT_ID` | no | Not needed: the backend reads TypeTorch's Roblox OAuth client id (the audience of the Roblox ID token the broker passes on) from `<issuer>/.well-known/typetorch-login`. Set, this and `TYPETORCH_ROBLOX_BROKER_DISCOVERY` are **pins**: they are used, and a published value that differs refuses every typetorch.dev login (logged once). |
 | `TYPETORCH_ROBLOX_BROKER_DISCOVERY` | no | Not needed: Roblox's discovery document is always pinned, by default to Roblox's own (`https://apis.roblox.com/oauth/.well-known/openid-configuration`), so the broker can never choose whose keys sign the Roblox ID token; a broker publishing another URL refuses every typetorch.dev login (logged once). Set it only to trust another discovery URL (a fake Roblox). A local (loopback) issuer may publish its own without a pin. |
 | `ROBLOX_WEBHOOK_SECRET` | no | The secret on Roblox's "Right to erasure" webhook. |
-| `OPENCLOUD_API_KEY` | no | An Open Cloud key with `universe-datastores.objects:read` (and `:list` for backfill, `:delete` with `TYPETORCH_ERASURE_DELETE_LINK=1`) for erasure and the identity backfill.; with `universe-messaging-service:publish` on the game's universe (and `TYPETORCH_UNIVERSE_ID`) it also sends remote debug's [instant wake](#instant-wake); with `universe:read` (and `TYPETORCH_UNIVERSE_ID`) the explorer shows Roblox's [server logs](#roblox-server-logs) per JobId; with `universe.analytics:read` (and `TYPETORCH_UNIVERSE_ID`) the Roblox page shows Roblox's own [play-through rate and impressions](#roblox-acquisition-numbers); with `universe.place.luau-execution-session:read` and `:write` the Maps page exports maps from the place, and with `asset:read` it says when an export is out of date; with `universe-datastores.objects:read` the Live events page checks what servers have; with `universe.user-restriction:read` (and `TYPETORCH_UNIVERSE_ID`) the player pages show the player's Roblox bans (current and history). One table per feature: [Open Cloud key scopes](https://www.typetorch.dev/guides/backend-operations#open-cloud-key-scopes) |
+| `OPENCLOUD_API_KEY` | no | An Open Cloud key with `universe-datastores.objects:read` (and `:list` for backfill, `:delete` with `TYPETORCH_ERASURE_DELETE_LINK=1`) for erasure and the identity backfill.; with `universe-messaging-service:publish` on the game's universe (and `TYPETORCH_UNIVERSE_ID`) it also sends remote debug's [instant wake](#instant-wake); with `universe:read` (and `TYPETORCH_UNIVERSE_ID`) the explorer shows Roblox's [server logs](#roblox-server-logs) per JobId; with `universe.analytics:read` (and `TYPETORCH_UNIVERSE_ID`) the Roblox page shows Roblox's own [play-through rate and impressions](#roblox-acquisition-numbers); with `universe.place.luau-execution-session:read` and `:write` the Maps page exports maps from the place, and with `asset:read` it says when an export is out of date; with `universe-datastores.objects:read` the Live events page checks what servers have; with `universe.user-restriction:read` (and `TYPETORCH_UNIVERSE_ID`) the player pages show the player's Roblox bans (current and history), and with `universe.user-restriction:write` admins can ban and unban there. One table per feature: [Open Cloud key scopes](https://www.typetorch.dev/guides/backend-operations#open-cloud-key-scopes) |
 | `TYPETORCH_UNIVERSE_ID` | no | The game's universe id (erasure ignores other games' requests; the instant wake publishes to it). |
-| `TYPETORCH_ALERT_WEBHOOK_URL` | no | A Discord, Slack or JSON webhook for critical alerts (https; the server won't start with another scheme). Also settable on the Settings page. |
+| `TYPETORCH_ALERT_WEBHOOK_URL` | no | A Discord, Slack or JSON webhook for critical alerts (https to a public host; the server won't start with another scheme, a private / loopback / link-local address or a local name). Also settable on the Settings page. Each send resolves the name and refuses private addresses, checks every redirect again (at most 3), and stops after 5 s. |
 
 <details><summary>Advanced (defaults suit a 1 GB machine)</summary>
 
@@ -158,6 +158,7 @@ See [Runtime settings](#runtime-settings-the-settings-page).
 | `TYPETORCH_QUEUE_BUCKET`, `TYPETORCH_QUEUE_ENDPOINT`, `TYPETORCH_QUEUE_ACCESS_KEY_ID`, `TYPETORCH_QUEUE_SECRET_ACCESS_KEY`, `TYPETORCH_QUEUE_PREFIX`, `TYPETORCH_QUEUE_REGION` | none, `incoming/`, none | The queue bucket (S3 API, e.g. R2: endpoint `https://<account id>.r2.cloudflarestorage.com`) for `main` and `ingest` (the first four required there); ignored with a warning when the role is `all`. The secret is never printed. `REGION` only for an S3 bucket outside `us-east-1` (R2: leave it). |
 | `TYPETORCH_MAIN_URL`, `TYPETORCH_INGEST_ROTATE_SECONDS` | none, `5` | Ingest nodes: the main server's address (the erased pids come from it) and the seconds between the Parquet files they upload (also at 64 MB). |
 | `TYPETORCH_MIGRATE_ROWS_PER_SECOND` | `20000` | The [migration job](#move-to-another-server)'s default rows per second (a `start` may name its own). |
+| `TYPETORCH_MIGRATE_ALLOW_PRIVATE` | off in production (`NODE_ENV=production`), on otherwise | `1` lets a migration `start` name a loopback, private or link-local address (an old server on the same private network). Off, such a URL is a 400. |
 | `CLOUDFLARE_ACCOUNT_ID`, `BASIN_BUCKET`, `BASIN_SQL_TOKEN`, `BASIN_NAMESPACE` | unset, `typetorch` | Optional Basin SQL read settings (the `TT_BASIN_*` names work too): with them a [move to Basin](#move-analytics-to-basin-and-back) compares each day's row count in Basin. Never logged or returned. |
 | `TYPETORCH_NEW_JOBS_PER_MINUTE` | `2000` | Never-seen JobIds per minute the fleet API lets in, and (counted on their own) the error logs. |
 | `TYPETORCH_SQLITE` | `<data dir>/fleet.sqlite` | The SQLite file (fleet, identities, error logs). |
@@ -467,6 +468,7 @@ clients.
 | `maps:manage` | map and animation exports, map overrides |
 | `queries:write` | saved queries: create, edit, delete |
 | `fleet:debug` | remote debug: watch, commands, streams, the live map, the debug audit |
+| `players:ban` | ban and unban players: `POST /v1/players/:pid/ban\|unban` |
 | `data:manage` | erasure, the identity backfill, exports (an API key as a Bearer only), backups, the migration, `/v1/admin/stats`, the retention runtime settings |
 | `access:manage` | API keys, roles, users, every mobile app token, `GET /v1/access`, the sign-in runtime settings (`tokenLogin`, `adminAllowIps`) and the key settings (`keys.ratePerMinute`, `players.supportEvents`) |
 
@@ -865,6 +867,7 @@ scope, and a key outside its role's scopes gets `403 { error: "forbidden", need 
 | `POST /v1/errors` | game | error logs (see [Error logs](#error-logs)) |
 | `POST /v1/identity` | game | pid <-> UserId rows from Basin games |
 | `POST /v1/fleet/heartbeat`, `report`, `alert`, `closing`, `bundle`, `deploy`, `mark` | game | the kernel's fleet posts (`bundle`: a [debug bundle](#debug-bundles-and-offline-history)) and the CLI's release start, chart marks (`mark`: `j = "cli"` only) and alerts |
+| `POST /v1/fleet/audit` | game | a game server's `run_luau` decision into the [audit log](#audit-log) as `fleet.run_luau` (below) |
 | `POST /v1/notify/intents`, `opened`, `played` | game | [experience notifications](#experience-notifications): intents (want / drop / presence / prefs), a verified open (`first` / `repeat` / `unknown`), the session length after it |
 | `GET /v1/fleet/commands`, `POST /v1/fleet/results` | game | [remote debug](#remote-debug): a watched server's long-poll for read-only commands, and its answers |
 | `POST /v1/fleet/streams` | game | [streams](#game-defined-debug-streams-and-the-live-map): a watched server's samples (positions, the game's streams), in memory only |
@@ -878,6 +881,8 @@ scope, and a key outside its role's scopes gets `403 { error: "forbidden", need 
 | `POST /v1/live-events`, `POST /v1/live-events/<id>/cancel` | admin | schedule or cancel a live event (audited); the answer carries the new signing commands |
 | `GET /v1/live-events/<id>/lift` | admin, web | an event's lift report (`weeks` 1-8, `afterDays` 0-7) |
 | `GET /v1/players/<pid>/bans[?fresh=1]` | admin, web | `{ pid, linked, configured, owner, uid, current, history, more, readAt }`: the player's Roblox bans from Open Cloud user restrictions (the current experience-wide ban; every ban and unban, per place too, newest 100), cached a minute. Owners also get `privateReason` and `by` (a moderator's UserId or a game server script); viewers don't. `configured: false` until `OPENCLOUD_API_KEY` has `universe.user-restriction:read` |
+| `POST /v1/players/<pid>/ban` | admin | `{ durationSeconds, displayReason, privateReason?, excludeAltAccounts?, uid? }`: ban the player from the whole experience (needs the scope `universe.user-restriction:write`; without it `502` says so). `durationSeconds: null` = permanent; `displayReason` (at most 400 characters) is shown to the player, `privateReason` (at most 1000) isn't; alt accounts are banned too unless `excludeAltAccounts: true`; `uid` refuses the call (`409`) when the pid belongs to another UserId. Answers `{ ok, pid, uid, current }`. Audited (`player.ban`) without the reasons. Never retried: `502 { unknown: true }` means Roblox didn't confirm it, so read the bans first. At most two changes a minute per player, 10 per address, 30 in all |
+| `POST /v1/players/<pid>/unban` | admin | `{ uid? }`: end the experience-wide ban (bans on one place stay); the same rules, audited as `player.unban` |
 | `POST /v1/identity/backfill` | admin | the identity backfill from the DataStore |
 | `GET /v1/roblox/servers/<job>/logs` | admin, web | Roblox's [server logs](#roblox-server-logs) for one JobId (Open Cloud) |
 | `GET /v1/roblox/demographics?from&to&dev&players` | admin, web | Creator Hub's Demographics from Roblox: daily active users per age group, gender, locale, country, platform and OS over the range's full UTC days; device / players as Roblox's Platform / IsNewUser (matched on the values Roblox reports; `applied`, `notApplied` say what happened) |
@@ -929,9 +934,10 @@ scope, and a key outside its role's scopes gets `403 { error: "forbidden", need 
 | `GET /v1/admin/migrate`, `POST /v1/admin/migrate` | admin | the [migration job](#the-migration-job-the-new-server): its status and per-day report; `start` (from a server, from Basin, to Basin) / `pause` / `resume` / `cancel` / `resolve` (audited as `migrate.<action>`, never with a token) |
 | `GET` / `PUT /v1/notify/config`, `GET /v1/notify/status`, `PUT /v1/notify/keys`, `POST /v1/notify/test`, `POST /v1/notify/send` | admin | [experience notifications](#experience-notifications): the pushed config, the queue and switches (never a key), the signing keys, a test send (bypasses the caps), a one-off send |
 | `GET /v1/notify/user?uid=\|pid=\|name=` | admin | one player's notifications: consent (prompt checks / shown / closed, inferred state and when, mute), every send with its open and play, the intents |
+| `POST /v1/notify/user/reset-rev { uid }` | owners | sets one player's stored intent and prefs revs to 0, so the game's next items win again (a rev more than an hour ahead is refused at the door and treated as 0 when stored); answers the counts, audited as `notify.user.reset-rev` (counts only) |
 | `GET /v1/notify/recent?limit=&kind=` | admin | the newest sends of everyone (1..500, default 100), with the cached name, the player's opt-in state and the send's params |
 | `GET /v1/notify/users?state=&q=&limit=&cursor=&format=csv` | admin | the opt-in list: `state` subscribed (default) \| not_subscribed \| unknown \| muted, one keyset page (1..200, default 50, `next` cursor) and the counts of every state (+ subscribed this week, cached 15 s); `q` a UserId or a cached name; `format=csv` the whole state, at most 10 000 rows (`x-truncated: 1` past that), 6 a minute, audited as `notify.users.export` (counts only) |
-| `POST /v1/erasure` | Roblox signature, or admin | Right to Erasure |
+| `POST /v1/erasure` | Roblox signature, or admin | Right to Erasure: the player's pids and rows, and by UserId (even when no pid is known) the notification rows, the cached Roblox profile and the debug bundles that name the UserId (in the background) |
 | `GET /v1/auth/check` | open (rate limited) | `{ ok, role: "game" \| "admin" \| "web", via, user?, service, version, parts: { analytics, fleet }, dashboard? }`; a lookup key gets `{ ok, role: "lookup", via, routes }`; `401 { login: { token, roblox, typetorch?, dashboard? } }` without valid credentials (`dashboard`: the typetorch.dev issuer's origin, only while that login is on) |
 | `POST /v1/auth/login`, `POST /v1/auth/logout` | open / session | explorer session |
 | `GET /v1/auth/roblox/start`, `/callback` | open (rate limited) | Sign in with Roblox |
@@ -1053,6 +1059,18 @@ experiment, the change and the CLI command; a refused body as `failed`), named A
 the id, name and role, never the secret), per-player support reads (`players.read`: the key, the route template, the
 status and a pid count, never the UserId), the opt-in list's CSV export (`notify.users.export`, counts only), and any other write by a
 signed-in caller under `<METHOD> <route>` (a write a read-only caller tried is recorded as `refused`).
+
+**Game servers' `run_luau` decisions** (`fleet.run_luau`): the framework's remote Luau runner posts one record per
+decision to `POST /v1/fleet/audit` with the game key: `{ v: 1, kind: "run_luau", at (unix s), user, name, place, job,
+branch, artifact, session?, request, conversation?, description (<= 500), sha256 (64 hex), outcome: "ok" | "error" |
+"denied" | "timeout", error? (<= 500), ms? }` -> `200 { ok: true }`. Never the code, only its SHA-256. Strict: unknown
+fields, wrong types, non-finite numbers and strings over their caps (name, job, branch 64; artifact, session, request,
+conversation 128) are `400`, a body over 8 KB (sent or inflated: plain or `Content-Encoding: gzip`) `413`; 120 records a minute per key (taken before the body is read), then 60
+per JobId (Studio's empty JobId: per address) = `429`. A refused record writes nothing. The entry's actor is the key
+(`key <name> (<id>)`), never the claimed user; the record's fields are its details (500-character fields
+kept whole); its outcome is `ok`, `refused` (denied) or `failed` (error, timeout), the record's own in `details.outcome`.
+Filter with `GET /v1/admin/audit?action=fleet.run_luau` or the Audit log page's action filter. These rows share the
+retention and the row cap below with the rest.
 
 Each entry has the time, the actor (`roblox user <id> (<name>)`, `typetorch.dev user <id> (<name>)`,
 `key <name> (<id>)` (an API key), `anonymous`; older entries may say `admin token` or `api key`, `server (scheduled)`), the role, how (`bearer` = the CLI, `cookie` = the explorer), the client
@@ -1496,7 +1514,10 @@ expression is `field op value` joined with `and` / `or` (and first), `not` and p
 template), `stack`, `any`, `realm`, `branch`, `build`, `fp`; operators `contains`, `startswith`, `endswith`, `is` / `=`,
 `!=` with `"text"` (case ignored), `matches` with `/regex/` or `/regex/i`. For example
 `(message contains "asset" or message contains "mesh") and realm = "client"`. At most 50 rules of 500 characters;
-regexes up to 200 characters, and none that repeats a group that repeats inside (`(a+)+`). The Errors page's **Drop
+regexes up to 200 characters in a plain subset (no backreferences, lookarounds or named groups), with at most one open-ended
+repeat that can match the same text (`.*a.*b`, `a*a*b`, `(a+)+`, `(a|ab)*` are refused) and a small number of match paths; a
+regex only sees the first 1,000 characters of a field, and a batch's rules stop after 50 ms (the rest of the batch is kept).
+A stored rule that no longer passes is switched off at load, with a log line. The Errors page's **Drop
 rules** edits them (owners), with a live preview of the stored kinds a rule would catch:
 `GET /v1/errors/drop-rules` (rules, drops per rule since the start, every role) and
 `POST /v1/errors/drop-rules/preview { expr, days? }` (owners). Saving a rule doesn't delete what is stored.

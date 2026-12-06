@@ -65,7 +65,7 @@ describe("drop expressions", () => {
 		expect(reason('message contains "x" realm = "client"')).toContain("join conditions");
 		expect(reason("message matches /(a+)+$/")).toContain("repeat");
 		expect(reason("message matches /x/g")).toContain("flags");
-		expect(reason("message matches /[/")).toContain("bad /regex/");
+		expect(reason("message matches /[/")).toContain("unclosed [");
 		expect(reason("message matches /abc")).toContain("unclosed /regex/");
 		expect(reason(`message contains "${"x".repeat(600)}"`)).toContain("at most");
 	});
@@ -152,5 +152,59 @@ describe("drop rules end to end", () => {
 		expect((await h.call("/v1/errors/drop-rules/preview", { method: "POST", body: "{}" })).status).toBe(401);
 		expect((await h.call("/v1/errors/drop-rules", {})).status).toBe(401);
 		expect((await h.call("/v1/errors/drop-rules", { method: "POST", headers: bearer(ADMIN) })).status).toBe(405);
+	});
+});
+
+describe("regex guard (security audit 2026-12-06 A3)", () => {
+	const reason = (expr: string) => {
+		try {
+			compileDropExpr(expr);
+			return "";
+		} catch (error) {
+			return (error as Error).message;
+		}
+	};
+	test("the audit's ReDoS repros are refused", () => {
+		for (const re of ["(a+)+$", "((a+))+$", "(a|aa)+$", "(a|a)*$", "a*a*a*a*a*a*a*b", ".*a.*a.*a.*a.*a!$", "(a?){30}b", "(a+b){2}c", "\\w+\\s\\w+x", "(a|aa)(a|aa)(a|aa).*b"]) expect(reason(`message matches /${re}/`)).not.toBe("");
+		expect(reason("message matches /(a)\\1/")).toContain("backreference");
+		expect(reason("message matches /(?=a)a/")).toContain("lookaround");
+		expect(reason("message matches /a{2,1}/")).toContain("out of order");
+	});
+	test("everyday rules still pass", () => {
+		for (const re of ["Content failed to load|HTTP 4\\d\\d", "^Failed to load mesh", "rbxassetid:\\/\\/\\d+", "\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}", "timeout after \\d+ ?ms", "Infinite yield possible on '[^']+'", "(?:mesh|asset|image) .* failed", "HTTP (403|404|429)", "[A-Z][a-z]+Service"]) expect(reason(`message matches /${re}/i`)).toBe("");
+	});
+	test("worst allowed shapes: one test is milliseconds at the input cap, and a batch stops at its time budget", () => {
+		const worst = ["(a|aa)(a|aa).*b", "a?a?.*b", ".*b", "[^x]*b", "a{1,8}a{1,8}a{1,4}b", "(a|aa)?.*b"];
+		const rules = Array.from({ length: 50 }, (_, i) => ({ id: `r${i}`, expr: `any matches /${worst[i % worst.length]}/`, on: true }));
+		expect(checkDropRules(rules).length).toBe(50);
+		const item = subject({ message: "a".repeat(1000), stack: "a".repeat(4000) });
+		for (const re of worst) {
+			const one = compileDropExpr(`any matches /${re}/`);
+			const t0 = performance.now();
+			expect(one.test(item)).toBe(false);
+			expect(performance.now() - t0).toBeLessThan(150);
+		}
+		const dropper = new ErrorDropper(rules);
+		const items = Array.from({ length: 50 }, (_, k) => ({ template: "a".repeat(1000), stack: "a".repeat(4000), realm: "client", branch: "prod", build: "b", fp: `fp${k}`, count: 1 })) as unknown as Parameters<ErrorDropper["filter"]>[0];
+		const t0 = performance.now();
+		const r = dropper.filter(items, 50);
+		// the budget, plus at most one test past it
+		expect(performance.now() - t0).toBeLessThan(400);
+		expect(r.kept.length).toBe(50);
+		expect(r.overBudget).toBeGreaterThan(0);
+		expect(dropper.overBudget).toBe(r.overBudget);
+	});
+	test("a regex sees the first 1,000 characters of a field", () => {
+		const late = compileDropExpr("stack matches /needle/");
+		expect(late.test(subject({ stack: `${"x".repeat(1100)}needle` }))).toBe(false);
+		expect(late.test(subject({ stack: `${"x".repeat(900)}needle` }))).toBe(true);
+	});
+	test("a saved rule that fails the new guard is switched off on load, not the whole list lost", () => {
+		const disabled: { id: string; why: string }[] = [];
+		const rules = checkDropRules([{ id: "old", expr: "message matches /(a|aa)+$/", on: true }, { id: "ok", expr: 'message contains "mesh"', on: true }], { disabled });
+		expect(rules.map((r) => [r.id, r.on])).toEqual([["old", false], ["ok", true]]);
+		expect(disabled.map((d) => d.id)).toEqual(["old"]);
+		// strict (a PATCH) still refuses it
+		expect(() => checkDropRules([{ id: "old", expr: "message matches /(a|aa)+$/", on: true }])).toThrow("rule 1");
 	});
 });

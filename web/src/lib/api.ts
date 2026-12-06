@@ -53,6 +53,8 @@ import type {
 	DropPreview,
 	RobloxProductInfo,
 	RobloxServerLogs,
+	BanChanged,
+	BanRequest,
 	PlayerBans,
 	PlayerProfile,
 	QueryInfo,
@@ -253,6 +255,10 @@ export function createApi(options: ApiOptions = {}) {
 		playerProfile: (pid: string, signal?: AbortSignal) => get<PlayerProfile>(`/v1/identity/${encodeURIComponent(pid)}/profile`, signal),
 		/** The player's Roblox bans: the current one and the history (owners also get private reasons and who banned). */
 		playerBans: (pid: string, fresh = false, signal?: AbortSignal) => get<PlayerBans>(`/v1/players/${encodeURIComponent(pid)}/bans${fresh ? "?fresh=1" : ""}`, signal),
+		/** Bans the player from the whole experience (admins). Never sent twice on its own: an unconfirmed ban may have gone through. */
+		banPlayer: (pid: string, ban: BanRequest) => post<BanChanged>(`/v1/players/${encodeURIComponent(pid)}/ban`, ban),
+		/** Ends the player's experience-wide ban (admins). */
+		unbanPlayer: (pid: string, uid: number) => post<BanChanged>(`/v1/players/${encodeURIComponent(pid)}/unban`, { uid }),
 		/** The game's name, live players and icon for the sidebar card. */
 		place: (signal?: AbortSignal) => get<PlaceCardInfo>("/v1/place", signal),
 		/** Game pass and developer product names, prices and icons (at most 50 ids in all; the backend asks Roblox). */

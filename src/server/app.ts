@@ -7,6 +7,7 @@
  *   POST /v1/errors                 { j, errors: [{ fp, template, stack?, count, firstAt, lastAt, branch, build, realm, pids }] }
  *   POST /v1/identity               { identities: [{ pid, uid, t }] } (Basin games, via the fleet API's url)
  *   POST /v1/fleet/heartbeat | report | alert | closing | deploy | bundle   (fleet/http.ts; bundle: kernel 0.5.3 debug bundles)
+ *   POST /v1/fleet/audit            a run_luau decision (fleet/audit.ts) -> the audit log as `fleet.run_luau`; 8 KB, 60/min per JobId
  *   POST /v1/notify/intents | opened | played   experience notifications (plans/29, src/notify/routes.ts)
  *
  *   admin routes (admin token as Bearer, or the explorer's session cookie); the `web` role gets the game-data reads (GET,
@@ -37,6 +38,7 @@
  *        GET /v1/errors/<fp>/players: the players who hit it (at most 200)
  *   GET  /v1/players/<pid>/errors?window=..  the error kinds one player hit (at most 200), most occurrences first
  *   GET  /v1/players/<pid>/bans[?fresh=1]   the player's Roblox bans (Open Cloud user restrictions): current + history
+ *   POST /v1/players/<pid>/ban | /unban     admins: ban or unban them in the whole experience (audited; player-bans.ts)
  *   GET  /v1/servers/<job>/errors?window=..  the error kinds one game server reported (at most 200)
  *   GET  /v1/saved-queries[/<id>]   the Query page's saved queries; POST, PATCH /<id>, DELETE /<id> for admins (saved-queries.ts)
  *   GET  /v1/experiments/<key>/players?variant=&from=&to=|window=&limit=..  the players in one experiment (at most 200):
@@ -53,6 +55,7 @@
  *        with the API key)
  *   GET  /v1/access (the CLI's last owner list), PUT /v1/access (deprecated: answers { ok, ignored } and changes nothing)
  *   POST /v1/erasure                Roblox Right to Erasure webhook (signed), or { pid | pids } with the admin token
+ *   POST /v1/notify/user/reset-rev { uid }   (owners) clear one player's intent / prefs revs (security audit 2026-12-06)
  *   GET|PUT /v1/notify/config, GET /v1/notify/status | user | recent | users, PUT /v1/notify/keys, POST /v1/notify/test | send   (owners;
  *                                   experience notifications, plans/29: the pushed config, the queue, the signing keys, sends)
  *   GET|POST /v1/admin/keys, PATCH|DELETE /v1/admin/keys/<id>, POST /v1/admin/keys/<id>/regenerate   keys in groups (plans/31, plans/38, server/keys.ts; the secret only in the POST answers)
@@ -123,6 +126,7 @@ import { DataFolderLocked } from "../duckdb/lock.ts";
 import { openSqlite } from "../fleet/db.ts";
 import { IdentityStore, parseIdentities, parseUid, PID_PATTERN } from "../fleet/identity.ts";
 import { GeoLocator } from "../fleet/geo.ts";
+import { FLEET_AUDIT_ACTION, FLEET_AUDIT_BODY_MAX, FLEET_AUDIT_PER_JOB_MINUTE, FLEET_AUDIT_PER_KEY_MINUTE, FleetAuditInputError, auditOutcomeOf, fleetAuditDetails, parseFleetAudit } from "../fleet/audit.ts";
 import { FLEET_LIMITS, handleFleet, NewJobLimiter } from "../fleet/http.ts";
 import { createNotifier, type Notifier } from "../fleet/notify.ts";
 import { FleetService, type Alert } from "../fleet/service.ts";
@@ -171,7 +175,7 @@ import { CentralReporter, type ReportResult } from "./central-report.ts";
 import { InstanceKey } from "./instance-key.ts";
 import { RobloxPlace } from "./roblox-place.ts";
 import { MAX_PRODUCT_IDS, parseIdList, RobloxProducts } from "./roblox-products.ts";
-import { forViewer, PlayerBansError, PlayerBansReader } from "./player-bans.ts";
+import { BAN_BODY_MAX, BanInputError, forViewer, parseBan, parseUnban, PlayerBansError, PlayerBansReader } from "./player-bans.ts";
 import { RobloxServers, RobloxServersError, SEARCH_MAX, SEVERITY_PATTERN } from "./roblox-servers.ts";
 import { ACQUISITION_DAYS, OFF_MESSAGE as ANALYTICS_OFF, RobloxAnalytics, RobloxAnalyticsError } from "./roblox-analytics.ts";
 import { RobloxProfiles, USERNAME_SEARCH } from "./roblox-profiles.ts";
@@ -198,6 +202,7 @@ import { IngestBusy } from "./busy.ts";
 import { MainQueue, s3Bucket, type QueueBucket, type QueueStats } from "./queue.ts";
 import { ExportApi } from "./export.ts";
 import { MigrateError, Migration, type StartBody } from "./migrate.ts";
+import { checkPublicUrl } from "./safe-fetch.ts";
 
 export interface AppOptions {
 	clock?: () => number;
@@ -206,6 +211,8 @@ export interface AppOptions {
 	manualJobs?: boolean;
 	/** The fetch for outgoing calls: Open Cloud, the alert webhook, Roblox sign-in, Roblox profiles. */
 	fetch?: typeof fetch;
+	/** Host name -> addresses for the public-address checks of operator URLs (alert webhook, migrate); default: system DNS. */
+	resolve?: (host: string) => Promise<string[]>;
 	backend?: "bun" | "node";
 	/** The server can't go on (it gave up waiting for the data folder): main.ts shuts down and exits 1. */
 	onFatal?: (error: Error) => void;
@@ -218,7 +225,7 @@ export interface AppOptions {
 	/** The map export's waits (tests pass fast ones; maps/store.ts); the animation pass uses the same. */
 	mapExport?: { sleep?: (ms: number) => Promise<void>; pollMs?: number; retryDelayMs?: number };
 	/** The migration job's knobs (tests: small pages, no waits; server/migrate.ts). */
-	migrate?: Partial<Pick<import("./migrate.ts").MigrationOptions, "pageSize" | "mergeRows" | "quietMs" | "pollMs" | "queryWaitMs" | "sleep" | "onPage" | "tries" | "basin">>;
+	migrate?: Partial<Pick<import("./migrate.ts").MigrationOptions, "pageSize" | "mergeRows" | "quietMs" | "pollMs" | "queryWaitMs" | "sleep" | "onPage" | "tries" | "basin" | "checkUrl">>;
 	/** Seconds between the event streams' keep-alive pings, which also re-check the caller (default 15; tests pass a short one). */
 	ssePingSeconds?: number;
 	/** Plans/35 C (TYPETORCH_ROLE=main): the queue bucket (default: Bun's S3Client on TYPETORCH_QUEUE_*), and how long it must fail before the alert. */
@@ -317,6 +324,10 @@ const RESOLVE_PER_MINUTE = 60;
  */
 const WEB_POST_ALLOWED = /^\/v1\/(query\/[A-Za-z-]+|sql|mcp)$/;
 const READ_METHODS = new Set(["GET", "HEAD"]);
+/** POST /v1/players/<pid>/ban and /unban a minute: per address, and for the whole server. */
+const BAN_WRITES_PER_MINUTE = 10;
+const BAN_WRITES_ALL_PER_MINUTE = 30;
+const BAN_ROUTE = /^\/v1\/players\/([^/]+)\/(ban|unban)$/;
 const OAUTH_COOKIE = "tt_oauth";
 const OAUTH_PATH = "/v1/auth/roblox";
 /** Sign in with typetorch.dev: its routes and its short-lived state cookie (path-scoped like the Roblox one). */
@@ -429,10 +440,11 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		clock,
 		log,
 		...(options.fetch ? { fetch: options.fetch } : {}),
+		...(options.resolve ? { resolve: options.resolve } : {}),
 	});
 	// One SQLite file for the fleet tables, pid <-> UserId and the error logs.
 	const sqlite = meterSqlite(await openSqlite(config.fleetDb), metrics);
-	const identities = await IdentityStore.open(sqlite);
+	const identities = await IdentityStore.open(sqlite, { log });
 	const errors = await ErrorStore.open(sqlite, {
 		clock,
 		keepDays: () => runtime.get("errorKeepDays"),
@@ -577,7 +589,8 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 				// The latest deploy's UI lint against the build before it (agent-replays.ts), for the uiRegression rule.
 				uiRegression: async () => {
 					const r = await agentReplays.uiRegression();
-					if (!r) return null;
+					// no sessions of the base build: every issue would look new
+					if (!r || (r.base && !r.diff.baseSessions)) return null;
 					return {
 						deploy: { seq: r.deploy.seq, branch: r.deploy.branch, artifact: r.deploy.artifact, at: r.deploy.at },
 						base: r.base,
@@ -873,6 +886,15 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		keepDays: () => runtime.get("keepDays"),
 		...(config.basinRead ? { basinRead: config.basinRead } : {}),
 		...(options.fetch ? { fetch: options.fetch } : {}),
+		// In production, only public addresses (TYPETORCH_MIGRATE_ALLOW_PRIVATE=1 lifts it): the job sends the old server's
+		// token there and reads whatever answers. http stays loopback-only (checkSourceUrl), so it is refused here too.
+		...(config.migrateAllowPrivate
+			? {}
+			: {
+					checkUrl: async (url: string) => {
+						await checkPublicUrl(url, { ...(options.resolve ? { resolve: options.resolve } : {}) });
+					},
+				}),
 		...(options.migrate ?? {}),
 		clock,
 		log,
@@ -894,9 +916,16 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	// Never-seen error senders (JobIds) per minute, like the fleet's gate (its own count, so one can't starve the other).
 	const newErrorJobs = new NewJobLimiter(() => runtime.get("fleetNewJobsPerMinute"), clock);
 	const errorSenders = new Map<string, number>();
+	// Ingest (security audit 2026-12-06 A2.1): JobIds that sent accepted batches lately, never-seen ones per minute, and
+	// one bucket for batches without a JobId (every server shares the game key, so that bucket is the key's).
+	let dropBudgetLogAt = -Infinity;
+	const ingestSenders = new Map<string, number>();
+	const newIngestJobs = new NewJobLimiter(() => runtime.get("fleetNewJobsPerMinute"), clock);
+	const noJobLimiter = new RateLimiter(() => runtime.get("ipPerMinute"), clock);
 	const fleetLimiters = Object.fromEntries(Object.entries(FLEET_LIMITS).map(([k, n]) => [k, new RateLimiter(n, clock)])) as Record<keyof typeof FLEET_LIMITS, RateLimiter>;
 	const newFleetJobs = new NewJobLimiter(() => runtime.get("fleetNewJobsPerMinute"), clock);
 	const testAlertLimiter = new RateLimiter(TEST_ALERTS_PER_MINUTE, clock);
+	const fleetAuditLimiters = { key: new RateLimiter(FLEET_AUDIT_PER_KEY_MINUTE, clock), job: new RateLimiter(FLEET_AUDIT_PER_JOB_MINUTE, clock) };
 	const profileLimiter = new RateLimiter(PROFILE_PER_MINUTE, clock);
 	const resolveLimiter = new RateLimiter(RESOLVE_PER_MINUTE, clock);
 	// Roblox names and avatars for the player detail: fixed Roblox hosts, cached in memory, capped (server/roblox-profiles.ts).
@@ -1006,7 +1035,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		...(options.fetch ? { fetch: options.fetch } : {}),
 	});
 	const serversLimiter = new RateLimiter(PROFILE_PER_MINUTE, clock);
-	// One player's Roblox bans (server/player-bans.ts: Open Cloud user restrictions, read only, cached a minute).
+	// One player's Roblox bans (server/player-bans.ts: Open Cloud user restrictions, cached a minute); admins ban and unban.
 	const playerBans = new PlayerBansReader({
 		...(config.openCloudKey ? { apiKey: config.openCloudKey } : {}),
 		...(config.universeId ? { universeId: config.universeId } : {}),
@@ -1014,6 +1043,10 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		...(options.fetch ? { fetch: options.fetch } : {}),
 	});
 	const bansLimiter = new RateLimiter(PROFILE_PER_MINUTE, clock);
+	// Ban changes: per address, for the whole server, and how many refusals of keys that may not ban are audited.
+	const banWriteLimiter = new RateLimiter(BAN_WRITES_PER_MINUTE, clock);
+	const banWriteAllLimiter = new RateLimiter(BAN_WRITES_ALL_PER_MINUTE, clock);
+	const banRefusalLimiter = new RateLimiter(BAN_WRITES_PER_MINUTE, clock);
 	// Creator Hub's acquisition numbers (server/roblox-analytics.ts: Open Cloud's Analytics Query API with
 	// OPENCLOUD_API_KEY, a 1 h cache, a cap under Roblox's 30 queries a minute), and a per-IP cap on the requests.
 	const robloxAnalytics = new RobloxAnalytics({
@@ -1179,7 +1212,23 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			throw error;
 		}
 		const job = batch.events[0]?.job ?? batch.recordings[0]?.job;
-		if (job && !jobLimiter.take(`job:${job}`)) return tooMany(jobLimiter.retryAfter(`job:${job}`));
+		if (job) {
+			// A JobId never seen (here or by the fleet) counts against the new servers a minute, so random JobIds can't each
+			// get a fresh per-server bucket.
+			const seen = ingestSenders.get(job);
+			const known = (seen !== undefined && clock() - seen < ERROR_SENDER_TTL_MS) || (fleet ? await fleet.knows(job) : false);
+			if (!known) {
+				const verdict = newIngestJobs.take(job);
+				if (verdict !== "ok") {
+					if (verdict === "flood") log(`ingest: more than ${newIngestJobs.perMinute} new JobIds this minute; refusing new ones until it ends`);
+					return json(429, { error: "rate limited: too many new JobIds this minute" }, { "retry-after": String(newIngestJobs.retryAfter()) });
+				}
+			}
+			if (!jobLimiter.take(`job:${job}`)) return tooMany(jobLimiter.retryAfter(`job:${job}`));
+			ingestSenders.delete(job);
+			ingestSenders.set(job, clock());
+			while (ingestSenders.size > ERROR_SENDERS_MAX) ingestSenders.delete(ingestSenders.keys().next().value as string);
+		} else if (!noJobLimiter.take("game-key")) return tooMany(noJobLimiter.retryAfter("game-key"));
 		// Identity rows (pid -> UserId) go to the identity table, never into the events.
 		const who = parseIdentities(isRecordLike(parsed) ? parsed.identities : undefined, clock());
 		const known = who.rows.filter((r) => !warehouse.isErased(r.pid));
@@ -1243,7 +1292,11 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		if (!errorJobLimiter.take(`job:${job}`)) return tooMany(errorJobLimiter.retryAfter(`job:${job}`));
 		rememberErrorSender(job);
 		// Drop rules: matching items end here (counted per rule), never queued or stored.
-		const { kept, dropped } = currentDropper().filter(batch.items);
+		const { kept, dropped, overBudget } = currentDropper().filter(batch.items);
+		if (overBudget && clock() - dropBudgetLogAt > 60_000) {
+			dropBudgetLogAt = clock();
+			log(`error drop rules: a batch ran out of its matching time; ${overBudget} item(s) kept unfiltered (slow /regex/ rules?)`);
+		}
 		if (dropped) batch = { ...batch, items: kept, total: kept.reduce((n, item) => n + item.count, 0) };
 		if (batch.items.length) {
 			if (errors.full) return tooMany(1);
@@ -1297,17 +1350,61 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			throw error;
 		}
 		const kinds = await errors.kindsForPreview(clock() - days * 86_400_000);
-		const matched = kinds.filter((k) => test({ message: k.template, stack: k.stack, realm: k.realm, branch: k.branch, build: k.build, fp: k.fp }));
+		// Time-boxed like ingest's matching: past 300 ms the rest isn't checked (`checked` says how many were).
+		const deadline = performance.now() + 300;
+		const matched: typeof kinds = [];
+		let checked = 0;
+		for (const k of kinds) {
+			if (performance.now() > deadline) break;
+			checked++;
+			if (test({ message: k.template, stack: k.stack, realm: k.realm, branch: k.branch, build: k.build, fp: k.fp })) matched.push(k);
+		}
 		const recent = (list: typeof kinds) => list.reduce((n, k) => n + k.recent, 0);
 		return json(200, {
 			ok: true,
 			days,
 			kinds: kinds.length,
+			...(checked < kinds.length ? { checked, truncated: true } : {}),
 			matchedKinds: matched.length,
 			matchedOccurrences: recent(matched),
 			allOccurrences: recent(kinds),
 			matches: matched.slice(0, 50).map((k) => ({ fp: k.fp, template: k.template, realm: k.realm, lastAt: new Date(k.lastAt).toISOString(), occurrences: k.recent })),
 		});
+	}
+
+	/**
+	 * POST /v1/fleet/audit (API key): one run_luau decision from a game server (fleet/audit.ts), written to the audit log
+	 * as `fleet.run_luau` before the answer. The actor is the game key (never the claimed user: anyone holding the key
+	 * could send any UserId), the record's fields go in the details. Limits: per key first (before the body is read),
+	 * then per JobId (Studio's empty JobId: per address). Refused records (400, 413, 429) write nothing.
+	 */
+	async function postFleetAudit(req: Request, ip: string): Promise<Response> {
+		const key = auth.bearerKey(req);
+		if (!key || !auth.hasGameKey(req)) return badGameKey(req, ip, "fleet audit");
+		if (!fleetAuditLimiters.key.take(key.id)) return tooMany(fleetAuditLimiters.key.retryAfter(key.id));
+		// Plain or gzip like the other game posts; 8 KB sent and 8 KB inflated.
+		const read = await readJsonBody(req, FLEET_AUDIT_BODY_MAX, FLEET_AUDIT_BODY_MAX);
+		if (read instanceof Response) return read;
+		let record;
+		try {
+			record = parseFleetAudit(read.value);
+		} catch (error) {
+			if (error instanceof FleetAuditInputError) return json(400, { error: error.message });
+			throw error;
+		}
+		const jobKey = record.job || `ip:${ip}`;
+		if (!fleetAuditLimiters.job.take(jobKey)) return tooMany(fleetAuditLimiters.job.retryAfter(jobKey));
+		await audit.record({
+			actor: actorOfUser({ kind: "key", id: key.id, name: key.name }),
+			role: "game",
+			via: "bearer",
+			ip,
+			action: FLEET_AUDIT_ACTION,
+			outcome: auditOutcomeOf(record.outcome),
+			details: fleetAuditDetails(record),
+			textMax: 500,
+		});
+		return json(200, { ok: true });
 	}
 
 	/** POST /v1/identity (API key): identity rows from Basin games (the framework posts them to the fleet API). */
@@ -1517,6 +1614,16 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			noteAudit(req, { action: "notify.keys", ...(r.status === 200 ? { details: { previous: Boolean((b as { previous?: unknown }).previous), since: (b as { since?: unknown }).since } } : { outcome: "failed" }) });
 			return answer(r);
 		}
+		if (path === "/v1/notify/user/reset-rev") {
+			// A player's revs back to 0 (a forged far-future rev held their notifications back). Counts only in the audit.
+			if (method !== "POST") return json(405, { error: "POST only" });
+			if (!notifyAdminLimiter.take("admin")) return tooMany(notifyAdminLimiter.retryAfter("admin"));
+			const b = await body(SMALL_BODY_MAX);
+			if (b instanceof Response) return b;
+			const r = await notify.resetRevs(b);
+			noteAudit(req, { action: "notify.user.reset-rev", details: { status: r.status, ...(r.status === 200 ? { intents: r.body.intents, prefs: r.body.prefs } : {}) } });
+			return answer(r);
+		}
 		if (path === "/v1/notify/test" || path === "/v1/notify/send") {
 			if (method !== "POST") return json(405, { error: "POST only" });
 			if (!notifyAdminLimiter.take("admin")) return tooMany(notifyAdminLimiter.retryAfter("admin"));
@@ -1623,6 +1730,59 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		} catch (error) {
 			if (error instanceof PlayerBansError) return json(error.status, { error: error.message });
 			throw error;
+		}
+	}
+
+	/**
+	 * A ban or unban by a key that can never do it (a fleet, lookup or support key) is
+	 * turned away before anything notes its caller: named here so the refusal is audited too. Capped, so a leaked
+	 * key can't fill the audit log; callers without any valid key are not recorded.
+	 */
+	function noteBanRefusal(req: Request, path: string, ip: string): void {
+		if (!adminIpOk(ip) || blockedResponse(ip)) return;
+		const key = auth.bearerKey(req);
+		const principal = key && auth.keyPrincipal(key);
+		// The callers with a `user` are named by the gate.
+		if (!key || !principal || "user" in principal || !banRefusalLimiter.take(key.id)) return;
+		noteAudit(req, { ...routeAction(req.method, path), actor: actorOfUser({ kind: "key", id: key.id, name: key.name }), role: principal.role === "game" ? "game" : "none", via: "bearer" });
+	}
+
+	/**
+	 * POST /v1/players/<pid>/ban and /unban (admins): through Open Cloud, in the whole experience. The audit entry (written
+	 * after the answer, see `handle`) has the pid, UserId and duration, never a reason. Roblox is asked once, never again.
+	 */
+	async function changeBan(req: Request, pid: string, kind: "ban" | "unban", ip: string): Promise<Response> {
+		const note = (details: Record<string, unknown>) => noteAudit(req, { action: `player.${kind}`, details });
+		if (!PID_PATTERN.test(pid)) return json(400, { error: "bad pid" });
+		note({ pid });
+		if (!banWriteLimiter.take(ip)) return tooMany(banWriteLimiter.retryAfter(ip));
+		if (!/^application\/json\b/i.test(req.headers.get("content-type") ?? "")) return json(415, { error: "send JSON" });
+		const raw = await readCapped(req, BAN_BODY_MAX);
+		if (!raw) return json(413, { error: "body too large" });
+		let ban: ReturnType<typeof parseBan> | undefined;
+		let expected: number | undefined;
+		try {
+			const body: unknown = JSON.parse(Buffer.from(raw).toString("utf8"));
+			if (kind === "ban") ban = parseBan(body);
+			expected = ban ? ban.uid : parseUnban(body).uid;
+		} catch (error) {
+			return json(400, { error: error instanceof BanInputError ? error.message : "body is not JSON" });
+		}
+		if (ban) note({ duration: ban.durationSeconds === null ? "permanent" : `${ban.durationSeconds}s`, alts: !ban.excludeAltAccounts });
+		if (warehouse?.isErased(pid)) return json(404, { error: "no such player" });
+		const found = await identities.byPid(pid);
+		if (!found) return json(404, { error: "this player has no known UserId" });
+		note({ uid: found.uid });
+		if (expected !== undefined && expected !== found.uid) return json(409, { error: "this player belongs to another UserId now; reload the page" });
+		if (!banWriteAllLimiter.take("all")) return tooMany(banWriteAllLimiter.retryAfter("all"));
+		try {
+			const current = ban ? await playerBans.ban(found.uid, ban) : await playerBans.unban(found.uid);
+			return json(200, { ok: true, pid, uid: found.uid, current });
+		} catch (error) {
+			if (!(error instanceof PlayerBansError)) throw error;
+			// Roblox's answer never came: the log must not read as if nothing happened.
+			if (error.unknown) note({ result: "unknown" });
+			return json(error.status, { error: error.message, ...(error.unknown ? { unknown: true } : {}) });
 		}
 	}
 
@@ -2129,6 +2289,26 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		return json(200, { rows: rows.map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v instanceof Date ? v.toISOString().slice(0, 10) : v]))) });
 	}
 
+	// Bundle scans for erasures, one at a time (each reads every stored bundle).
+	let bundleErasure: Promise<void> = Promise.resolve();
+	/**
+	 * What an erasure removes by UserId, whether or not a pid is known: the notification rows, the cached Roblox profile,
+	 * and (in the background) the debug bundles that mention the UserId. Backups are not rewritten: they age out
+	 * (backupKeepDays).
+	 */
+	async function eraseUserKeyed(userId: number): Promise<void> {
+		await notify.eraseUser(userId);
+		robloxProfiles.forget(userId);
+		const f = fleet;
+		if (f)
+			bundleErasure = bundleErasure
+				.then(() => f.eraseUserBundles(userId))
+				.then((n) => {
+					if (n) log(`erasure: deleted ${n} debug bundle(s) that named the player`);
+				})
+				.catch((e) => log(`erasure: the debug bundle scan failed (${(e as Error).message.slice(0, 160)})`));
+	}
+
 	/** POST /v1/erasure: the Roblox webhook (signed), or the admin token / an admin session erasing by pid. */
 	async function erasure(req: Request, ip: string): Promise<Response> {
 		if (!config.parts.has("analytics")) return analyticsOff();
@@ -2159,7 +2339,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			if (!pids.length) return json(400, { error: "give pid or pids" });
 			const { liveRows } = await w.erase(pids);
 			// Their notification rows (by UserId) before the link between the pids and the UserId goes.
-			for (const uid of new Set((await identities.uids(pids)).values())) await notify.eraseUser(uid);
+			for (const uid of new Set((await identities.uids(pids)).values())) await eraseUserKeyed(uid);
 			await identities.deletePids(pids);
 			await errors.erasePids(pids);
 			void w.rewriteErased().catch((e) => log(`erasure rewrite failed: ${(e as Error).message}`));
@@ -2189,6 +2369,8 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		if (!request.userId) return json(400, { error: "no UserId in the payload" });
 		// UserId -> pids: the identity table first, then the DataStore link (which also deletes it when configured).
 		const pids = (await identities.byUid(request.userId)).map((i) => i.pid);
+		// What is keyed by the UserId goes now, in every outcome below (pending, no pid, a failed lookup Roblox retries).
+		await eraseUserKeyed(request.userId);
 		if (config.openCloudKey && config.universeId) {
 			try {
 				const linked = await lookupPid({ apiKey: config.openCloudKey, universeId: config.universeId, deleteLink: config.erasureDeleteLink, ...(options.fetch ? { fetch: options.fetch } : {}) }, request.userId);
@@ -2211,7 +2393,6 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			return json(200, { ok: true, erased: 0 });
 		}
 		const { liveRows } = await w.erase(pids);
-		await notify.eraseUser(request.userId);
 		// The rows first, then the link between the UserId and its pids.
 		await identities.deleteUid(request.userId);
 		await identities.deletePids(pids);
@@ -4116,6 +4297,7 @@ ${goesTo}
 	async function route(req: Request, url: URL, path: string, ip: string): Promise<Response> {
 		const method = req.method;
 		if (method === "OPTIONS") return json(405, { error: "no CORS here: use the same origin or a Bearer token" });
+		if (method === "POST" && BAN_ROUTE.test(path)) noteBanRefusal(req, path, ip);
 		// The gate (plans/38): the route's permission before any handler.
 		const rule = ruleFor(method, path);
 		if (rule) {
@@ -4176,6 +4358,7 @@ ${goesTo}
 		if (path === "/v1/errors" && method === "POST") return postErrors(req, ip);
 		if (path === "/v1/identity" && method === "POST") return postIdentity(req, ip);
 		if (path === "/v1/notify/intents" || path === "/v1/notify/opened" || path === "/v1/notify/played") return notifyGame(req, path, ip);
+		if (path === "/v1/fleet/audit") return method === "POST" ? postFleetAudit(req, ip) : json(405, { error: "POST only" });
 		if (path.startsWith("/v1/fleet/") && isLiveDebugPath(path)) {
 			if (!fleet || !liveDebug) return json(404, { error: "the fleet part is off on this server" });
 			return handleLiveDebug(req, url, path, {
@@ -4342,6 +4525,12 @@ ${goesTo}
 			}
 			const bans = /^\/v1\/players\/([^/]+)\/bans$/.exec(path);
 			if (bans) return method === "GET" ? playerBansRoute(bans[1] as string, url, ip, can(gate.principal, "sensitive:read")) : json(405, { error: "GET only" });
+			const banChange = BAN_ROUTE.exec(path);
+			if (banChange) {
+				if (method !== "POST") return json(405, { error: "POST only" });
+				const admin = manage("players:ban");
+				return admin instanceof Response ? admin : changeBan(req, banChange[1] as string, banChange[2] as "ban" | "unban", ip);
+			}
 			const serverErrors = /^\/v1\/servers\/([^/]+)\/errors$/.exec(path);
 			if (serverErrors) return method === "GET" ? handleServerErrors(errors, serverErrors[1] as string, url, { now: clock(), keepDays: runtime.get("errorKeepDays") }) : json(405, { error: "GET only" });
 			// Saved queries: every signed-in role lists them (and runs them through /v1/sql); admins change them.
