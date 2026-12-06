@@ -312,7 +312,7 @@ export class Sessions {
 
 	/**
 	 * Ends every session this process knows of that the predicate matches; returns how many. Sessions it never saw are
-	 * stopped by the checks on every request instead (Auth: the user's roles, the device, the token login).
+	 * stopped by the checks on every request instead (Auth: the user's roles, the key, API key login).
 	 */
 	endWhere(match: (session: Session) => boolean): number {
 		const now = this.clock();

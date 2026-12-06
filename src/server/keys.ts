@@ -196,7 +196,8 @@ export class KeyStore {
 
 	/** Reads the table again (a deploy's previous server may have changed it while both ran), then the legacy columns. */
 	async reload(): Promise<void> {
-		const rows = await this.db.all<Row>("SELECT * FROM api_keys ORDER BY created_at LIMIT ?", [KEYS_MAX]);
+		// Every row (create is bound by KEYS_MAX): a limit here could drop a recovery env key saved past it.
+		const rows = await this.db.all<Row>("SELECT * FROM api_keys ORDER BY created_at");
 		this.rows.clear();
 		for (const r of rows) {
 			const row = this.normal(r);

@@ -115,8 +115,8 @@ export interface ServerConfig {
 	/** Sign in with Roblox: the OAuth app's client id and secret. Both set = on. */
 	robloxOAuth?: { clientId: string; clientSecret: string };
 	/**
-	 * Sign in with typetorch.dev (on by default; TYPETORCH_CENTRAL_LOGIN=off turns it off): the broker's origin, the
-	 * role of an owner on a device that was never blessed, optional pinned key ids, optional pins of TypeTorch's Roblox
+	 * Sign in with typetorch.dev (on by default; TYPETORCH_CENTRAL_LOGIN=off turns it off): the broker's origin,
+	 * optional pinned key ids, optional pins of TypeTorch's Roblox
 	 * client id and Roblox's discovery document (else read from <issuer>/.well-known/typetorch-login), and the label the
 	 * origin report sends. Needs TYPETORCH_PUBLIC_URL over https (or http on loopback); without it the login stays off.
 	 */
@@ -762,7 +762,7 @@ export function describeConfig(config: ServerConfig): string {
 		`explorer=${config.webDir ? "served at /" : "not served"}`,
 		`api key login=${config.tokenLogin ? "on" : "off"}`,
 		`roblox sign-in=${config.robloxOAuth ? "on" : "off"}`,
-		`typetorch.dev login=${config.centralLogin ? `on (issuer ${config.centralLogin.issuer}, ${config.centralLogin.kids ? `, ${config.centralLogin.kids.length} pinned kid(s)` : ""}${config.centralLogin.robloxClientId || config.centralLogin.robloxDiscoveryUrl ? ", Roblox settings pinned" : `, Roblox client id from the broker, discovery ${["localhost", "127.0.0.1", "[::1]"].includes(new URL(config.centralLogin.issuer).hostname) ? "from the local broker" : "Roblox's own"}`})` : "off"}`,
+		`typetorch.dev login=${config.centralLogin ? `on (issuer ${config.centralLogin.issuer}${config.centralLogin.kids ? `, ${config.centralLogin.kids.length} pinned kid(s)` : ""}${config.centralLogin.robloxClientId || config.centralLogin.robloxDiscoveryUrl ? ", Roblox settings pinned" : `, Roblox client id from the broker, discovery ${["localhost", "127.0.0.1", "[::1]"].includes(new URL(config.centralLogin.issuer).hostname) ? "from the local broker" : "Roblox's own"}`})` : "off"}`,
 		`admin allow list=${config.adminAllowIps ? `${config.adminAllowIps.length} rule(s)` : "off"}`,
 		`trust proxy=${config.trustProxy || "off"}${config.trustedProxies ? ` (from ${config.trustedProxies.length} proxy rule(s))` : ""}`,
 		`cloudflare=${config.cloudflareIps ? "on" : "off"}`,

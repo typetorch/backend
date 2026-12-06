@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppShell } from "@/components/AppShell";
-import { api, ApiError } from "@/lib/api";
+import { api } from "@/lib/api";
 import { AuthProvider } from "@/lib/auth";
 import { reloadCollapsed } from "@/lib/nav-state";
 import { ThemeProvider } from "@/lib/theme";

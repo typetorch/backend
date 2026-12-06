@@ -469,7 +469,7 @@ describe("mobile app tokens", () => {
 		expect((await h.call("/v1/admin/export/manifest", { headers: bearer(minted.token) })).status).toBe(403);
 		// A viewer key's token reads, changes nothing; the deprecated role says "web".
 		const read = await asJson(await h.call("/v1/auth/mobile/token", tokenPost({ device: "y" }, bearer(viewer.key), ip)));
-		expect(read).toMatchObject({ user: { kind: "key", id: viewer.id } });
+		expect(read).toMatchObject({ role: "web", user: { kind: "key", id: viewer.id } });
 		expect((await h.call("/v1/fleet/servers", { headers: bearer(read.token) })).status).toBe(200);
 		expect((await h.call("/v1/admin/settings", { headers: bearer(read.token) })).status).toBe(403);
 		// Revoking the key ends its token at once.

@@ -148,7 +148,7 @@ const ROUTES: Route[] = [
 		roles: ["open"],
 		summary: "Who am I",
 		description:
-			'`{ ok, role: "game" | "admin" | "web" | "lookup", via, permissions: string[], roles: string[], user?, key?: { id, name, role, roles, builtIn }, mobile?: { id, expiresAt }, service, version, parts: { analytics, fleet }, game: { universeId, label }, dashboard?, untrustedOwner?, trustWithToken? }`; the lookup token also gets `routes`; `401 { login: { token, roblox, typetorch?, dashboard? }, game: { universeId, label }, mobileLogin }` without valid credentials (`game.universeId`: TYPETORCH_UNIVERSE_ID or null; `mobileLogin`: the app\'s browser sign-in is on). Rate limited.',
+			'`{ ok, role: "game" | "admin" | "web" | "lookup", via, permissions: string[], roles: string[], user?, key?: { id, name, role, roles, builtIn }, mobile?: { id, expiresAt }, service, version, parts: { analytics, fleet }, game: { universeId, label }, dashboard? }`; the lookup token also gets `routes`; `401 { login: { token, roblox, typetorch?, dashboard? }, game: { universeId, label }, mobileLogin }` without valid credentials (`game.universeId`: TYPETORCH_UNIVERSE_ID or null; `mobileLogin`: the app\'s browser sign-in is on). Rate limited.',
 	},
 	{
 		method: "get",
@@ -360,7 +360,7 @@ const ROUTES: Route[] = [
 		description: "`role` (one name: a role, or a plans/31 name: game = fleet, lookup, support, analyst, admin) is still accepted instead of `roles`. A caller gives only permissions it holds itself (403 otherwise).",
 		body: obj({ name: str(), roles: arr(str(), "role names (GET /v1/admin/roles)"), role: str("one role name (deprecated alias)"), expiresDays: int("1..3650") }, ["name"]),
 	},
-	{ method: "patch", path: "/v1/admin/keys/{id}", tag: "admin", roles: ["admin"], summary: "Change a key's roles: `{ ok, key }`. Built-in keys answer 400; the key you call with, 403", params: [p("id", "the key id")], body: obj({ roles: arr(str()), role: str("one role name (deprecated alias)") }) },
+	{ method: "patch", path: "/v1/admin/keys/{id}", tag: "admin", roles: ["admin"], summary: "Change a key's roles: `{ ok, key }`. The key you call with answers 403", params: [p("id", "the key id")], body: obj({ roles: arr(str()), role: str("one role name (deprecated alias)") }) },
 	{ method: "delete", path: "/v1/admin/keys/{id}", tag: "admin", roles: ["admin"], summary: "Revoke a key (built-in ids answer 400; the key you call with, 403)", params: [p("id", "the key id")] },
 	{
 		method: "get",
@@ -1016,7 +1016,7 @@ export function openApiSpec(o: DocsOptions = {}): Schema {
 			version: PACKAGE.version,
 			summary: "Fleet status, analytics, error logs, an event bus and the web explorer for a TypeTorch game.",
 			description:
-				"One server for everything a TypeTorch game needs from the outside. Every caller holds permissions from its roles (`x-permission` on each route): game servers write with the fleet key (`TYPETORCH_FLEET_KEY`, also read as `TYPETORCH_API_KEY`: role fleet); the CLI reads and manages with the admin key (`TYPETORCH_ADMIN_TOKEN`: role admin); API keys `ttk_...` have roles; users (Roblox accounts) sign in to the explorer and the app with their roles' permissions; `TYPETORCH_LOOKUP_TOKEN` (role lookup) reaches `GET /v1/identity/resolve` only. " +
+				"One server for everything a TypeTorch game needs from the outside. Every caller holds permissions from its roles (`x-permission` on each route): game servers write with a fleet API key (role fleet, e.g. the one saved from `TYPETORCH_API_KEY`); the CLI reads and manages with an admin key (e.g. the one saved from `TYPETORCH_ADMIN_TOKEN`); users (Roblox accounts) sign in to the explorer and the app with their roles' permissions; a key with only the lookup role reaches `GET /v1/identity/resolve` only. " +
 				"Every route under /v1 is also reachable as /api/v1/... (the explorer's prefix). The full reference is the README: https://github.com/typetorch/backend#readme",
 			license: { name: "MIT", identifier: "MIT" },
 		},

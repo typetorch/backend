@@ -2711,7 +2711,7 @@ export interface SettingsView {
 	robloxSignIn: boolean;
 	/** Sign in with typetorch.dev (missing on backends before it). */
 	centralLogin?: CentralLoginInfo;
-	/** On a save: the keys that changed, and browser token sessions ended (token login turned off). */
+	/** On a save: the keys that changed, and browser sessions made with an API key that ended (API key login turned off). */
 	changed?: string[];
 	sessionsEnded?: number;
 }

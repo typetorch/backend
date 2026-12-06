@@ -6,7 +6,7 @@ debug bundles, offline history), error logs, performance, raw queries / read-onl
 React + TypeScript + Tailwind + shadcn/ui; no SSR.
 
 It lives in the backend repo (`web/`) and ships with it: `bun run web:install && bun run web:build` in the repo root (or
-the Docker image) builds it into `web/dist`, and the backend serves it at `/`, where people sign in (the admin token,
+the Docker image) builds it into `web/dist`, and the backend serves it at `/`, where people sign in (an API key,
 Sign in with Roblox, or Sign in with typetorch.dev; see the backend README). This README is about working on it.
 
 ## Run it
@@ -33,7 +33,7 @@ The dev and preview servers proxy `/api/...` to the backend (`server/proxy.ts`, 
 Without a token every `/api` call answers 503 (the script warns at start when there is no `--game`).
 
 **The token never reaches the browser.** The page calls `/api/...`; the proxy forwards it to the backend and adds
-`Authorization: Bearer <admin token>`. With the proxy there is no login page: `GET /v1/auth/check` answers `admin`. Because
+`Authorization: Bearer <the token>`. With the proxy there is no login page: `GET /v1/auth/check` answers `admin`. Because
 any other page open in the same browser could also send requests to localhost, a guard runs first: only the routes in
 `ALLOWED_ROUTES` (`server/proxy.ts`: the queries, SQL, rollups, storage, identity lookups and backfill, error kinds, the
 live stream, the fleet lists, marks and streams, one server's page with its metrics and remote debug watch / commands /
@@ -64,7 +64,7 @@ backend's rule): up to an hour per minute, up to 6 hours per 5 minutes, up to a 
 | Errors | error kinds in the window (realm, branch, artifact filter, text search) with counts, players and sparklines; a row opens the kind in a side sheet (`?fp=`) with its stack, series, the players who hit it (each linking to their page), the servers that reported it (each linking to its page) and its builds (each linking to this page filtered to it and to its deploy page, `/deploys/<seq>`, when the window's deploy marks name the build, else to the Performance page with its deploy marks); "vs previous period" compares the count tiles with the window before | `/v1/errors`, `/v1/errors/<fp>`, `/v1/errors/<fp>/players` |
 | Performance | client fps / memory / ping and server TPS / memory / players over time, by device class, input, screen size, branch or build, p10 / p50 / p90 / p99 (p99 marked worst); orange / red flags on possible problems (`lib/perf-thresholds.ts`); deploy marks on every chart (hover: what it was; click: filter to that build); compare builds or before vs after a mark; "vs previous period": a tile per metric against the period before and, ungrouped, a dashed previous-period line on each chart; live servers' TPS and memory with each one's history; a Step picker | `perf-client`, `perf-server`, `perf-compare`, `/v1/fleet/marks`, `/v1/fleet/servers/<job>/metrics` |
 | Query | any named query with JSON filters/options (raw JSON), and read-only SQL over `events` / `recordings`; saved queries (`?saved=<id>`): pick one to load and run it, owners name, save, "Save as new", show as a table / bar / line chart, pin to the Overview and delete; the result as the picked chart over the table | `/v1/query/*`, `/v1/sql`, `/v1/saved-queries` |
-| Settings | the backend's runtime settings (alert webhook as set / not set, format and levels, backend alert rules with each rule's state on the last run, admin allow list, token login, rate limits, retention): source badge per field (Dashboard / Env / Default), bounds checked before saving, Reset to env, Send test alert, recent changes, the env-only names. Through the dev proxy it is read only | `/v1/admin/settings` |
+| Settings | the backend's runtime settings (alert webhook as set / not set, format and levels, backend alert rules with each rule's state on the last run, admin allow list, API key login, rate limits, retention): source badge per field (Dashboard / Env / Default), bounds checked before saving, Reset to env, Send test alert, recent changes, the env-only names. Through the dev proxy it is read only | `/v1/admin/settings` |
 
 Graphs are drawn with React Flow and laid out by dagre (left to right; top to bottom in a narrow column), edges labelled
 "count · average time before the move" (one session: #1, #2, ... in order), width by count, moves back to an earlier

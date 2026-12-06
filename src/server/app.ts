@@ -2832,7 +2832,9 @@ ${goesTo}
 		noteAudit(req, { actor: actorOfUser(record.user), role: record.role, via: "bearer", action, outcome: "ok", details: { mobile: record.id, device: record.device, role: record.role, ...details } });
 		log(`mobile app token ${record.id} ${replacing ? `refreshed (was ${replacing.id})` : "made"} for ${actorOfUser(record.user).label}, role ${record.role}`);
 		// `role` (deprecated) as auth/check says it: "web" for a user whose roles only read.
-		const shownRole = record.role === "admin" && record.user.kind === "roblox" && !auth.robloxHoldsMoreThanReadOnly(record.user.userId) ? "web" : record.role;
+		// "web" for a key too, unless it holds every permission.
+		const readsOnly = record.user.kind === "roblox" ? !auth.robloxHoldsMoreThanReadOnly(record.user.userId) : legacyRole(auth.userGrants(record.user, record.role)?.permissions ?? new Set()) !== "admin";
+		const shownRole = record.role === "admin" && readsOnly ? "web" : record.role;
 		return json(200, { token, id: record.id, expiresAt: view.expiresAt, role: shownRole, user: view.user });
 	}
 
@@ -4095,7 +4097,7 @@ ${goesTo}
 		if (path === "/v1/auth/logout") return method === "POST" ? logout(req) : json(405, { error: "POST only" });
 		if (path === "/v1/auth/roblox/start") return method === "GET" ? robloxStart(req, ip) : json(405, { error: "GET only" });
 		if (path === "/v1/auth/roblox/callback") return method === "GET" ? robloxCallback(req, url, ip) : json(405, { error: "GET only" });
-		// Sign in with typetorch.dev, blessing a device, the origin challenge (404 while TYPETORCH_CENTRAL_LOGIN is off).
+		// Sign in with typetorch.dev, the origin challenge (404 while TYPETORCH_CENTRAL_LOGIN is off).
 		if (path === `${CENTRAL_PATH}/start`) return method === "GET" ? centralStart(req, ip) : json(405, { error: "GET only" });
 		if (path === `${CENTRAL_PATH}/callback`) return method === "GET" ? centralCallback(req, url, ip) : json(405, { error: "GET only" });
 		// Browser blessing was removed (released clients hear 410, whoever asks).

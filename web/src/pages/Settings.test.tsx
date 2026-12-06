@@ -143,7 +143,7 @@ describe("Settings page", () => {
 		expect((within(row("adminAllowIps")).getByLabelText("Admin allow list") as HTMLTextAreaElement).value).toContain("198.51.100.2");
 	});
 
-	it("the token login can only be turned off from a Roblox session", async () => {
+	it("API key login can only be turned off from a Roblox session", async () => {
 		mount();
 		const off = within(await findRow("tokenLogin")).getByRole("radio", { name: "Off" }) as HTMLButtonElement;
 		expect(off.disabled).toBe(true);

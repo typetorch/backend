@@ -3,9 +3,8 @@
  * just reloads (the explorer's signOut goes to "/", which signs in again).
  *
  *   GET  /v1/auth/check   the owner session (src/server/app.ts authCheck)
- *   POST /v1/auth/login   { ok, role: admin } (the token form never shows, but answer it anyway)
+ *   POST /v1/auth/login   { ok, role: admin } (the API key form never shows, but answer it anyway)
  *   POST /v1/auth/logout  { ok: true }
- *   POST /auth/device     trusting this browser: already trusted
  *   GET  /healthz         the admin view (the sidebar's "connected · N live rows")
  */
 import type { AuthInfo, Health } from "@/lib/types";
@@ -29,7 +28,6 @@ export const OWNER_SESSION: AuthInfo = {
 route<AuthInfo>("GET", "/v1/auth/check", () => OWNER_SESSION);
 route<AuthInfo>("POST", "/v1/auth/login", () => OWNER_SESSION);
 route<{ ok: boolean }>("POST", "/v1/auth/logout", () => ({ ok: true }));
-route<{ ok: boolean; blessed: boolean; upgraded?: boolean }>("POST", "/auth/device", () => ({ ok: true, blessed: true }));
 
 route<Health>("GET", "/healthz", async () => {
 	const p = await pack();
