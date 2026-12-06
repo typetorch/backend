@@ -51,7 +51,7 @@
  *   GET  /v1/fleet/servers/<job>;  POST .../watch | .../commands;  GET .../commands/<id>;  GET /v1/fleet/debug/audit
  *        remote debug (plans/25, fleet/remote-debug-http.ts; the game side: GET /v1/fleet/commands, POST /v1/fleet/results
  *        with the API key)
- *   GET  /v1/access, PUT /v1/access { seq, owners } (admin token only): the owners who may sign in with Roblox
+ *   GET  /v1/access (the CLI's last owner list), PUT /v1/access (deprecated: answers { ok, ignored } and changes nothing)
  *   POST /v1/erasure                Roblox Right to Erasure webhook (signed), or { pid | pids } with the admin token
  *   GET|PUT /v1/notify/config, GET /v1/notify/status | user | recent | users, PUT /v1/notify/keys, POST /v1/notify/test | send   (owners;
  *                                   experience notifications, plans/29: the pushed config, the queue, the signing keys, sends)
@@ -62,7 +62,7 @@
  *   GET|POST /v1/admin/roles, PATCH|DELETE /v1/admin/roles/<name>, GET|POST /v1/admin/users,
  *   PATCH|DELETE /v1/admin/users/<userId>, GET /v1/admin/permissions   roles and users (plans/38, server/roles.ts)
  *
- *   permissions (plans/38, server/permissions.ts): every caller (env keys, `ttk_` keys, sessions, mobile app tokens)
+ *   permissions (plans/38, server/permissions.ts): every caller (API keys, sessions, mobile app tokens)
  *   holds its groups' permissions; each route needs one (ROUTES), checked by `authorize` before any handler; outside it
  *   403 { error, need }; `keys.ratePerMinute` per named key.
  *   GET  /v1/admin/settings         runtime settings (server/runtime-settings.ts): values, sources, bounds, audit; secrets as set/not set
@@ -72,8 +72,8 @@
  *   GET  /v1/admin/stats?window=1m|5m|15m|1h   server metrics (server/metrics.ts): requests, queries, inserts per second,
  *                                   latency percentiles, memory, CPU, per route group (the explorer's Backend stats page),
  *                                   `ingest` { busy, inflight, lastBusyAt } (plans/35 D, server/busy.ts)
- *   GET  /v1/admin/export/manifest | rows | hash | fleet | erased   the export API (plans/35 A, server/export.ts): the admin
- *                                   token as a Bearer only (never a browser session or the web role); one at a time
+ *   GET  /v1/admin/export/manifest | rows | hash | fleet | erased   the export API (plans/35 A, server/export.ts):
+ *                                   data:manage; one at a time
  *   GET|POST /v1/admin/migrate      the migration job (plans/35 A, server/migrate.ts): status; start / pause / resume / cancel
  *
  *   open
@@ -81,22 +81,21 @@
  *   GET  /openapi.json | /docs | /llms.txt   the OpenAPI spec, Swagger UI over it, llms.txt (openapi.ts; the allow list's addresses)
  *   GET  /v1/auth/check             which role the credentials have and which parts run (no side effects); 401 says which logins are on;
  *                                   both carry `dashboard` (the typetorch.dev broker's origin) while that login is on
- *   POST /v1/auth/login | logout    explorer session by pasting the admin token
- *   GET  /v1/auth/roblox/start | callback   Sign in with Roblox (owners only)
+ *   POST /v1/auth/login | logout    explorer session by pasting an API key that reads (the API key login)
+ *   GET  /v1/auth/roblox/start | callback   Sign in with Roblox (users only)
  *   Sign in with typetorch.dev (TYPETORCH_CENTRAL_LOGIN=on, else 404; plans typetorch-dev-login):
- *   GET  /auth/typetorch/start | callback   the broker login (owners: admin on a blessed device, else web or refused)
- *   POST /auth/device { token }     the admin token once blesses this browser (device cookie)
- *   GET  /auth/bless/challenge, GET /auth/bless?challenge=&sig=   the CLI's link signed by the game's signing key
- *   Mobile app (README "Mobile app"; mobile-tokens.ts): `ttm_` Bearer tokens with the admin or web role of their sign-in
+ *   GET  /auth/typetorch/start | callback   the broker login (users: their roles)
+ *   POST /auth/device, GET /auth/bless/challenge, GET /auth/bless, GET|PUT /v1/access/keys, GET /v1/admin/devices,
+ *   DELETE /v1/admin/devices/<id>   410 blessing_removed (browser blessing was removed)
+ *   Mobile app (README "Mobile app"; mobile-tokens.ts): `ttm_` Bearer tokens with the roles of their sign-in
  *   GET  /auth/mobile/start?redirect_uri=typetorch://..&state=&code_challenge=&code_challenge_method=S256&device=
  *                                   the app's sign-in in the phone's browser (through the login above), then
  *   GET | POST /auth/mobile/consent the consent page; Continue -> redirect_uri?code=&state= (one-time, 60 s)
- *   POST /v1/auth/mobile/token      { code, code_verifier } or the admin token as Bearer + { device } -> { token, id, expiresAt, role, user }
+ *   POST /v1/auth/mobile/token      { code, code_verifier } or an API key that reads as Bearer + { device } -> { token, id, expiresAt, role, user }
  *   POST /v1/auth/mobile/refresh | logout   (a mobile token) a new token, the old one revoked | revoke this one
  *   GET  /v1/auth/mobile/tokens, DELETE /v1/auth/mobile/tokens/<id>   admin: all; web: its own
  *   GET  /api/typetorch/challenge/<token>   the origin challenge, only while a report is pending
- *   GET  /v1/admin/devices, DELETE /v1/admin/devices/<id>, GET|PUT /v1/access/keys (PUT: admin token only),
- *   POST /v1/central/report         owners only
+ *   POST /v1/central/report         access:manage
  *   GET  /                          the built explorer (web/dist) and its files
  *
  * The explorer calls /api/<route> (its dev proxy's prefix); the backend takes that prefix off, so one build works both ways.
@@ -139,8 +138,8 @@ import { runtimeName, serve, type Served } from "../runtime.ts";
 import { validateSettings } from "../settings.ts";
 import { BatchShapeError, validateBatch } from "../validate.ts";
 import { PACKAGE } from "../version.ts";
-import { AccessError, AccessStore } from "./access.ts";
-import { KeyError, KeyStore, type CallerKey } from "./keys.ts";
+import { AccessStore } from "./access.ts";
+import { ENV_KEYS, KeyError, KeyStore, type CallerKey, type EnvOrigin } from "./keys.ts";
 import { metaGet, metaSet, parseUserId, RoleError, RoleStore, UserStore, type UserInfo } from "./roles.ts";
 import { can, isPermission, legacyRole, PERMISSION_INFO, PERMISSIONS, pathRules, ROUTES, ruleFor, READ_ONLY_PERMISSIONS, type Permission, type RouteRule } from "./permissions.ts";
 import { NAMES_MAX } from "../queries/player-support.ts";
@@ -169,7 +168,6 @@ import { DOCS_CSP, SWAGGER_INIT, llmsTxt, openApiSpec, swaggerPage } from "./ope
 import { OAuthError, RobloxOAuth } from "./roblox-oauth.ts";
 import { CentralLogin } from "./central-login.ts";
 import { CentralReporter, type ReportResult } from "./central-report.ts";
-import { BlessKeys, DEVICE_COOKIE, DEVICE_LIFE_MS, DeviceStore, agentLabel } from "./devices.ts";
 import { InstanceKey } from "./instance-key.ts";
 import { RobloxPlace } from "./roblox-place.ts";
 import { MAX_PRODUCT_IDS, parseIdList, RobloxProducts } from "./roblox-products.ts";
@@ -289,7 +287,7 @@ export interface App {
 	/** The explorer's session store (tests make sessions directly, e.g. a viewer's without Roblox in the loop). */
 	readonly sessions: Sessions;
 	/** Sign in with typetorch.dev (TYPETORCH_CENTRAL_LOGIN=on): this backend's fingerprint and the origin report. */
-	readonly central?: { readonly fingerprint: string; report(): Promise<ReportResult>; readonly devices: DeviceStore };
+	readonly central?: { readonly fingerprint: string; report(): Promise<ReportResult> };
 	handle(req: Request, ip?: string): Promise<Response>;
 	/** One loader tick. */
 	load(): Promise<{ files: number; rows: number }>;
@@ -707,29 +705,53 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	live.start();
 
 	// Auth -------------------------------------------------------------------------------------------------------------
-	const sessions = new Sessions({ adminToken: config.adminToken, maxMs: config.sessionMaxMs, file: join(config.dataDir, "sessions.json"), clock });
-	// Named API keys (plans/31) in the fleet SQLite file; the secrets made here go on the audit's redaction list.
+	/** Who an explorer session or app token made with the admin token before API keys is now (set below, from the keys). */
+	let legacyAdminUser: SessionUser | undefined;
+	const sessions = new Sessions({ ...(config.adminToken ? { legacyAdminToken: config.adminToken } : {}), legacyTokenUser: () => legacyAdminUser, maxMs: config.sessionMaxMs, file: join(config.dataDir, "sessions.json"), clock });
 	// Plans/38: users, roles, permissions and API keys, all in the fleet SQLite file (roles.ts, keys.ts).
 	const roles = await RoleStore.open(sqlite, clock);
 	const users = await UserStore.open(sqlite, roles, clock);
 	const keys = await KeyStore.open(sqlite, roles, clock);
 	await migrateLegacyAccess();
 	mirrorLegacyOwners();
+	await importEnvKeys();
 	const auth = new Auth({
 		keys,
-		adminToken: config.adminToken,
-		apiKeys: config.apiKeys,
-		...(config.lookupToken ? { lookupToken: config.lookupToken } : {}),
 		sessions,
 		permissionsOf: (names) => roles.permissionsOf(names),
 		userRoles: (id) => users.rolesOf(id),
 		tokenLogin: () => runtime.get("tokenLogin"),
-		// `central` is made below; this runs per request, after it.
-		deviceActive: (id) => central?.devices.has(id) ?? true,
 		mobileTokens,
 	});
-	/** The token login turned off: the mobile app tokens made with the admin token end like its explorer sessions. */
-	const endTokenMobileTokens = () => mobileTokens.revokeWhere((t) => t.user.kind === "token", "token login turned off").catch(() => 0);
+	/** The API key login turned off: the app tokens made by pasting a key end like its explorer sessions. */
+	const endTokenMobileTokens = () => mobileTokens.revokeWhere((t) => t.user.kind === "key", "API key login turned off").catch(() => 0);
+	/**
+	 * The env tokens become API keys (keys.ts importEnv): each value that is set and not yet in the table is saved; a
+	 * revoked one stays revoked. Logs key ids only. Then the sessions and app tokens made with the admin token before API
+	 * keys follow the key saved from it, and with no way in at all, one line says how to make one.
+	 */
+	async function importEnvKeys(): Promise<void> {
+		const values: { origin: EnvOrigin; value: string }[] = [];
+		if (config.adminToken) values.push({ origin: "env:admin", value: config.adminToken });
+		if (config.apiKeys[0]) values.push({ origin: "env:fleet", value: config.apiKeys[0] });
+		if (config.apiKeys[1]) values.push({ origin: "env:fleet-previous", value: config.apiKeys[1] });
+		if (config.lookupToken) values.push({ origin: "env:lookup", value: config.lookupToken });
+		for (const r of await keys.importEnv(values)) {
+			const env = ENV_KEYS[r.origin].env;
+			if (r.state === "saved") log(`access: ${env} saved as API key ${r.id} (${ENV_KEYS[r.origin].name})`);
+			else if (r.state === "revoked") log(`warning: ${env} is API key ${r.id}, which was revoked: that value no longer works. Set a new random value and restart to make a new key (or remove it)`);
+		}
+		const adminId = config.adminToken ? keys.idOfValue(config.adminToken) : undefined;
+		const adminKey = adminId ? keys.byId(adminId) : undefined;
+		legacyAdminUser = adminKey ? { kind: "key", id: adminKey.id, name: adminKey.name } : undefined;
+		const moved = await mobileTokens.adoptAdminTokenRows(config.adminToken ? Sessions.hashToken(config.adminToken) : undefined, adminKey);
+		if (moved.adopted || moved.revoked) log(`access: mobile app tokens made with the admin token: ${moved.adopted} now follow API key ${adminKey?.id ?? "-"}, ${moved.revoked} revoked (made with another admin token)`);
+		const adminUser = users.ids().some((id) => {
+			const held = users.permissionsOf(id);
+			return held.has("access:manage");
+		});
+		if (!adminUser && !keys.anyActiveWith(["access:manage"])) log("access: no admin user and no admin API key yet: set TYPETORCH_ADMIN_TOKEN to a random value (openssl rand -hex 32) and restart; it is saved as an admin API key");
+	}
 	/**
 	 * The sweep after any change to users, roles or keys: everyone who holds nothing any more (a removed user, the last
 	 * role taken away, a role cut down to nothing, a revoked key) loses their explorer sessions, their mobile app tokens
@@ -738,8 +760,8 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	 */
 	async function endLostAccess(): Promise<number> {
 		mirrorLegacyOwners();
-		const ended = sessions.endWhere((s) => (s.user.kind === "roblox" || s.user.kind === "key") && auth.userGrants(s.user, s.role) === undefined);
-		const revoked = await mobileTokens.revokeWhere((t) => t.user.kind === "roblox" && auth.userGrants(t.user, t.role) === undefined, "no longer a user").catch(() => 0);
+		const ended = sessions.endWhere((s) => auth.userGrants(s.user, s.role) === undefined);
+		const revoked = await mobileTokens.revokeWhere((t) => auth.userGrants(t.user, t.role) === undefined, "no access left").catch(() => 0);
 		return ended + revoked;
 	}
 	/** access.json's owners for an older build: the users holding every permission now (see endLostAccess). */
@@ -790,8 +812,8 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	const oauth = config.robloxOAuth && config.publicUrl
 		? new RobloxOAuth({ clientId: config.robloxOAuth.clientId, clientSecret: config.robloxOAuth.clientSecret, redirectUri: `${config.publicUrl}/v1/auth/roblox/callback`, clock, ...(options.fetch ? { fetch: options.fetch } : {}) })
 		: undefined;
-	// Sign in with typetorch.dev (off unless TYPETORCH_CENTRAL_LOGIN=on): the instance key, the login, the origin report,
-	// blessed devices and the signing keys a blessing link may use. Off: none of it exists and its routes answer 404.
+	// Sign in with typetorch.dev (TYPETORCH_CENTRAL_LOGIN): the instance key, the login, the origin report. Off: none of it
+	// exists and its routes answer 404.
 	const central = (() => {
 		const c = config.centralLogin;
 		if (!c || !config.publicUrl) return undefined;
@@ -812,11 +834,8 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 				clock,
 			}),
 			reporter: new CentralReporter({ issuer: c.issuer, key, origin: config.publicUrl, label: c.label, clock, log, ...(options.fetch ? { fetch: options.fetch } : {}), ...(options.reportSleep ? { sleep: options.reportSleep } : {}) }),
-			devices: DeviceStore.at(config.dataDir, clock),
-			blessKeys: BlessKeys.at(config.dataDir, clock),
 		};
 	})();
-	const adminTokenHash = Sessions.hashToken(config.adminToken);
 
 	// Plans/35 D: the busy 503 on POST /v1/ingest (both limits are runtime settings, 0 = off).
 	const busy = new IngestBusy({
@@ -937,7 +956,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		},
 	});
 	/** The caller for per-caller work limits: a key's id, a Roblox user, the env token, else the address. Never a secret. */
-	const workerId = (p: SignedIn, ip: string): string => (p.user.kind === "key" ? `key:${p.user.id}` : p.user.kind === "roblox" ? `user:${p.user.userId}` : p.user.kind === "token" ? "token" : `ip:${ip}`);
+	const workerId = (p: SignedIn, ip: string): string => (p.user.kind === "key" ? `key:${p.user.id}` : p.user.kind === "roblox" ? `user:${p.user.userId}` : `ip:${ip}`);
 	installAnimStore(anims);
 	const maps = new MapStore({ dataDir: config.dataDir, clock, log, noteImages: (ids) => images.note(ids), ...(options.fetch ? { fetch: options.fetch } : {}), ...options.mapExport });
 	const assetsLimiter = new RateLimiter(1200, clock);
@@ -1543,7 +1562,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		if (!principal) return json(401, { error: "admin token required" });
 		const user = "user" in principal ? principal.user : undefined;
 		const key = principal.via === "bearer" ? principal.key : undefined;
-		const caller = user?.kind === "roblox" ? `member ${user.userId}` : key?.id === "env:admin" ? "admin token" : key?.id === "env:lookup" ? "lookup token" : key ? `key ${key.name}` : "admin token";
+		const caller = user?.kind === "roblox" ? `member ${user.userId}` : key?.origin === "env:admin" ? "admin token" : key?.origin === "env:lookup" ? "lookup token" : key ? `key ${key.name}` : "admin token";
 		if (req.method !== "GET") return json(405, { error: "GET only" });
 		if (!resolveLimiter.take(ip)) return tooMany(resolveLimiter.retryAfter(ip));
 		const list = (name: string) => [...new Set(url.searchParams.getAll(name).flatMap((v) => v.split(",")).map((v) => v.trim()).filter(Boolean))];
@@ -2251,8 +2270,6 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 				fingerprint: central.key.fingerprint,
 				issuer: central.config.issuer,
 				report: last ? { at: new Date(last.at).toISOString(), result: last.result, ...(last.status !== undefined ? { status: last.status } : {}) } : "not yet",
-				devices: central.devices.size,
-				blessKeys: central.blessKeys.size,
 			};
 		}
 		return json(200, out);
@@ -2298,8 +2315,6 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		return setCookie(SESSION_COOKIE, value, { secure: secureCookie(req), sameSite: "Strict", maxAgeSeconds: config.sessionMaxMs / 1000 });
 	}
 	const describeUser = (p: Principal) => ("user" in p ? p.user : undefined);
-	/** The admin token itself as a Bearer (the CLI): not a session, not a mobile app token (even one made with it). */
-	const isAdminToken = (p: Principal) => p.via === "bearer" && p.role === "admin" && !p.mobile && p.user.kind === "token";
 	/** Which game this backend is for, so the mobile app can match a backend to a Roblox universe. */
 	const gameInfo = () => ({ universeId: config.universeId ?? null, label: central?.config.label ?? (config.publicUrl ? new URL(config.publicUrl).host : null) });
 
@@ -2344,7 +2359,6 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 				parts,
 				game: gameInfo(),
 				...dashboard(),
-				...untrustedOwner(principal),
 			});
 		}
 		const dead = deadMobile(req);
@@ -2353,24 +2367,9 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		return json(401, { error: "sign in required", login: loginOptions(), game: gameInfo(), mobileLogin: mobileLoginPath() !== undefined });
 	}
 
-	/**
-	 * `untrustedOwner` (the name kept for clients): this read-only session belongs to a user whose roles give more than
-	 * read-only, signed in with typetorch.dev on a browser that was never blessed, so the explorer can say why and offer
-	 * "Trust this browser". Never for a user who only reads anyway, and never while blessing is not required
-	 * (TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin). `trustWithToken`: whether
-	 * POST /auth/device takes the admin token here (the token login is on); otherwise `typetorch backend bless`. Nothing is
-	 * granted by the flag itself: blessing this browser (either way) upgrades this session to admin in place.
-	 */
-	function untrustedOwner(principal: Principal): { untrustedOwner?: true; trustWithToken?: boolean } {
-		if (!central || central.config.unblessed === "admin" || principal.role !== "web" || principal.via !== "cookie") return {};
-		const user = principal.user;
-		if (user.kind !== "roblox" || user.login !== "typetorch.dev" || !auth.robloxHoldsMoreThanReadOnly(user.userId)) return {};
-		return { untrustedOwner: true, trustWithToken: runtime.get("tokenLogin") };
-	}
-
 	async function login(req: Request, ip: string): Promise<Response> {
 		if (!adminIpOk(ip)) return notFound();
-		if (!runtime.get("tokenLogin")) return json(404, { error: "token login is off on this server" });
+		if (!runtime.get("tokenLogin")) return json(404, { error: "API key login is off on this server" });
 		const blocked = blockedResponse(ip);
 		if (blocked) return blocked;
 		const problem = cookieMutationProblem(req, proxyOpts);
@@ -2383,26 +2382,21 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		} catch {
 			return json(400, { error: "body is not JSON" });
 		}
-		// Plans/38: a named key that reads the explorer may be pasted too; its session follows the key (revoked = ended).
-		const named = typeof token === "string" && KeyStore.looksLikeKey(token) ? keys.resolve(token) : undefined;
-		if (named) {
-			const grants = auth.grants(named.roles);
-			if (!grants.permissions.has("explorer:read")) return json(403, { error: "this key can't read the explorer (its roles don't give explorer:read): sign in with Roblox or use a key that reads" });
-			authFailures.reset(ip);
-			const user: SessionUser = { kind: "key", id: named.id, name: named.name };
-			const role = legacyRole(grants.permissions) === "admin" ? "admin" : "web";
-			const id = sessions.create(user, "admin");
-			noteSignIn(req, user, role, "token");
-			return json(200, { ok: true, role, via: "cookie", user, permissions: PERMISSIONS.filter((p) => grants.permissions.has(p)), roles: grants.roles }, { "set-cookie": sessionCookie(req, id) });
+		// Any active API key that reads the explorer (its roles give explorer:read); the session follows the key (revoked =
+		// ended). The env admin token is one (saved as a key at start).
+		const named = typeof token === "string" ? keys.resolve(token) : undefined;
+		if (!named) {
+			failedAuth(ip, "API key login", "token");
+			return json(401, { error: "unknown, revoked or expired API key" });
 		}
-		if (typeof token !== "string" || !tokenIn(token, [config.adminToken])) {
-			failedAuth(ip, "admin login", "token");
-			return json(401, { error: "wrong token" });
-		}
+		const grants = auth.grants(named.roles);
+		if (!grants.permissions.has("explorer:read")) return json(403, { error: "this API key can't read the explorer (its roles don't give explorer:read): sign in with Roblox or use a key that reads", need: "explorer:read" });
 		authFailures.reset(ip);
-		const id = sessions.create({ kind: "token" });
-		noteSignIn(req, { kind: "token" }, "admin", "token");
-		return json(200, { ok: true, role: "admin", via: "cookie", user: { kind: "token" }, permissions: [...PERMISSIONS], roles: ["admin"] }, { "set-cookie": sessionCookie(req, id) });
+		const user: SessionUser = { kind: "key", id: named.id, name: named.name };
+		const role = legacyRole(grants.permissions) === "admin" ? "admin" : "web";
+		const id = sessions.create(user, "admin");
+		noteSignIn(req, user, role, "token");
+		return json(200, { ok: true, role, via: "cookie", user, permissions: PERMISSIONS.filter((p) => grants.permissions.has(p)), roles: grants.roles }, { "set-cookie": sessionCookie(req, id) });
 	}
 
 	function logout(req: Request): Response {
@@ -2456,7 +2450,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			}
 			const user: SessionUser = { kind: "roblox", userId: who.userId, name: who.name, ...(who.displayName ? { displayName: who.displayName } : {}), ...(who.avatar ? { avatar: who.avatar } : {}) };
 			// Started by the mobile app: no explorer session here, the consent page instead.
-			if (mobile) return mobileSignedIn(req, mobile, user, role, "roblox", undefined, [clear]);
+			if (mobile) return mobileSignedIn(req, mobile, user, role, "roblox", [clear]);
 			const id = sessions.create(user, role);
 			noteSignIn(req, user, role, "roblox");
 			return redirect("/", [clear, sessionCookie(req, id)]);
@@ -2475,9 +2469,8 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	// Sign in with typetorch.dev -----------------------------------------------------------------------------------------
 
 	const centralOff = () => json(404, { error: "Sign in with typetorch.dev is off on this server" });
-	function deviceCookie(req: Request, value: string): string {
-		return setCookie(DEVICE_COOKIE, value, { secure: secureCookie(req), sameSite: "Lax", maxAgeSeconds: DEVICE_LIFE_MS / 1000 });
-	}
+	/** Browser blessing was removed: its routes answer this for released clients. */
+	const blessingRemoved = () => json(410, { error: "blessing_removed", message: "Browser blessing was removed; a user's roles decide access." });
 
 	/** GET /auth/typetorch/start: state, nonce and a PKCE verifier, then off to typetorch.dev's /authorize. */
 	function centralStart(req: Request, ip: string): Response {
@@ -2493,9 +2486,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 
 	/**
 	 * GET /auth/typetorch/callback: redeem the code, check the broker's assertion and Roblox's ID token, then the role from
-	 * this backend's users (the per-game sign-in's code path). A user whose roles give more than read-only gets them in
-	 * full on a blessed device; on any other device what TYPETORCH_CENTRAL_LOGIN_UNBLESSED says (viewer, the default:
-	 * read-only at most; admin: their roles in full; or refused). A fresh session every time.
+	 * this backend's users (the per-game sign-in's code path): the user's roles, on any browser. A fresh session every time.
 	 */
 	async function centralCallback(req: Request, url: URL, ip: string): Promise<Response> {
 		if (!central) return centralOff();
@@ -2518,124 +2509,22 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			failedAuth(ip, `typetorch.dev login (Roblox user ${who.userId} is not a user here)`, "typetorch.dev");
 			return mobile ? mobileFailed(req, mobile, "not_owner", [clear]) : redirect("/?login_error=not_owner", [clear]);
 		}
-		let role = listed;
+		const role = listed;
 		const cookies = [clear];
-		let rotated: string | undefined;
-		// Device trust matters only for a user who can do more than read.
-		const needsTrust = auth.robloxHoldsMoreThanReadOnly(who.userId);
-		if (needsTrust) {
-			rotated = central.devices.use(readCookie(req, DEVICE_COOKIE), adminTokenHash);
-			if (rotated) cookies.push(deviceCookie(req, rotated));
-			else if (central.config.unblessed === "admin") {
-				// TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin: no device trust required; the user's roles, both signatures and
-				// the allow list already passed. The session is not tied to a device.
-			} else if (central.config.unblessed === "refuse") {
-				log(`login: typetorch.dev refused user ${who.userId} from ${ip}: this device was never blessed (TYPETORCH_CENTRAL_LOGIN_UNBLESSED=refuse)`);
-				noteAudit(req, { actor: actorOfUser({ kind: "roblox", userId: who.userId, name: who.name, login: "typetorch.dev" }), role: "none", via: "none", action: "sign-in", outcome: "refused", details: { method: "typetorch.dev", reason: "this browser was never trusted" } });
-				return mobile ? mobileFailed(req, mobile, "not_blessed", [clear]) : redirect("/?login_error=not_blessed", [clear]);
-			} else role = "web";
-		}
 		// Started by the mobile app: the same role this browser would get, no explorer session, the consent page instead.
-		// An owner's admin token from a trusted browser is tied to it (revoking the browser revokes the token).
 		if (mobile) {
 			authFailures.reset(ip);
 			const appUser: SessionUser = { kind: "roblox", userId: who.userId, name: who.name, login: "typetorch.dev" };
-			const blessed = role === "admin" && rotated ? rotated.slice(0, rotated.indexOf(".")) : undefined;
-			return mobileSignedIn(req, mobile, appUser, role, "typetorch.dev", blessed, cookies);
+			return mobileSignedIn(req, mobile, appUser, role, "typetorch.dev", cookies);
 		}
 		// Never reuse a session id from before the login.
 		sessions.destroy(readCookie(req, SESSION_COOKIE));
 		authFailures.reset(ip);
-		const deviceId = role === "admin" && rotated ? rotated.slice(0, rotated.indexOf(".")) : undefined;
 		const user: SessionUser = { kind: "roblox", userId: who.userId, name: who.name, ...(who.displayName ? { displayName: who.displayName } : {}), ...(who.avatar ? { avatar: who.avatar } : {}), login: "typetorch.dev" };
-		const id = sessions.create(user, role, undefined, deviceId);
-		noteSignIn(req, user, role, "typetorch.dev", { device: needsTrust ? (rotated ? "trusted" : "not trusted") : "n/a" });
-		log(`login: typetorch.dev user ${who.userId} ${role === "web" ? "read-only" : "full roles"}${needsTrust ? (rotated ? " (blessed device)" : role === "admin" ? " (unblessed device, TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin)" : " (a device that was never blessed: read-only)") : ""} from ${ip}`);
+		const id = sessions.create(user, role);
+		noteSignIn(req, user, role, "typetorch.dev");
+		log(`login: typetorch.dev user ${who.userId} from ${ip}`);
 		return redirect("/", [...cookies, sessionCookie(req, id)]);
-	}
-
-	/**
-	 * After a bless succeeds in a browser: when that same browser (its own session cookie) holds an owner's read-only
-	 * typetorch.dev session, upgrade it to admin as a fresh login would. The bless proved the admin token or the game's
-	 * signing key; the owner list is checked now. The old session id ends and a new one is issued (no fixation). Viewers,
-	 * token and per-game Roblox sessions, and sessions of other browsers are never touched. Returns the new session cookie.
-	 */
-	function upgradeBlessedSession(req: Request, deviceValue: string, ip: string): string | undefined {
-		const found = auth.cookieSession(req);
-		if (!found) return undefined;
-		const { session, cookie } = found;
-		const user = session.user;
-		if (session.role !== "web" || user.kind !== "roblox" || user.login !== "typetorch.dev") return undefined;
-		if (!auth.robloxHoldsMoreThanReadOnly(user.userId)) return undefined;
-		const deviceId = deviceValue.slice(0, deviceValue.indexOf("."));
-		sessions.destroy(cookie);
-		const id = sessions.create(user, "admin", undefined, deviceId);
-		log(`login: typetorch.dev user ${user.userId} upgraded to admin by blessing this browser from ${ip}`);
-		noteSignIn(req, user, "admin", "typetorch.dev", { upgraded: "read-only session became admin by trusting this browser" });
-		return sessionCookie(req, id);
-	}
-
-	/** POST /auth/device { token }: the admin token once on this browser blesses it (sets the device cookie). */
-	async function blessWithToken(req: Request, ip: string): Promise<Response> {
-		if (!central) return centralOff();
-		if (!adminIpOk(ip)) return notFound();
-		// The browser takes the admin token only while the token login is on; otherwise `typetorch backend bless`.
-		if (!runtime.get("tokenLogin")) return json(404, { error: "the token login is off on this server: bless this browser with `typetorch backend bless`" });
-		const blocked = blockedResponse(ip);
-		if (blocked) return blocked;
-		const problem = cookieMutationProblem(req, proxyOpts);
-		if (problem) return json(403, { error: problem });
-		if (!oauthLimiter.take(`device:${ip}`)) return tooMany(oauthLimiter.retryAfter(`device:${ip}`));
-		if (!/^application\/json\b/i.test(req.headers.get("content-type") ?? "")) return json(415, { error: "send JSON: { token }" });
-		const raw = await readCapped(req, 4096);
-		let token: unknown;
-		try {
-			token = raw ? (JSON.parse(Buffer.from(raw).toString("utf8")) as { token?: unknown }).token : undefined;
-		} catch {
-			return json(400, { error: "body is not JSON" });
-		}
-		if (typeof token !== "string" || !tokenIn(token, [config.adminToken])) {
-			failedAuth(ip, "device blessing (admin token)", "device");
-			return json(401, { error: "wrong token" });
-		}
-		authFailures.reset(ip);
-		const agent = agentLabel(req.headers.get("user-agent"));
-		const value = central.devices.bless("admin token", { tokenHash: adminTokenHash, ...(agent ? { agent } : {}) });
-		log(`device blessed with the admin token from ${ip}`);
-		noteAudit(req, { actor: { kind: "token", label: "admin token" }, role: "admin", via: "none", action: "device.trust", outcome: "ok", details: { method: "admin token", device: value.slice(0, value.indexOf(".")) } });
-		const upgraded = upgradeBlessedSession(req, value, ip);
-		const res = json(200, { ok: true, blessed: true, ...(upgraded ? { upgraded: true } : {}) }, { "set-cookie": deviceCookie(req, value) });
-		if (upgraded) res.headers.append("set-cookie", upgraded);
-		return res;
-	}
-
-	/** GET /auth/bless/challenge: a one-time challenge for `typetorch backend bless` to sign with the game's signing key. */
-	function blessChallenge(ip: string): Response {
-		if (!central) return centralOff();
-		if (!adminIpOk(ip)) return notFound();
-		if (!central.blessKeys.size) return json(404, { error: "no signing keys are known here: the CLI sends them with PUT /v1/access/keys" });
-		if (!oauthLimiter.take(`bless:${ip}`)) return tooMany(oauthLimiter.retryAfter(`bless:${ip}`));
-		return json(200, { challenge: central.blessKeys.challenge(), fingerprint: central.key.fingerprint, expires_in: 300 });
-	}
-
-	/** GET /auth/bless?challenge=&sig=: the CLI's signed link, opened in the browser to bless; single use. */
-	function blessWithLink(req: Request, url: URL, ip: string): Response {
-		if (!central) return centralOff();
-		if (!adminIpOk(ip)) return notFound();
-		const blocked = blockedResponse(ip);
-		if (blocked) return blocked;
-		if (!oauthLimiter.take(`bless:${ip}`)) return tooMany(oauthLimiter.retryAfter(`bless:${ip}`));
-		const ok = central.blessKeys.check(central.key.fingerprint, url.searchParams.get("challenge") ?? "", url.searchParams.get("sig") ?? "");
-		if (!ok) {
-			failedAuth(ip, "device blessing (signed link)", "device");
-			return redirect("/?login_error=bless");
-		}
-		const agent = agentLabel(req.headers.get("user-agent"));
-		const value = central.devices.bless("signing key", agent ? { agent } : {});
-		log(`device blessed with a signed link from ${ip}`);
-		noteAudit(req, { actor: { kind: "system", label: "game signing key" }, role: "admin", via: "signature", action: "device.trust", outcome: "ok", details: { method: "signed link", device: value.slice(0, value.indexOf(".")) } });
-		const upgraded = upgradeBlessedSession(req, value, ip);
-		return redirect("/?blessed=1", [deviceCookie(req, value), ...(upgraded ? [upgraded] : [])]);
 	}
 
 	// Mobile app sign-in (README "Mobile app") ---------------------------------------------------------------------------
@@ -2649,7 +2538,6 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		user: MobileUser;
 		role: AccessRole;
 		method: "roblox" | "typetorch.dev";
-		blessedDevice?: string;
 		/** The consent form's token (only this page knows it). */
 		form: string;
 	}
@@ -2784,7 +2672,7 @@ button.primary{background:var(--primary);color:var(--primary-fg);border-color:va
 		if (!/^[\x21-\x7e]{1,512}$/.test(state)) return mobilePage(400, "Can't sign in", "<p>The app's request has no valid <code>state</code>.</p>");
 		if (q.get("code_challenge_method") !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(challenge)) return mobilePage(400, "Can't sign in", "<p>The app's request needs a PKCE <code>code_challenge</code> with <code>code_challenge_method=S256</code>.</p>");
 		const login = mobileLoginPath();
-		if (!login) return mobilePage(404, "No browser sign-in here", "<p>This backend has neither Sign in with typetorch.dev nor Sign in with Roblox on. Sign the app in with the admin token instead.</p>");
+		if (!login) return mobilePage(404, "No browser sign-in here", "<p>This backend has neither Sign in with typetorch.dev nor Sign in with Roblox on. Sign the app in with an API key instead.</p>");
 		const now = clock();
 		sweepMobile(now);
 		// At most a few pending per address (its oldest go), and MOBILE_PENDING_MAX in all (the oldest go).
@@ -2797,10 +2685,10 @@ button.primary{background:var(--primary);color:var(--primary-fg);border-color:va
 	}
 
 	/** The browser login finished for an app sign-in: keep who and which role, then the consent page. */
-	function mobileSignedIn(req: Request, m: { key: string; pending: MobilePending }, user: MobileUser, given: AccessRole, method: MobileLogin["method"], blessedDevice: string | undefined, cookies: string[]): Response {
+	function mobileSignedIn(req: Request, m: { key: string; pending: MobilePending }, user: MobileUser, given: AccessRole, method: MobileLogin["method"], cookies: string[]): Response {
 		// A development build (Expo Go) reads only: an exp:// address could be someone else's development server.
 		const role: AccessRole = isDevRedirect(m.pending.redirectUri) ? "web" : given;
-		m.pending.login = { user, role, method, ...(blessedDevice ? { blessedDevice } : {}), form: randomBytes(24).toString("base64url") };
+		m.pending.login = { user, role, method, form: randomBytes(24).toString("base64url") };
 		noteAudit(req, { actor: actorOfUser(user), role, via: "none", action: "mobile.sign-in", outcome: "ok", details: { method, role, device: m.pending.device } });
 		return redirect(`${MOBILE_PATH}/consent`, cookies);
 	}
@@ -2850,7 +2738,7 @@ button.primary{background:var(--primary);color:var(--primary-fg);border-color:va
 		if (!m) return expiredPage(req);
 		const { login, device, redirectUri } = m.pending;
 		const label = gameInfo().label ?? "this backend";
-		const who = login.user.kind === "roblox" ? login.user.name : "the admin token";
+		const who = login.user.kind === "roblox" ? login.user.name : `the API key ${login.user.name}`;
 		// What the user's roles give under this sign-in's cap, in plain words (their roles decide, not the cap alone).
 		const grants = auth.userGrants(login.user, login.role);
 		const roleNamesText = (grants?.roles ?? []).join(", ").slice(0, 120) || "none";
@@ -2948,8 +2836,9 @@ ${goesTo}
 
 	/**
 	 * POST /v1/auth/mobile/token: `{ code, code_verifier, device? }` (the browser sign-in's one-time code and the PKCE
-	 * verifier), or the admin token as Bearer with `{ device }` (the app's "paste the admin token": it keeps the new token,
-	 * never the admin token).
+	 * verifier), or an API key as Bearer with `{ device }` (the app's "paste an API key": it keeps the new token, never the
+	 * key). Any active key whose roles give explorer:read (else 403 naming it); the token has the key's roles and dies
+	 * with the key. Off with the API key login (403).
 	 */
 	async function mobileToken(req: Request, ip: string): Promise<Response> {
 		if (!adminIpOk(ip)) return notFound();
@@ -2959,21 +2848,22 @@ ${goesTo}
 		const body = await smallJson(req);
 		if (body instanceof Response) return body;
 		if (bearer(req) !== undefined) {
-			if (!auth.hasAdminBearer(req)) {
+			const key = auth.bearerKey(req);
+			if (!key) {
 				if (auth.mobilePrincipal(req)) return json(400, { error: "a mobile app token renews itself with POST /v1/auth/mobile/refresh" });
-				// A named key never signs the mobile app in (a pasted key's explorer session follows the key; an app token would not).
-				if (auth.key(req)) return json(403, { error: "a named API key can't sign the mobile app in: use the admin token or the browser sign-in" });
-				failedAuth(ip, "mobile app token (admin token)", "bearer");
-				return json(401, { error: "wrong token" });
+				failedAuth(ip, "mobile app token (API key)", "bearer");
+				return json(401, { error: "unknown, revoked or expired API key" });
 			}
-			// Pasting the admin token into the app is the token login's mobile twin: off with it.
-			if (!runtime.get("tokenLogin")) return json(403, { error: "the token login is off on this server: sign the app in through the browser" });
-			return mintAnswer(req, { user: { kind: "token" }, role: "admin", device: deviceName(body.device), adminTokenHash }, "mobile.token.mint", { method: "admin token" });
+			// Pasting a key into the app is the API key login's mobile twin: off with it.
+			if (!runtime.get("tokenLogin")) return json(403, { error: "the API key login is off on this server: sign the app in through the browser" });
+			if (!auth.grants(key.roles).permissions.has("explorer:read")) return json(403, { error: "this API key can't sign the app in: its roles don't give explorer:read", need: "explorer:read" });
+			authFailures.reset(ip);
+			return mintAnswer(req, { user: { kind: "key", id: key.id, name: key.name }, role: "admin", device: deviceName(body.device) }, "mobile.token.mint", { method: "api key", key: key.id });
 		}
 		const code = body.code;
 		const verifier = body.code_verifier;
 		if (typeof code !== "string" || !/^[A-Za-z0-9_-]{20,128}$/.test(code) || typeof verifier !== "string" || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) {
-			return json(400, { error: "invalid_request", detail: "send { code, code_verifier } (or the admin token as Bearer)" });
+			return json(400, { error: "invalid_request", detail: "send { code, code_verifier } (or an API key as Bearer)" });
 		}
 		const key = sha256Hex(code);
 		const entry = mobileCodes.get(key);
@@ -2994,7 +2884,7 @@ ${goesTo}
 		const role: AccessRole = isDevRedirect(entry.redirectUri) ? "web" : login.role;
 		if (login.user.kind === "roblox" && !auth.robloxStillHolds(login.user.userId, role)) return json(403, { error: "access_denied" });
 		const device = entry.device !== "Mobile app" ? entry.device : deviceName(body.device);
-		return mintAnswer(req, { user: login.user, role, device, ...(login.blessedDevice ? { blessedDevice: login.blessedDevice } : {}) }, "mobile.token.mint", { method: login.method });
+		return mintAnswer(req, { user: login.user, role, device }, "mobile.token.mint", { method: login.method });
 	}
 
 	/** The mobile app token behind the request (allow list, lockout and a wrong Bearer counted like every Bearer), or the answer. */
@@ -3053,7 +2943,7 @@ ${goesTo}
 			if (req.method !== "GET") return json(405, { error: "GET only" });
 			return json(200, await mobileTokenList(p, url.searchParams.get("all") === "1"));
 		}
-		// Every phone signed out at once (owners): rotating the admin token ends only the tokens made with it.
+		// Every phone signed out at once (access:manage): revoking an API key ends only the tokens made with it.
 		if (path === "/v1/auth/mobile/tokens/revoke-all") {
 			if (req.method !== "POST") return json(405, { error: "POST only" });
 			if (!can(p, "access:manage")) return refusal(p, "access:manage");
@@ -3301,87 +3191,25 @@ ${goesTo}
 		return new Response(answer, { status: 200, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
 	}
 
-	/** A named API key (plans/31), even an admin one: never the owner list or the trust-link keys (the env admin token only). */
-	const isNamedKey = (principal: Principal): boolean => "user" in principal && principal.user.kind === "key";
-
-	/** PUT /v1/access/keys { keys } (the admin token only): the signing keys a blessing link may be signed with. */
-	async function putBlessKeys(req: Request, principal: Principal): Promise<Response> {
-		if (!central) return centralOff();
-		if (isNamedKey(principal)) return json(403, { error: "the signing keys are set with the admin token (the CLI), not with a named API key" });
-		if (!isAdminToken(principal)) return json(403, { error: "the signing keys are set with the admin token (the CLI), not from the explorer" });
-		const raw = await readCapped(req, 8 * 1024);
-		if (!raw) return json(413, { error: "body too large" });
-		let body: { keys?: unknown };
-		try {
-			body = JSON.parse(Buffer.from(raw).toString("utf8")) as { keys?: unknown };
-		} catch {
-			return json(400, { error: "body is not JSON" });
-		}
-		try {
-			const before = central.blessKeys.size;
-			const keys = central.blessKeys.put(body?.keys);
-			log(`signing keys for device blessing updated: ${keys.length} key(s)`);
-			noteAudit(req, { action: "access.signing-keys", details: { before, after: keys.length } });
-			return json(200, { keys });
-		} catch (error) {
-			return json(400, { error: (error as Error).message });
-		}
-	}
-
 	/**
-	 * PUT /v1/access (deprecated, kept for the released CLI; the env admin token only): the signed record's owners. There
-	 * is no owner list (plans/38): owners new to the CLI's list get the admin role as users, owners dropped from it lose it
-	 * (and with nothing left, their sessions, app tokens and pushes). Owners already on the list are not touched again, so
-	 * a change made in the explorer sticks until the CLI's list itself changes.
+	 * PUT /v1/access (deprecated, kept for the released CLI): the owner sync does nothing any more. Owners are users with
+	 * the admin role, added once with POST /v1/admin/users; the body is not read. GET /v1/access keeps returning the last
+	 * list the CLI sent.
 	 */
-	async function putAccess(req: Request, principal: Principal): Promise<Response> {
-		if (isNamedKey(principal)) return json(403, { error: "the CLI's owner sync uses the admin token, not a named API key" });
-		if (!isAdminToken(principal)) return json(403, { error: "the CLI's owner sync uses the admin token; manage users in Settings, Access" });
-		const raw = await readCapped(req, 64 * 1024);
-		if (!raw) return json(413, { error: "body too large" });
-		let body: unknown;
-		try {
-			body = JSON.parse(Buffer.from(raw).toString("utf8"));
-		} catch {
-			return json(400, { error: "body is not JSON" });
-		}
-		try {
-			const result = access.put(body);
-			const by = "the CLI's owner sync";
-			let granted = 0;
-			let dropped = 0;
-			for (const id of result.added) if (await users.grant(id, "admin", "cli", by)) granted++;
-			for (const id of result.removed) if (await users.revokeRole(id, "admin")) dropped++;
-			const ended = result.changed ? await endLostAccess() : 0;
-			noteAudit(req, {
-				action: "access.owners",
-				details: { seq: result.record.seq, changed: result.changed, added: result.added, removed: result.removed, adminGiven: granted, adminTaken: dropped, sessionsEnded: ended },
-			});
-			if (result.changed) log(`CLI owner sync at seq ${result.record.seq}: admin role given to ${granted}, taken from ${dropped}${ended ? `, ${ended} session(s) / app token(s) ended` : ""}`);
-			return json(200, { ...result.record, changed: result.changed, sessionsEnded: ended });
-		} catch (error) {
-			if (error instanceof AccessError) {
-				noteAudit(req, { action: "access.owners", details: { error: error.message } });
-				return json(error.status, { error: error.message, ...(error.seq !== undefined ? { seq: error.seq } : {}) });
-			}
-			throw error;
-		}
+	function putAccess(): Response {
+		return json(200, { ok: true, ignored: true, message: "the owner sync was removed: owners are users with the admin role (POST /v1/admin/users)" });
 	}
 
 	// Runtime settings (the explorer's Settings page) -------------------------------------------------------------------
 
 	/** Who is changing settings, for the audit list and the log: never a token; a Roblox name made safe. */
 	function actorOf(principal: SignedIn): SettingsActor {
-		if (principal.user.kind === "key") return { who: `key ${principal.user.name} (${principal.user.id})`, via: "bearer" };
 		const app = principal.via === "bearer" && principal.mobile ? " (mobile app)" : "";
-		if (isAdminToken(principal)) return { who: "admin token", via: "bearer" };
-		if (principal.user.kind === "roblox") {
-			// The username (Roblox allows letters, digits and _); the "Roblox user <id>" stand-in adds nothing.
-			const raw = principal.user.name;
-			const name = /^Roblox user \d+$/.test(raw) ? "" : raw.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 32);
-			return { who: `roblox user ${principal.user.userId}${name ? ` (${name})` : ""}${app}`, via: app ? "bearer" : "session" };
-		}
-		return { who: `admin token${app}`, via: app ? "bearer" : "session" };
+		if (principal.user.kind === "key") return { who: `key ${principal.user.name} (${principal.user.id})${app}`, via: principal.via === "cookie" ? "session" : "bearer" };
+		// The username (Roblox allows letters, digits and _); the "Roblox user <id>" stand-in adds nothing.
+		const raw = principal.user.name;
+		const name = /^Roblox user \d+$/.test(raw) ? "" : raw.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 32);
+		return { who: `roblox user ${principal.user.userId}${name ? ` (${name})` : ""}${app}`, via: app ? "bearer" : "session" };
 	}
 	/** A Roblox sign-in: an explorer session, or a mobile app token made by one. */
 	const isRobloxSession = (p: SignedIn) => p.user.kind === "roblox" && (p.via === "cookie" || Boolean(p.mobile));
@@ -3397,7 +3225,7 @@ ${goesTo}
 			you: { ip, roblox: isRobloxSession(principal) },
 			robloxSignIn: Boolean(oauth),
 			// Read-only line on the Settings page: whether Sign in with typetorch.dev is on (set in the environment only).
-			centralLogin: central ? { on: true, issuer: central.config.issuer, fingerprint: central.key.fingerprint, unblessed: central.config.unblessed, blessKeys: central.blessKeys.size } : { on: false },
+			centralLogin: central ? { on: true, issuer: central.config.issuer, fingerprint: central.key.fingerprint } : { on: false },
 		};
 	}
 
@@ -3427,7 +3255,7 @@ ${goesTo}
 		const before = new Map(SETTINGS.map((d) => [d.key, runtime.get(d.key)]));
 		try {
 			const result = runtime.patch(body, { ...actorOf(principal), ip, robloxSession: isRobloxSession(principal), robloxSignIn: Boolean(oauth) });
-			// The token login turned off: browser sessions made with the token end too (the caller's is a Roblox session).
+			// The API key login turned off: sessions and app tokens made by pasting a key end too (the caller's is a Roblox session).
 			// A notification kind switched back on loses its S1b halt (the owner fixed the template).
 			if (result.changed.includes("notify.kinds")) {
 				const kinds = runtime.get("notify.kinds");
@@ -3435,7 +3263,7 @@ ${goesTo}
 			}
 			// Notifications turned back on: the auth halt (a refused Open Cloud key) ends.
 			if (result.changed.includes("notify.enabled") && runtime.get("notify.enabled")) await notify.resume();
-			const sessionsEnded = result.tokenLoginTurnedOff ? sessions.endWhere((s) => s.user.kind === "token") + (await endTokenMobileTokens()) : 0;
+			const sessionsEnded = result.tokenLoginTurnedOff ? sessions.endWhere((s) => s.user.kind === "key") + (await endTokenMobileTokens()) : 0;
 			noteAudit(req, {
 				action: "settings.change",
 				details: { changes: settingChanges(result.changed, (k) => before.get(k), (k) => runtime.get(k), (k) => runtime.source(k)), ...(sessionsEnded ? { sessionsEnded } : {}) },
@@ -3500,7 +3328,8 @@ ${goesTo}
 		signedRead ??= (async () => {
 			try {
 				const value = await getDataStoreEntry({ apiKey: config.openCloudKey as string, universeId: config.universeId as number, dataStore: "TypeTorch", entry: "settings", attempts: 1, timeoutMs: 10_000, ...(options.fetch ? { fetch: options.fetch } : {}) });
-				return signedViewOf(value, central?.blessKeys.list() ?? [], clock());
+				// The signing keys are not known here any more (they came with browser blessing): "unchecked".
+				return signedViewOf(value, [], clock());
 			} catch (error) {
 				return { state: "error" as const, error: ((error as Error).message ?? String(error)).slice(0, 300), readAt: new Date(clock()).toISOString() };
 			}
@@ -3644,8 +3473,13 @@ ${goesTo}
 	/** The key a caller is (its Bearer, or the key a pasted-key session was made with). */
 	const ownKeyId = (p: SignedIn) => (p.via === "bearer" && p.key ? p.key.id : p.user.kind === "key" ? p.user.id : undefined);
 	const ownUserId = (p: SignedIn) => (p.user.kind === "roblox" ? p.user.userId : undefined);
-	/** The env admin token always exists (it is required), so the admin role keeps a way in whatever else is removed. */
-	const adminKeepsAWayIn = () => config.adminToken.length > 0;
+	/**
+	 * Whether someone can still manage access once this key or user is gone: another active key or user with
+	 * access:manage. (Recovery without one: set a new TYPETORCH_ADMIN_TOKEN and restart.)
+	 */
+	const adminKeepsAWayIn = (without: { key?: string; user?: number }) =>
+		keys.anyActiveWith(["access:manage"], without.key) || users.ids().some((id) => id !== without.user && users.permissionsOf(id).has("access:manage"));
+	const NO_WAY_IN = "nobody could manage access any more (no other key or user with access:manage); recovery would need a new TYPETORCH_ADMIN_TOKEN and a restart";
 
 	function accessError(req: Request, action: string, error: unknown, details: Record<string, unknown> = {}): Response {
 		if (error instanceof KeyError || error instanceof RoleError) {
@@ -3659,7 +3493,7 @@ ${goesTo}
 	async function keysRoute(req: Request, path: string, url: URL, admin: SignedIn): Promise<Response> {
 		const method = req.method;
 		if (path === "/v1/admin/keys") {
-			if (method === "GET") return json(200, { keys: keys.list(url.searchParams.get("all") === "1", auth.builtInKeys()) });
+			if (method === "GET") return json(200, { keys: keys.list(url.searchParams.get("all") === "1") });
 			if (method !== "POST") return json(405, { error: "GET or POST only" });
 			const body = await accessBody(req, "{ name, roles, expiresDays? }");
 			if (body instanceof Response) return body;
@@ -3677,14 +3511,15 @@ ${goesTo}
 		}
 		const id = decodeURIComponent(path.slice("/v1/admin/keys/".length));
 		if (method !== "DELETE" && method !== "PATCH") return json(405, { error: "PATCH or DELETE only" });
+		// The `env:*` ids of the built-in keys before API keys answer 404 (they are ordinary keys now: see the list).
 		if (!/^([0-9a-z]{10}|env:[a-z-]{1,20})$/.test(id)) return json(400, { error: "bad key id" });
 		const action = method === "PATCH" ? "keys.update" : "keys.revoke";
 		try {
 			const current = keys.get(id);
-			if (current && !id.startsWith("env:")) {
+			if (current) {
 				grantable(admin, current.permissions);
-				if (ownKeyId(admin) === id) throw new RoleError("you can't change or revoke the key you are using: use another key or the admin token", 403);
-				if (!adminKeepsAWayIn()) throw new RoleError("the admin role would have no way in left", 409);
+				if (ownKeyId(admin) === id) throw new RoleError("you can't change or revoke the key you are using: use another key", 403);
+				if (method === "DELETE" && current.permissions.includes("access:manage") && !adminKeepsAWayIn({ key: id })) throw new RoleError(NO_WAY_IN, 409);
 			}
 			if (method === "PATCH") {
 				const body = await accessBody(req, "{ roles }");
@@ -3816,7 +3651,7 @@ ${goesTo}
 				return json(200, { ok: true, user: view(after), sessionsEnded: ended });
 			}
 			if (ownUserId(admin) === userId && current && permsOf(current.roles).has("access:manage")) throw new RoleError("you can't remove yourself while you manage access: ask another admin", 403);
-			if (!adminKeepsAWayIn()) throw new RoleError("the admin role would have no way in left", 409);
+			if (current && permsOf(current.roles).has("access:manage") && !adminKeepsAWayIn({ user: userId })) throw new RoleError(NO_WAY_IN, 409);
 			const gone = await users.remove(userId);
 			const ended = await endLostAccess();
 			noteAudit(req, { action, details: { userId, roles: gone.roles, sessionsEnded: ended } });
@@ -4082,13 +3917,13 @@ ${goesTo}
 	 * list) needs explorer:read to read and every permission to change anything; its handler answers 404 / 405.
 	 */
 	const gatedPrincipals = new WeakMap<Request, Principal>();
-	const ENV_FLEET_IDS = new Set(["env:fleet", "env:fleet-previous"]);
+	const ENV_FLEET_ORIGINS = new Set(["env:fleet", "env:fleet-previous"]);
 
 	/** The answer to a caller without the permission: the legacy words for the env tokens and sessions, else forbidden. */
 	function refusal(principal: Principal, need: Permission | "admin"): Response {
-		const keyId = principal.via === "bearer" ? principal.key?.id : undefined;
-		if (keyId !== undefined && ENV_FLEET_IDS.has(keyId)) return json(401, { error: "admin token required (the API key can write, not read)", need });
-		if (keyId === "env:lookup") return json(403, { error: LOOKUP_ONLY, need });
+		const origin = principal.via === "bearer" ? principal.key?.origin : undefined;
+		if (origin !== undefined && ENV_FLEET_ORIGINS.has(origin)) return json(401, { error: "admin token required (the API key can write, not read)", need });
+		if (origin === "env:lookup") return json(403, { error: LOOKUP_ONLY, need });
 		if (principal.via === "cookie" || (principal.via === "bearer" && "mobile" in principal && principal.mobile)) return json(403, { error: READ_ONLY, need });
 		return json(403, { error: "forbidden", need });
 	}
@@ -4107,8 +3942,8 @@ ${goesTo}
 			return badGameKey(req, ip, what);
 		}
 		const principal = auth.keyPrincipal(key);
-		// The env admin token is never a game key (it must not live in game servers), though its group holds ingest:write.
-		if (key.id === "env:admin" || !can(principal, "ingest:write")) return key.builtIn ? json(401, { error: "API key required" }) : json(403, { error: "forbidden", need: "ingest:write" });
+		// The admin token from the env is never a game key (it must not live in game servers), though its role holds ingest:write.
+		if (key.origin === "env:admin" || !can(principal, "ingest:write")) return key.builtIn ? json(401, { error: "API key required" }) : json(403, { error: "forbidden", need: "ingest:write" });
 		return principal;
 	}
 
@@ -4156,9 +3991,8 @@ ${goesTo}
 			if (rule?.only === "mobile" && !(principal.via === "bearer" && "mobile" in principal && principal.mobile)) return json(401, { error: "a mobile app token is required (Authorization: Bearer ttm_...)" });
 			const held = need === "admin" ? PERMISSIONS.every((p) => principal.permissions.has(p)) : can(principal, need);
 			if (!held) return refusal(principal, need);
-			if (rule?.only === "envAdmin" && !(principal.via === "bearer" && principal.key?.id === "env:admin")) return json(403, { error: `${req.method} ${path} takes the env admin token (TYPETORCH_ADMIN_TOKEN) as a Bearer: the CLI, not a browser session, a mobile app token or a named key` });
-			if (rule?.only === "noNamedKey" && "user" in principal && principal.user.kind === "key") return json(403, { error: "the migration is run with the env admin token (the CLI) or by an owner, not a named API key" });
-			// Plans/31: `keys.ratePerMinute` per named key (game routes keep the ingest limits).
+			// Plans/31: `keys.ratePerMinute` per key, except the env tokens saved as keys (the CLI's admin token, as before
+			// API keys); game routes keep the ingest limits.
 			const keyId = principal.via === "bearer" ? principal.key?.id : undefined;
 			if (keyId !== undefined && principal.via === "bearer" && !principal.key?.builtIn && !keyLimiter.take(keyId)) return json(429, { error: "rate_limited" }, { "retry-after": String(keyLimiter.retryAfter(keyId)) });
 		}
@@ -4261,9 +4095,8 @@ ${goesTo}
 		// Sign in with typetorch.dev, blessing a device, the origin challenge (404 while TYPETORCH_CENTRAL_LOGIN is off).
 		if (path === `${CENTRAL_PATH}/start`) return method === "GET" ? centralStart(req, ip) : json(405, { error: "GET only" });
 		if (path === `${CENTRAL_PATH}/callback`) return method === "GET" ? centralCallback(req, url, ip) : json(405, { error: "GET only" });
-		if (path === "/auth/device") return method === "POST" ? blessWithToken(req, ip) : json(405, { error: "POST only" });
-		if (path === "/auth/bless/challenge") return method === "GET" ? blessChallenge(ip) : json(405, { error: "GET only" });
-		if (path === "/auth/bless") return method === "GET" ? blessWithLink(req, url, ip) : json(405, { error: "GET only" });
+		// Browser blessing was removed (released clients hear 410, whoever asks).
+		if (path === "/auth/device" || path === "/auth/bless/challenge" || path === "/auth/bless" || path === "/v1/access/keys" || path === "/v1/admin/devices" || path.startsWith("/v1/admin/devices/")) return blessingRemoved();
 		if (path.startsWith("/typetorch/challenge/")) return method === "GET" ? originChallenge(path.slice("/typetorch/challenge/".length), ip) : json(405, { error: "GET only" });
 		// The mobile app: its browser sign-in and consent page, its tokens (README "Mobile app").
 		if (path === `${MOBILE_PATH}/start`) return method === "GET" ? mobileStart(req, url, ip) : json(405, { error: "GET only" });
@@ -4502,14 +4335,12 @@ ${goesTo}
 				const queue: { queue?: QueueStats } = mainQueue ? { queue: { ...mainQueue.stats } } : {};
 				return json(200, { ...metrics.view(window), state: serverState(), version: PACKAGE.version, runtime: runtimeName(), ingest: busy.view(), ...queue });
 			}
-			// Plans/35 A: the export API (the admin token as a Bearer only) and the migration job.
+			// Plans/35 A: the export API (an API key with data:manage, as a Bearer) and the migration job.
 			if (path.startsWith("/v1/admin/export/")) {
 				const admin = manage("data:manage");
 				if (admin instanceof Response) return admin;
-				if (admin.via !== "bearer") return json(403, { error: "the export API takes the admin token as a Bearer (the CLI, the migration job), not a browser session" });
-				if (admin.mobile) return json(403, { error: "the export API takes the admin token as a Bearer (the CLI, the migration job), not a mobile app token" });
-				// Every row and the pid <-> UserId table in one go: the env admin token only, never a named API key (even an admin one).
-				if (isNamedKey(admin)) return json(403, { error: "the export API takes the env admin token (TYPETORCH_ADMIN_TOKEN), not a named API key" });
+				// Every row and the pid <-> UserId table in one go: for the CLI and the migration job, never a browser.
+				if (admin.via !== "bearer" || admin.mobile) return json(403, { error: "the export API takes an API key with data:manage as a Bearer (the CLI, the migration job), not a browser session or a mobile app token" });
 				return exportApi.handle(req, path, url);
 			}
 			if (path === "/v1/admin/migrate") {
@@ -4517,8 +4348,6 @@ ${goesTo}
 				const admin = manage("data:manage");
 				if (admin instanceof Response) return admin;
 				if (method === "GET") return json(200, await migrator.status());
-				// Starting a move makes this server import another one's data: the env admin token or an owner, never a named API key.
-				if (isNamedKey(admin)) return json(403, { error: "the migration is run with the env admin token (the CLI) or by an owner, not a named API key" });
 				return migrateAction(req);
 			}
 			if (path === "/v1/admin/alert-rules") {
@@ -4549,34 +4378,7 @@ ${goesTo}
 				return admin instanceof Response ? admin : testAlert(req, admin);
 			}
 			if (path === "/v1/live" && method === "GET") return live.connect(req, url, () => keepOpen.get(req)?.(), stillSignedIn(req, ip, gate.principal));
-			// Sign in with typetorch.dev: blessed devices (list, revoke), the blessing keys, a report now. Owners only.
-			if (path === "/v1/admin/devices" || path.startsWith("/v1/admin/devices/")) {
-				const admin = manage("access:manage");
-				if (admin instanceof Response) return admin;
-				if (!central) return centralOff();
-				if (path === "/v1/admin/devices") {
-					if (method !== "GET") return json(405, { error: "GET only" });
-					return json(200, { devices: central.devices.list(central.devices.idOf(readCookie(req, DEVICE_COOKIE), adminTokenHash)) });
-				}
-				if (method !== "DELETE") return json(405, { error: "DELETE only" });
-				const id = path.slice("/v1/admin/devices/".length);
-				if (!/^[0-9a-f]{16}$/.test(id)) return json(400, { error: "bad device id" });
-				if (!central.devices.revoke(id)) return json(404, { error: "no such device" });
-				// The admin sessions that device opened end with it.
-				const ended = sessions.endWhere((s) => s.device === id);
-				// So do the mobile app tokens an owner signed in for through it.
-				const appTokens = await mobileTokens.revokeWhere((t) => t.blessedDevice === id, "trusted browser revoked");
-				noteAudit(req, { action: "device.revoke", details: { device: id, sessionsEnded: ended, ...(appTokens ? { mobileTokensRevoked: appTokens } : {}) } });
-				log(`device ${id} revoked by ${actorOf(admin).who}${ended ? `; ${ended} session(s) ended` : ""}`);
-				return json(200, { ok: true, sessionsEnded: ended, devices: central.devices.list(central.devices.idOf(readCookie(req, DEVICE_COOKIE), adminTokenHash)) });
-			}
-			if (path === "/v1/access/keys") {
-				if (method !== "GET" && method !== "PUT") return json(405, { error: "GET or PUT only" });
-				const admin = manage("access:manage");
-				if (admin instanceof Response) return admin;
-				if (!central) return centralOff();
-				return method === "GET" ? json(200, { keys: central.blessKeys.list() }) : putBlessKeys(req, admin);
-			}
+			// Sign in with typetorch.dev: a report now.
 			if (path === "/v1/central/report") {
 				if (method !== "POST") return json(405, { error: "POST only" });
 				const admin = manage("access:manage");
@@ -4589,7 +4391,7 @@ ${goesTo}
 				if (method !== "GET" && method !== "PUT") return json(405, { error: "GET or PUT only" });
 				const admin = manage("access:manage");
 				if (admin instanceof Response) return admin;
-				return method === "GET" ? json(200, access.get()) : putAccess(req, admin);
+				return method === "GET" ? json(200, access.get()) : putAccess();
 			}
 			// Live events: every reader sees them and their reports; owners schedule and cancel (`manage`, audited).
 			if (path === "/v1/live-events" || path.startsWith("/v1/live-events/")) return liveEventsRoute(req, path, url, () => manage("experiments:write"));
@@ -4808,7 +4610,7 @@ ${goesTo}
 		await reread("users", () => users.reload());
 		await reread("API keys", () => keys.reload());
 		const tokenLoginOff = changed.includes("tokenLogin") && !runtime.get("tokenLogin");
-		const ended = (await endLostAccess()) + (tokenLoginOff ? sessions.endWhere((s) => s.user.kind === "token") + (await endTokenMobileTokens()) : 0);
+		const ended = (await endLostAccess()) + (tokenLoginOff ? sessions.endWhere((s) => s.user.kind === "key") + (await endTokenMobileTokens()) : 0);
 		if (changed.length || ended) log(`handover: picked up what the previous server saved meanwhile${changed.length ? ` (settings: ${changed.join(", ")})` : ""}${ended ? `; ${ended} session(s) ended` : ""}`);
 	}
 	if (lockedAtStart) {
@@ -4895,7 +4697,7 @@ ${goesTo}
 		disk,
 		backupTick,
 		diskTick,
-		...(central ? { central: { fingerprint: central.key.fingerprint, report: () => central.reporter.report(), devices: central.devices } } : {}),
+		...(central ? { central: { fingerprint: central.key.fingerprint, report: () => central.reporter.report() } } : {}),
 		sessionCount: () => sessions.size,
 		sessions,
 		handle,

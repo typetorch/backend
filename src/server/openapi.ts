@@ -12,9 +12,13 @@ import { ruleFor } from "./permissions.ts";
 import { NAME_MAX as SAVED_QUERY_NAME_MAX, PINNED_MAX, SAVED_QUERIES_MAX, SAVED_QUERY_CHARTS, WRITES_PER_MINUTE as SAVED_QUERY_WRITES } from "./saved-queries.ts";
 
 /** Who may call a route: the roles of README "Routes and roles". */
-type Role = "game" | "admin" | "web" | "lookup" | "open" | "adminToken" | "support" | "mobile";
+type Role = "game" | "admin" | "web" | "lookup" | "open" | "support" | "mobile";
 
 type Schema = Record<string, unknown>;
+
+/** The routes browser blessing had: they answer 410 to anyone. */
+const REMOVED_TEXT = 'Browser blessing was removed: answers `410 { error: "blessing_removed", message }` to anyone. A user\'s roles decide access.';
+const GONE = { status: 410, description: "blessing_removed" };
 
 interface Param {
 	name: string;
@@ -159,9 +163,9 @@ const ROUTES: Route[] = [
 		path: "/v1/auth/login",
 		tag: "auth",
 		roles: ["open"],
-		summary: "Explorer session from the admin token",
-		description: "Sets the `tt_session` cookie. 404 while token login is off (runtime setting `tokenLogin`).",
-		body: obj({ token: str("the admin token") }, ["token"]),
+		summary: "Explorer session from an API key (the API key login)",
+		description: "Any active API key whose roles give explorer:read (else 403 `{ error, need }`); the session has the key's roles and ends with it. Sets the `tt_session` cookie. 404 while the API key login is off (runtime setting `tokenLogin`).",
+		body: obj({ token: str("an API key: ttk_..., or an env token saved as a key") }, ["token"]),
 	},
 	{ method: "post", path: "/v1/auth/logout", tag: "auth", roles: ["open"], summary: "End the explorer session" },
 	{ method: "get", path: "/v1/auth/roblox/start", tag: "auth", roles: ["open"], summary: "Sign in with Roblox: start (redirect)", ok: { status: 302, description: "redirect to Roblox" } },
@@ -176,15 +180,7 @@ const ROUTES: Route[] = [
 		ok: { status: 302, description: "redirect to the dashboard" },
 	},
 	{ method: "get", path: "/auth/typetorch/callback", tag: "auth", roles: ["open"], summary: "Sign in with typetorch.dev: callback", ok: { status: 302, description: "redirect to the explorer" } },
-	{
-		method: "post",
-		path: "/auth/device",
-		tag: "auth",
-		roles: ["open"],
-		summary: "Trust this browser (device cookie)",
-		description: "The admin token in the body and an `X-TypeTorch` header. `{ ok, blessed, upgraded? }`.",
-		body: obj({ token: str("the admin token") }, ["token"]),
-	},
+	{ method: "post", path: "/auth/device", tag: "auth", roles: ["open"], summary: "Removed (browser blessing): 410", description: REMOVED_TEXT, ok: GONE },
 	{
 		method: "get",
 		path: "/auth/mobile/start",
@@ -225,10 +221,10 @@ const ROUTES: Route[] = [
 		path: "/v1/auth/mobile/token",
 		tag: "auth",
 		roles: ["open"],
-		summary: "Mobile app token from a sign-in code, or from the admin token",
+		summary: "Mobile app token from a sign-in code, or from an API key",
 		description:
-			"`{ code, code_verifier }` (single-use code, PKCE S256) or the admin token as Bearer with `{ device }`. Answers `{ token, id, expiresAt, role, user }`; the token is shown only here. `400 { error: \"invalid_grant\" }` for a spent, expired or unknown code or a wrong verifier (counted toward the lockout).",
-		body: obj({ code: str("the code from the redirect"), code_verifier: str("the PKCE verifier (43 to 128 characters)"), device: str("the device's name (admin token path)") }),
+			"`{ code, code_verifier }` (single-use code, PKCE S256) or an API key as Bearer with `{ device }` (any active key whose roles give explorer:read; the token gets the key's roles and dies with it; `user` is `{ kind: \"key\", id, name }`). Answers `{ token, id, expiresAt, role, user }`; the token is shown only here. API key path: 401 unknown or revoked key, 403 `{ error, need: \"explorer:read\" }` for a key that can't read, 403 while the API key login is off, 404 off the admin allow list, 429 rate limited. `400 { error: \"invalid_grant\" }` for a spent, expired or unknown code or a wrong verifier (counted toward the lockout).",
+		body: obj({ code: str("the code from the redirect"), code_verifier: str("the PKCE verifier (43 to 128 characters)"), device: str("the device's name (API key path)") }),
 		response: ref("MobileToken"),
 	},
 	{
@@ -257,7 +253,7 @@ const ROUTES: Route[] = [
 		tag: "auth",
 		roles: ["admin"],
 		summary: "Revoke every mobile app token (every phone signs out)",
-		description: "`{ ok, revoked, tokens, lifetimeDays }`. Audited (`mobile.token.revoke-all`). Rotating the admin token ends only the tokens made with it; this ends the Roblox users' too.",
+		description: "`{ ok, revoked, tokens, lifetimeDays }`. Audited (`mobile.token.revoke-all`). Revoking an API key ends only the tokens made with it; this ends everyone's.",
 	},
 	{
 		method: "get",
@@ -292,8 +288,8 @@ const ROUTES: Route[] = [
 		description: '`{ ok, ticket: { status, error? } }` (Expo\'s ticket); `409 { error: "not_registered" }` without a registration; `502` when the push service can\'t be reached. 1 per 10 s per token.',
 	},
 	{ method: "delete", path: "/v1/auth/mobile/tokens/{id}", tag: "auth", roles: ["admin", "web"], summary: "Revoke a mobile app token (admins: any; the web role: its own)", params: [p("id", "10 characters [0-9a-z]")] },
-	{ method: "get", path: "/auth/bless/challenge", tag: "auth", roles: ["open"], summary: "The CLI's signed trust link: challenge" },
-	{ method: "get", path: "/auth/bless", tag: "auth", roles: ["open"], summary: "The CLI's signed trust link" },
+	{ method: "get", path: "/auth/bless/challenge", tag: "auth", roles: ["open"], summary: "Removed (browser blessing): 410", description: REMOVED_TEXT, ok: GONE },
+	{ method: "get", path: "/auth/bless", tag: "auth", roles: ["open"], summary: "Removed (browser blessing): 410", description: REMOVED_TEXT, ok: GONE },
 	{
 		method: "get",
 		path: "/typetorch/challenge/{token}",
@@ -876,7 +872,7 @@ const ROUTES: Route[] = [
 		summary: "The audit log: who did what on the admin side, newest first",
 		description: "Sign-ins (success and failure), sign-outs, lockouts, settings changes (old and new values; secrets as set / not set), users, roles and API key changes, trusted browsers, alert acks, erasure, the identity backfill, backups, remote debug, release starts. `next` is the `before` of the next page.",
 		params: [
-			q("actor", "exactly as listed (`admin token`, `roblox user <id> (<name>)`, ...)"),
+			q("actor", "exactly as listed (`key <name> (<id>)`, `roblox user <id> (<name>)`, ...)"),
 			q("action", "an action, or a prefix ending in `*` (`settings.*`)"),
 			q("outcome", "ok, failed or refused", { type: "string", enum: ["ok", "failed", "refused"] }),
 			q("since", TIME),
@@ -897,22 +893,22 @@ const ROUTES: Route[] = [
 		ok: { status: 200, description: "a tar stream", contentType: "application/x-tar" },
 	},
 	{ method: "get", path: "/v1/admin/stats", tag: "admin", roles: ["admin"], summary: "The server's own metrics (the explorer's Backend stats page)", description: "Requests, DuckDB statements, rows in / loaded and SQLite reads / writes per second (the last 10 s), request latency p50 / p90 / p99, memory, CPU and event loop lag; per second for 2 min and per minute for 1 h; per route group over `window`; totals since start; `ingest` { busy, inflight, lastBusyAt } (the busy 503s since start, ingest requests in flight).", params: [q("window", "the route group table's window (default 5m)", { type: "string", enum: ["1m", "5m", "15m", "1h"] })] },
-	// Plans/35 A: the export API (the admin token as a Bearer only) and the migration job.
-	{ method: "get", path: "/v1/admin/export/manifest", tag: "admin", roles: ["adminToken"], summary: "Export: every day with its rows and hash, the live rows, the SQLite tables' sizes, the erased count", description: "`{ version: 1, server: { instance, now }, tables: { events: [{ day, rows, hash }], recordings: [...] }, live: { day, rows, lastRt }, fleet: { <table>: { rows, maxId } }, erased }`; `hash` = the decimal string of `bit_xor(hash(<every stored column>))`. One export request at a time (429), 120 a minute." },
+	// Plans/35 A: the export API (an API key with data:manage as a Bearer, not a session or an app token) and the migration job.
+	{ method: "get", path: "/v1/admin/export/manifest", tag: "admin", roles: ["admin"], summary: "Export: every day with its rows and hash, the live rows, the SQLite tables' sizes, the erased count", description: "`{ version: 1, server: { instance, now }, tables: { events: [{ day, rows, hash }], recordings: [...] }, live: { day, rows, lastRt }, fleet: { <table>: { rows, maxId } }, erased }`; `hash` = the decimal string of `bit_xor(hash(<every stored column>))`. One export request at a time (429), 120 a minute." },
 	{
 		method: "get",
 		path: "/v1/admin/export/rows",
 		tag: "admin",
-		roles: ["adminToken"],
+		roles: ["admin"],
 		summary: "Export: one page of a day's rows (gzip NDJSON, the stored row format with rt)",
 		description: "Headers `x-typetorch-rows`, `x-typetorch-pages`, and `x-typetorch-last-page: 1` on the last page. The day file first in its order, then the day's live rows ordered by every column.",
 		params: [q("table", "events or recordings", { type: "string", enum: ["events", "recordings"] }), q("day", "YYYY-MM-DD (UTC)"), q("page", "from 0", int()), q("size", "rows a page, 1 to 50000", int())],
 		ok: { status: 200, description: "gzip NDJSON", contentType: "application/x-ndjson" },
 	},
-	{ method: "get", path: "/v1/admin/export/hash", tag: "admin", roles: ["adminToken"], summary: "Export: rows and hash of one day without some pids", params: [q("table", "events or recordings", { type: "string", enum: ["events", "recordings"] }), q("day", "YYYY-MM-DD (UTC)"), q("exclude", "pids, comma separated")], response: obj({ rows: int(), hash: str() }) },
-	{ method: "post", path: "/v1/admin/export/hash", tag: "admin", roles: ["adminToken"], summary: "Export: rows and hash of one day without some pids (a long list)", params: [q("table", "events or recordings", { type: "string", enum: ["events", "recordings"] }), q("day", "YYYY-MM-DD (UTC)")], body: obj({ exclude: arr(str(), "pids (at most 100,000)") }), response: obj({ rows: int(), hash: str() }) },
-	{ method: "get", path: "/v1/admin/export/fleet", tag: "admin", roles: ["adminToken"], summary: "Export: a page of one SQLite table", params: [q("table", "deploys, marks, reports, alerts, server_metrics, error_kinds, error_counts, error_jobs, error_pids, identities, saved_queries, audit_log"), q("after", "the cursor (0 first)", int()), q("size", "1 to 5000", int())], response: obj({ rows: arr(obj()), next: nullable("integer") }) },
-	{ method: "get", path: "/v1/admin/export/erased", tag: "admin", roles: ["adminToken"], summary: "Export: the erased pids", response: obj({ pids: arr(str()) }) },
+	{ method: "get", path: "/v1/admin/export/hash", tag: "admin", roles: ["admin"], summary: "Export: rows and hash of one day without some pids", params: [q("table", "events or recordings", { type: "string", enum: ["events", "recordings"] }), q("day", "YYYY-MM-DD (UTC)"), q("exclude", "pids, comma separated")], response: obj({ rows: int(), hash: str() }) },
+	{ method: "post", path: "/v1/admin/export/hash", tag: "admin", roles: ["admin"], summary: "Export: rows and hash of one day without some pids (a long list)", params: [q("table", "events or recordings", { type: "string", enum: ["events", "recordings"] }), q("day", "YYYY-MM-DD (UTC)")], body: obj({ exclude: arr(str(), "pids (at most 100,000)") }), response: obj({ rows: int(), hash: str() }) },
+	{ method: "get", path: "/v1/admin/export/fleet", tag: "admin", roles: ["admin"], summary: "Export: a page of one SQLite table", params: [q("table", "deploys, marks, reports, alerts, server_metrics, error_kinds, error_counts, error_jobs, error_pids, identities, saved_queries, audit_log"), q("after", "the cursor (0 first)", int()), q("size", "1 to 5000", int())], response: obj({ rows: arr(obj()), next: nullable("integer") }) },
+	{ method: "get", path: "/v1/admin/export/erased", tag: "admin", roles: ["admin"], summary: "Export: the erased pids", response: obj({ pids: arr(str()) }) },
 	{ method: "get", path: "/v1/admin/migrate", tag: "admin", roles: ["admin"], summary: "The migration job's status: state, steps, the per-day report" },
 	{
 		method: "post",
@@ -921,15 +917,15 @@ const ROUTES: Route[] = [
 		roles: ["admin"],
 		summary: "Start, pause, resume, cancel or resolve a move of analytics history (another server or Basin to here, here to Basin)",
 		description:
-			'`{ action: "start", from: { kind: "backend", url, token }, rowsPerSecond? }` (an old server and its admin token), `{ action: "start", from: { kind: "basin", accountId, bucket, token, namespace? } }` (Basin\'s tables through the Basin SQL API, the SQL token), `{ action: "start", to: { kind: "basin", events, recordings, token } }` (this server\'s history into Basin\'s streams, the send token). Tokens are sealed with instance.key, never echoed, logged or audited. `{ action: "pause" | "resume" | "cancel" }`; `{ action: "resolve", page, choice: "resend" | "skip" }` answers a page cut off mid-send to Basin (`needs_decision`; 409 otherwise). Answers the status.',
+			'`{ action: "start", from: { kind: "backend", url, token }, rowsPerSecond? }` (an old server and an API key of it with data:manage, e.g. its admin token), `{ action: "start", from: { kind: "basin", accountId, bucket, token, namespace? } }` (Basin\'s tables through the Basin SQL API, the SQL token), `{ action: "start", to: { kind: "basin", events, recordings, token } }` (this server\'s history into Basin\'s streams, the send token). Tokens are sealed with instance.key, never echoed, logged or audited. `{ action: "pause" | "resume" | "cancel" }`; `{ action: "resolve", page, choice: "resend" | "skip" }` answers a page cut off mid-send to Basin (`needs_decision`; 409 otherwise). Answers the status.',
 		body: obj({ action: { type: "string", enum: ["start", "pause", "resume", "cancel", "resolve", "status"] }, from: obj(), to: obj(), rowsPerSecond: int(), page: str("resolve: the page id the status names"), choice: { type: "string", enum: ["resend", "skip"] } }, ["action"]),
 	},
 	{ method: "get", path: "/v1/access", tag: "admin", roles: ["admin"], summary: "The CLI's last owner sync: `{ seq, owners, updatedAt }` (deprecated)" },
-	{ method: "put", path: "/v1/access", tag: "admin", roles: ["adminToken"], summary: "The CLI's owner sync (deprecated): owners new to the list get the admin role as users, owners dropped from it lose it", body: obj({ seq: int(), owners: arr(int(), "UserIds") }, ["seq", "owners"]) },
-	{ method: "get", path: "/v1/access/keys", tag: "admin", roles: ["admin"], summary: "The signing keys a trust link may use" },
-	{ method: "put", path: "/v1/access/keys", tag: "admin", roles: ["adminToken"], summary: "Replace the trust link keys", body: obj({ keys: arr(str("base64 raw Ed25519 public key"), "4 at most") }, ["keys"]) },
-	{ method: "get", path: "/v1/admin/devices", tag: "admin", roles: ["admin"], summary: "Trusted browsers" },
-	{ method: "delete", path: "/v1/admin/devices/{id}", tag: "admin", roles: ["admin"], summary: "Revoke a trusted browser (ends its admin sessions)", params: [p("id", "16 hex characters")] },
+	{ method: "put", path: "/v1/access", tag: "admin", roles: ["admin"], summary: "The CLI's owner sync (deprecated): does nothing", description: "Answers `{ ok: true, ignored: true }` and changes nothing; the body is not read. Owners are users with the admin role: POST /v1/admin/users once." },
+	{ method: "get", path: "/v1/access/keys", tag: "admin", roles: ["open"], summary: "Removed (browser blessing): 410", description: REMOVED_TEXT, ok: GONE },
+	{ method: "put", path: "/v1/access/keys", tag: "admin", roles: ["open"], summary: "Removed (browser blessing): 410", description: REMOVED_TEXT, ok: GONE },
+	{ method: "get", path: "/v1/admin/devices", tag: "admin", roles: ["open"], summary: "Removed (browser blessing): 410", description: REMOVED_TEXT, ok: GONE },
+	{ method: "delete", path: "/v1/admin/devices/{id}", tag: "admin", roles: ["open"], summary: "Removed (browser blessing): 410", description: REMOVED_TEXT, params: [p("id", "anything")], ok: GONE },
 	{ method: "post", path: "/v1/central/report", tag: "admin", roles: ["admin"], summary: "Send the origin report now" },
 ];
 
@@ -951,10 +947,9 @@ const TAGS = [
 const ROLE_TEXT: Record<Role, string> = {
 	open: "open",
 	game: "game (API key)",
-	admin: "admin (the admin role: the admin token, or a user with it)",
+	admin: "admin (the admin role: an API key or a user with it)",
 	web: "web (read-only: a user or key with the viewer role)",
-	lookup: "lookup token",
-	adminToken: "the admin token only (not a session)",
+	lookup: "a key with the lookup role",
 	support: "a named key with players:read (support or admin role)",
 	mobile: "a mobile app token only (ttm_...)",
 };
@@ -963,7 +958,7 @@ function security(roles: Role[]): Record<string, string[]>[] {
 	if (roles.includes("open")) return [];
 	const out: Record<string, string[]>[] = [];
 	if (roles.includes("game")) out.push({ apiKey: [] });
-	if (roles.includes("admin") || roles.includes("adminToken")) out.push({ adminToken: [] });
+	if (roles.includes("admin")) out.push({ adminToken: [] });
 	if (roles.includes("admin") || roles.includes("web")) out.push({ session: [] });
 	if (roles.includes("admin") || roles.includes("web") || roles.includes("mobile")) out.push({ mobileToken: [] });
 	if (roles.includes("lookup")) out.push({ lookupToken: [] });
@@ -971,7 +966,7 @@ function security(roles: Role[]): Record<string, string[]>[] {
 	return out;
 }
 
-const ONLY_TEXT = { key: "a Bearer key: the env fleet key or a named key with a role that holds it, never the env admin token", envAdmin: "the env admin token as a Bearer only", noNamedKey: "not a named key", mobile: "a mobile app token only" } as const;
+const ONLY_TEXT = { key: "a Bearer API key with a role that holds it, never the key saved from TYPETORCH_ADMIN_TOKEN", mobile: "a mobile app token only" } as const;
 
 function operation(r: Route): Schema {
 	const ok = r.ok ?? { status: 200, description: "OK" };
@@ -1031,16 +1026,16 @@ export function openApiSpec(o: DocsOptions = {}): Schema {
 		paths,
 		components: {
 			securitySchemes: {
-				apiKey: { type: "http", scheme: "bearer", description: "The game API key (TYPETORCH_API_KEY, or the previous key): writes only." },
-				adminToken: { type: "http", scheme: "bearer", description: "The admin token (TYPETORCH_ADMIN_TOKEN): reads and manages everything." },
-				lookupToken: { type: "http", scheme: "bearer", description: "TYPETORCH_LOOKUP_TOKEN: GET /v1/identity/resolve only (for scripts and LLM agents)." },
+				apiKey: { type: "http", scheme: "bearer", description: "An API key with the fleet role (TYPETORCH_API_KEY saved as a key, or a ttk_ key): game data writes only." },
+				adminToken: { type: "http", scheme: "bearer", description: "An API key with the admin role (TYPETORCH_ADMIN_TOKEN saved as a key, or a ttk_ key): reads and manages everything." },
+				lookupToken: { type: "http", scheme: "bearer", description: "An API key with the lookup role (TYPETORCH_LOOKUP_TOKEN saved as a key, or a ttk_ key): GET /v1/identity/resolve only." },
 				namedKey: { type: "http", scheme: "bearer", description: "A key `ttk_<id>_<secret>` (POST /v1/admin/keys) with one or more roles: it holds their permissions; a route outside them answers 403 { error: forbidden, need }." },
 				mobileToken: {
 					type: "http",
 					scheme: "bearer",
-					description: "A mobile app token (`ttm_<id>_<secret>`, 30 to 90 days): its user's permissions (capped to read-only for a read-only sign-in), re-checked on every request. Never reaches the admin-token-only routes.",
+					description: "A mobile app token (`ttm_<id>_<secret>`, 30 to 90 days): its user's or pasted key's permissions (capped to read-only for an Expo Go sign-in), re-checked on every request.",
 				},
-				session: { type: "apiKey", in: "cookie", name: "tt_session", description: "An explorer session: its user's permissions (a user's roles, the pasted key's roles, or the admin token's), re-checked on every request. A mutation from a cookie needs a same-origin request." },
+				session: { type: "apiKey", in: "cookie", name: "tt_session", description: "An explorer session: its user's permissions (a user's roles, or the pasted key's roles), re-checked on every request. A mutation from a cookie needs a same-origin request." },
 			},
 			schemas: SCHEMAS,
 			responses: {
@@ -1090,7 +1085,7 @@ export function llmsTxt(o: DocsOptions = {}): string {
 
 Key facts for agents:
 - The API is described by the OpenAPI spec below; read it instead of crawling the docs. Every /v1 route is also served as /api/v1/....
-- Credentials are API keys with roles, and each route needs one permission (\`x-permission\` in the spec; \`GET /v1/auth/me\` lists what a key holds). Built-in roles: admin (everything; the admin token), fleet (game servers write; the fleet key), viewer (reads the explorer, read-only SQL), analyst (viewer + pid <-> UserId), support (one player's rows by UserId + the lookup), lookup (\`GET /v1/identity/resolve\` only; the lookup token). An agent should get a key with the smallest role that does the job (viewer or analyst for MCP, lookup for pid <-> UserId), never the admin token.
+- Credentials are API keys with roles, and each route needs one permission (\`x-permission\` in the spec; \`GET /v1/auth/me\` lists what a key holds). Built-in roles: admin (everything), fleet (game servers write), viewer (reads the explorer, read-only SQL), analyst (viewer + pid <-> UserId), support (one player's rows by UserId + the lookup), lookup (\`GET /v1/identity/resolve\` only). An agent should get a key with the smallest role that does the job (viewer or analyst for MCP, lookup for pid <-> UserId), never an admin key.
 - Never handle or ask for these secrets in chat; the operator sets them. Ask the operator to run any request that changes the server (settings, access, erasure, remote debug commands).
 - For analytics, \`GET /v1/queries\` lists the logical queries and \`POST /v1/query/<name>\` runs one (\`{ filters, options }\`); \`POST /v1/sql\` runs one read-only SELECT.
 - MCP: \`POST ${base}/v1/mcp\` is an MCP server (Streamable HTTP, Bearer auth, read-only) with the recorded sessions as tools: \`render_frame\` and \`contact_sheet\` return images of what the player's screen showed (the recorded UI, no 3D world), \`ui_lint\` / \`ui_lint_recent\` / \`ui_lint_diff\` find layout problems (UI over the crosshair, off-screen text, small tap targets on phones), \`last_screens\` shows what quitters last saw, \`build_report\` is the post-deploy check (new UI problems against the previous build, new errors, alerts), plus \`error_logs\`, \`live_servers\`, \`deploys\`, \`alerts\`, \`experiments\`, \`replay_summary\` and \`run_query\`; tools act with the caller's own role. The same as plain routes: \`GET /v1/recordings/<sid>/frame.png?t=12.5s\`, \`sheet.png\`, \`ui\`, \`ui-lint\`, \`summary\`, and \`GET /v1/recordings/ui-lint\`.
@@ -1112,6 +1107,6 @@ Key facts for agents:
 ## Optional
 
 - [Source code](https://github.com/typetorch/backend): this server (MIT)
-- [CLI](https://github.com/typetorch/cli): \`typetorch backend setup | run | bless\`, \`typetorch servers | report | alerts\`
+- [CLI](https://github.com/typetorch/cli): \`typetorch backend setup | run\`, \`typetorch servers | report | alerts\`
 `;
 }

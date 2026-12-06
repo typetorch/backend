@@ -1,33 +1,31 @@
 /**
  * Who is calling (plans/38). There are users, roles, permissions and API keys. Every caller holds permissions
  * (permissions.ts), the union of its roles':
- *   API keys - Bearer keys: the env tokens as built-in keys (TYPETORCH_ADMIN_TOKEN = env:admin with role admin,
- *              TYPETORCH_FLEET_KEY / TYPETORCH_API_KEY = env:fleet with role fleet, its previous value env:fleet-previous,
- *              TYPETORCH_LOOKUP_TOKEN = env:lookup with role lookup) and named keys `ttk_<id>_<secret>` (keys.ts) with
- *              one or more roles.
+ *   API keys - Bearer keys (keys.ts): `ttk_<id>_<secret>` keys made in the explorer or the CLI, and the env tokens
+ *              (TYPETORCH_ADMIN_TOKEN, TYPETORCH_API_KEY and its previous value, TYPETORCH_LOOKUP_TOKEN), which are saved
+ *              as ordinary keys at start and resolved the same way. Each has one or more roles.
  *   users    - Roblox users who sign in (explorer, mobile app): their roles are their row in roles.ts (UserStore).
- * A session or a mobile app token carries a cap (`role` in the token, for compatibility): `admin` = no cap, the user's
- * roles decide; `web` = read-only at most (READ_ONLY_PERMISSIONS: a typetorch.dev sign-in on a device that was never
- * blessed, by default). Users, roles, keys and the token login are re-checked on every request, so a removed user or a
- * revoked key loses access at once.
+ * A session or a mobile app token carries a cap (`role` in the token, for compatibility): `admin` = no cap, the roles
+ * decide; `web` = read-only at most (READ_ONLY_PERMISSIONS: the Expo Go sign-in of the mobile app). Users, roles, keys and
+ * the API key login are re-checked on every request, so a removed user or a revoked key loses access at once.
  *
  * The derived `role` on a principal (admin / web / game / lookup) is for code and clients not yet moved; the gate in
  * app.ts checks permissions.
  *
- * Mobile app tokens (`ttm_<id>_<secret>`, server/mobile-tokens.ts) are Bearers with the role of the sign-in that made
- * them, re-checked on every request like an explorer session (the user's roles, the token login for one made with the
- * admin token, the trusted browser for one made through typetorch.dev).
+ * Mobile app tokens (`ttm_<id>_<secret>`, server/mobile-tokens.ts) are Bearers made by a Roblox sign-in or by pasting an
+ * API key, re-checked on every request like an explorer session (the user's roles, or the key's: a revoked key ends them).
  *
- * Explorer sessions are signed JWTs (HS256, 3 days by default; see Sessions), keyed by a secret in the data dir and a
- * hash of the admin token, so they survive deploys and changing the token ends them all. A session is made by pasting the admin token or a
- * key that reads (plans/38), or by signing in with Roblox as a user. The cookie is HttpOnly, SameSite=Strict (Lax for the short OAuth state cookie only)
- * and Secure over https. A request authenticated by the cookie that changes something also needs the X-TypeTorch header
- * (and a matching Origin when the browser sends one); Bearer requests need neither, a browser can't attach them by itself.
+ * Explorer sessions are signed JWTs (HS256, 3 days by default; see Sessions), keyed by a secret in the data dir alone,
+ * so they survive deploys. A session is made by pasting an API key that reads (the "API key login", the runtime setting
+ * `tokenLogin`), or by signing in with Roblox as a user. The cookie is HttpOnly, SameSite=Strict (Lax for the short OAuth
+ * state cookie only) and Secure over https. A request authenticated by the cookie that changes something also needs the
+ * X-TypeTorch header (and a matching Origin when the browser sends one); Bearer requests need neither, a browser can't
+ * attach them by itself.
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { bearer, readCookie, tokenIn } from "./http.ts";
+import { bearer, readCookie } from "./http.ts";
 import { KeyStore, type CallerKey } from "./keys.ts";
 import { legacyRole, READ_ONLY_PERMISSIONS, type Permission } from "./permissions.ts";
 
@@ -36,9 +34,8 @@ export const CSRF_HEADER = "x-typetorch";
 
 /** Who a session belongs to. */
 export type SessionUser =
-	| { kind: "token" }
 	| { kind: "roblox"; userId: number; name: string; displayName?: string; avatar?: string; login?: "typetorch.dev" }
-	/** A named API key (plans/31): a Bearer, or an explorer session made by pasting it (plans/38). */
+	/** An API key: a Bearer, or an explorer session or mobile app token made by pasting it. */
 	| { kind: "key"; id: string; name: string };
 
 /** What a session (or a Bearer) may do: `admin` reads and manages, `web` only reads. */
@@ -51,16 +48,18 @@ export interface Session {
 	seen: number;
 	/** The JWT's id (jti). */
 	id?: string;
-	/** Hash of the admin token this session was made with. */
-	tokenHash: string;
-	/** The blessed device a typetorch.dev admin session came from: revoking the device ends the session. */
-	device?: string;
 }
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 
 export interface SessionsOptions {
-	adminToken: string;
+	/**
+	 * The upgrade from sessions keyed by the admin token (before API keys only): the TYPETORCH_ADMIN_TOKEN value, so
+	 * sessions signed the old way keep working until they expire (at most `maxMs` after the first start of this build).
+	 */
+	legacyAdminToken?: string;
+	/** Who an old admin-token session (`{ kind: "token" }`) is now: the key saved from that token, or undefined (refused). */
+	legacyTokenUser?: () => SessionUser | undefined;
 	/** Absolute lifetime of a session (the JWT's exp), ms. */
 	maxMs: number;
 	/**
@@ -89,34 +88,39 @@ interface Claims {
 	exp: number;
 	role: AccessRole;
 	user: SessionUser;
-	dev?: string;
 }
 
 interface SessionsFile {
 	secret: string;
 	/** jti -> exp (ms): signed out before their time. */
 	revoked: Record<string, number>;
+	/** When this build first used the file (unix ms): old admin-token sessions are accepted until it plus the lifetime. */
+	v2Since?: number;
 }
 
 function validUser(u: unknown): u is SessionUser {
 	if (typeof u !== "object" || u === null) return false;
 	const user = u as Record<string, unknown>;
-	if (user.kind === "token") return true;
 	if (user.kind === "key") return typeof user.id === "string" && /^[0-9a-z]{10}$/.test(user.id) && typeof user.name === "string";
 	return user.kind === "roblox" && Number.isSafeInteger(user.userId) && typeof user.name === "string";
 }
 
 /**
  * Explorer sessions as signed JWTs (HS256) in the session cookie: nothing per session is kept on the server, so a
- * deploy or a restart signs no one out. The key is HMAC(secret, admin token hash): the secret is made once and kept in
- * the data dir, and changing the admin token makes every session's signature wrong. A session lasts `maxMs` from sign-in
- * (no idle timeout, no sliding renewal). Signing out puts the token's id on a small list on disk until it would have
- * expired anyway, so a copied cookie stops working too.
+ * deploy or a restart signs no one out. The key is HMAC(secret, a fixed label): the secret is made once and kept in the
+ * data dir (deleting the file signs everyone out). A session lasts `maxMs` from sign-in (no idle timeout, no sliding
+ * renewal). Signing out puts the token's id on a small list on disk until it would have expired anyway, so a copied
+ * cookie stops working too.
+ *
+ * The upgrade: builds before API keys keyed sessions by HMAC(secret, admin token hash). Those keep working (an admin
+ * token session becomes the session of the key saved from that token) while TYPETORCH_ADMIN_TOKEN is still that value,
+ * until `v2Since` + `maxMs`, after which no old session can be alive anyway.
  */
 export class Sessions {
-	private readonly tokenHash: string;
+	private readonly legacyHash: string | undefined;
 	private readonly clock: () => number;
 	private secret: Buffer;
+	private v2Since: number;
 	private revoked = new Map<string, number>();
 	/** Sessions this process issued or saw since it started (jti -> session, exp): counts and endWhere only. */
 	private readonly live = new Map<string, { session: Session; exp: number }>();
@@ -124,18 +128,27 @@ export class Sessions {
 	private checkedAt = 0;
 
 	constructor(private readonly options: SessionsOptions) {
-		this.tokenHash = Sessions.hashToken(options.adminToken);
+		this.legacyHash = options.legacyAdminToken ? Sessions.hashToken(options.legacyAdminToken) : undefined;
 		this.clock = options.clock ?? Date.now;
 		this.secret = randomBytes(32);
+		this.v2Since = this.clock();
 		if (options.file) this.load(true);
 	}
 
+	/** The hash the builds before API keys bound sessions and mobile app tokens to (`tt-session-v1`). */
 	static hashToken(adminToken: string): string {
 		return sha256(`tt-session-v1\0${adminToken}`);
 	}
 
-	private key(tokenHash: string): Buffer {
-		return createHmac("sha256", this.secret).update(`tt-session-jwt-v1\0${tokenHash}`).digest();
+	/** The signing key: the secret alone. */
+	private key(): Buffer {
+		return createHmac("sha256", this.secret).update("tt-session-jwt-v2").digest();
+	}
+
+	/** The key of a session from before API keys, while the upgrade window is open; else undefined. */
+	private legacyKey(now: number): Buffer | undefined {
+		if (!this.legacyHash || now >= this.v2Since + this.options.maxMs) return undefined;
+		return createHmac("sha256", this.secret).update(`tt-session-jwt-v1\0${this.legacyHash}`).digest();
 	}
 
 	private readFile(): SessionsFile | undefined {
@@ -148,7 +161,7 @@ export class Sessions {
 			if (parsed.revoked && typeof parsed.revoked === "object") {
 				for (const [jti, exp] of Object.entries(parsed.revoked)) if (typeof exp === "number") revoked[jti] = exp;
 			}
-			return { secret: parsed.secret, revoked };
+			return { secret: parsed.secret, revoked, ...(Number.isSafeInteger(parsed.v2Since) ? { v2Since: parsed.v2Since as number } : {}) };
 		} catch {
 			return undefined;
 		}
@@ -161,6 +174,9 @@ export class Sessions {
 		if (found) {
 			this.secret = Buffer.from(found.secret, "base64url");
 			this.revoked = new Map(Object.entries(found.revoked));
+			// An older build of a rolling deploy rewrites the file without it: the earliest one seen is kept.
+			if (found.v2Since !== undefined && found.v2Since < this.v2Since) this.v2Since = found.v2Since;
+			if (first && found.v2Since === undefined) this.write();
 		} else if (first) {
 			if (existsSync(file)) throw new Error(`${file} is unreadable: fix or delete it (deleting signs everyone out)`);
 			this.write();
@@ -190,7 +206,7 @@ export class Sessions {
 		while (this.revoked.size > REVOKED_MAX) this.revoked.delete(this.revoked.keys().next().value as string);
 		mkdirSync(dirname(file), { recursive: true });
 		const tmp = `${file}.${process.pid}.tmp`;
-		writeFileSync(tmp, `${JSON.stringify({ secret: this.secret.toString("base64url"), revoked: Object.fromEntries(this.revoked) })}\n`, { mode: 0o600 });
+		writeFileSync(tmp, `${JSON.stringify({ secret: this.secret.toString("base64url"), revoked: Object.fromEntries(this.revoked), v2Since: this.v2Since })}\n`, { mode: 0o600 });
 		try {
 			chmodSync(tmp, 0o600);
 		} catch {}
@@ -206,7 +222,7 @@ export class Sessions {
 	}
 
 	/** A new session; returns the cookie value (a JWT). */
-	create(user: SessionUser, role: AccessRole = "admin", tokenHash: string = this.tokenHash, device?: string): string {
+	create(user: SessionUser, role: AccessRole = "admin"): string {
 		const now = this.clock();
 		const claims: Claims = {
 			v: 1,
@@ -215,16 +231,15 @@ export class Sessions {
 			exp: Math.floor((now + this.options.maxMs) / 1000),
 			role,
 			user,
-			...(device ? { dev: device } : {}),
 		};
 		const body = `${JWT_HEADER}.${Buffer.from(JSON.stringify(claims)).toString("base64url")}`;
-		const token = `${body}.${createHmac("sha256", this.key(tokenHash)).update(body).digest("base64url")}`;
-		if (tokenHash === this.tokenHash) this.remember(claims, now);
+		const token = `${body}.${createHmac("sha256", this.key()).update(body).digest("base64url")}`;
+		this.remember(claims, now);
 		return token;
 	}
 
 	private remember(claims: Claims, now: number): Session {
-		const session: Session = { user: claims.user, role: claims.role, created: claims.iat * 1000, seen: now, tokenHash: this.tokenHash, id: claims.jti, ...(claims.dev ? { device: claims.dev } : {}) };
+		const session: Session = { user: claims.user, role: claims.role, created: claims.iat * 1000, seen: now, id: claims.jti };
 		this.live.delete(claims.jti);
 		this.live.set(claims.jti, { session, exp: claims.exp * 1000 });
 		const max = this.options.maxSessions ?? 1000;
@@ -237,9 +252,14 @@ export class Sessions {
 		const parts = token.split(".");
 		if (parts.length !== 3 || parts[0] !== JWT_HEADER) return undefined;
 		const [header, payload, signature] = parts as [string, string, string];
-		const expected = createHmac("sha256", this.key(this.tokenHash)).update(`${header}.${payload}`).digest();
 		const given = Buffer.from(signature, "base64url");
-		if (given.length !== expected.length || !timingSafeEqual(given, expected)) return undefined;
+		const signedWith = (key: Buffer) => {
+			const expected = createHmac("sha256", key).update(`${header}.${payload}`).digest();
+			return given.length === expected.length && timingSafeEqual(given, expected);
+		};
+		const legacy = this.legacyKey(now);
+		const old = !signedWith(this.key());
+		if (old && !(legacy && signedWith(legacy))) return undefined;
 		let claims: Claims;
 		try {
 			claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as Claims;
@@ -248,7 +268,14 @@ export class Sessions {
 		}
 		if (claims?.v !== 1 || typeof claims.jti !== "string" || !Number.isSafeInteger(claims.iat) || !Number.isSafeInteger(claims.exp)) return undefined;
 		if (claims.role !== "admin" && claims.role !== "web") return undefined;
-		if (!validUser(claims.user) || (claims.dev !== undefined && typeof claims.dev !== "string")) return undefined;
+		// A session from before API keys: its admin-token user is the key saved from that token now (its `dev` claim, the
+		// blessed browser it came from, means nothing any more).
+		if (old && (claims.user as { kind?: unknown } | undefined)?.kind === "token") {
+			const user = this.options.legacyTokenUser?.();
+			if (!user) return undefined;
+			claims = { v: claims.v, jti: claims.jti, iat: claims.iat, exp: claims.exp, role: claims.role, user };
+		}
+		if (!validUser(claims.user)) return undefined;
 		const iat = claims.iat * 1000;
 		// exp, and the lifetime as it is set now (lowering TYPETORCH_SESSION_MAX_DAYS shortens old sessions too).
 		if (claims.exp * 1000 <= now || iat > now + SKEW_MS || now - iat > this.options.maxMs) return undefined;
@@ -339,93 +366,44 @@ export type Principal = Grants &
 /** A signed-in caller: the admin or the web role (a person, or a key that reads). */
 export type SignedIn = Principal & { role: AccessRole };
 
-/** The env tokens as built-in keys (plans/38): their ids, env names, roles and what they are in plain words. */
-export const ENV_KEYS = {
-	admin: { id: "env:admin", name: "TYPETORCH_ADMIN_TOKEN", roles: ["admin"], about: "Admin key: everything, including who gets in. Your CLI (.env) holds it; it is also the token login of the explorer." },
-	fleet: { id: "env:fleet", name: "TYPETORCH_FLEET_KEY / TYPETORCH_API_KEY", roles: ["fleet"], about: "Fleet key: game servers use it to send data (events, heartbeats, errors). It reads nothing. The CLI writes it into the signed settings record (backend.key)." },
-	fleetPrevious: { id: "env:fleet-previous", name: "TYPETORCH_FLEET_KEY_PREVIOUS / TYPETORCH_API_KEY_PREVIOUS", roles: ["fleet"], about: "The previous fleet key, still accepted while game servers move to the new one. Remove it once they all have." },
-	lookup: { id: "env:lookup", name: "TYPETORCH_LOOKUP_TOKEN", roles: ["lookup"], about: "Lookup key: maps player ids to Roblox UserIds and nothing else, for scripts and LLM agents." },
-} as const;
-
 export interface AuthOptions {
-	adminToken: string;
-	apiKeys: readonly string[];
-	/** The lookup token, when one is set. */
-	lookupToken?: string;
 	sessions: Sessions;
 	/** The permissions of a set of roles (built-in and custom). */
 	permissionsOf(roles: readonly string[]): Set<Permission>;
 	/** A Roblox user's roles (none: not a user). */
 	userRoles(userId: number): string[];
-	/** Named API keys (plans/31); absent = env tokens only. */
-	keys?: KeyStore;
-	/** Whether the token login is on; a token session (and a pasted-key session) ends while it is off. */
+	/** The API keys (keys.ts): `ttk_` keys and the env tokens saved as keys. */
+	keys: KeyStore;
+	/** Whether the API key login is on; a pasted-key session and a pasted-key app token end while it is off. */
 	tokenLogin?(): boolean;
-	/** Whether a blessed device still is; a session a device opened ends with it. */
-	deviceActive?(id: string): boolean;
 	/** The mobile app tokens (`ttm_...` Bearers), when the server keeps them. */
 	mobileTokens?: {
-		resolve(token: string, currentAdminTokenHash: string): { id: string; user: SessionUser; role: AccessRole; expires: number; blessedDevice: string | null } | undefined;
+		resolve(token: string): { id: string; user: SessionUser; role: AccessRole; expires: number } | undefined;
 		revoke(id: string, reason: string): Promise<boolean>;
 		deadReason(token: string): string | undefined;
 	};
 }
 
-const toKey = (k: { id: string; name: string; roles: readonly string[] }): CallerKey => ({ id: k.id, name: k.name, roles: [...k.roles], builtIn: true });
-
 export class Auth {
-	private readonly adminTokenHash: string;
-
-	constructor(private readonly o: AuthOptions) {
-		this.adminTokenHash = Sessions.hashToken(o.adminToken);
-	}
+	constructor(private readonly o: AuthOptions) {}
 
 	get sessions(): Sessions {
 		return this.o.sessions;
 	}
 
-	/** The request carries the admin token as a Bearer header. */
-	hasAdminBearer(req: Request): boolean {
-		return tokenIn(bearer(req), [this.o.adminToken]);
-	}
-
-	/** The env token behind a Bearer, as a built-in key, or undefined. */
-	envKey(token: string | undefined): CallerKey | undefined {
-		if (token === undefined) return undefined;
-		if (tokenIn(token, [this.o.adminToken])) return toKey(ENV_KEYS.admin);
-		if (tokenIn(token, this.o.apiKeys.slice(0, 1))) return toKey(ENV_KEYS.fleet);
-		if (tokenIn(token, this.o.apiKeys.slice(1))) return toKey(ENV_KEYS.fleetPrevious);
-		if (this.o.lookupToken !== undefined && tokenIn(token, [this.o.lookupToken])) return toKey(ENV_KEYS.lookup);
-		return undefined;
-	}
-
-	/** The built-in keys this server has (the lookup token and the previous fleet key only when set). */
-	builtInKeys(): { id: string; name: string; roles: string[]; about: string }[] {
-		const out: { id: string; name: string; roles: string[]; about: string }[] = [ENV_KEYS.admin, ENV_KEYS.fleet].map((k) => ({ ...k, roles: [...k.roles] }));
-		if (this.o.apiKeys.length > 1) out.push({ ...ENV_KEYS.fleetPrevious, roles: [...ENV_KEYS.fleetPrevious.roles] });
-		if (this.o.lookupToken !== undefined) out.push({ ...ENV_KEYS.lookup, roles: [...ENV_KEYS.lookup.roles] });
-		return out;
-	}
-
-	/** The key (env or named) behind the Bearer header, or undefined. */
+	/** The active API key behind the Bearer header (a `ttk_` key or an env token saved as a key), or undefined. */
 	bearerKey(req: Request): CallerKey | undefined {
-		const token = bearer(req);
-		return this.envKey(token) ?? this.key(req);
+		return this.o.keys.resolve(bearer(req));
 	}
 
 	/**
-	 * A Bearer key that may write game data (the fleet key, the previous one, a named key with ingest:write). Never the env
-	 * admin token: it must not live in game servers, so it is not a game key even though its role holds every permission.
+	 * A Bearer key that may write game data (a key whose roles hold ingest:write). Never the key saved from
+	 * TYPETORCH_ADMIN_TOKEN: it must not live in game servers, so it is not a game key even though its role holds every
+	 * permission.
 	 */
 	hasGameKey(req: Request): boolean {
 		const key = this.bearerKey(req);
-		return key !== undefined && key.id !== ENV_KEYS.admin.id && this.o.permissionsOf(key.roles).has("ingest:write");
-	}
-
-	/** The active named key behind the Bearer header, or undefined. */
-	key(req: Request): CallerKey | undefined {
-		const token = bearer(req);
-		return this.o.keys && KeyStore.looksLikeKey(token) ? this.o.keys.resolve(token) : undefined;
+		return key !== undefined && key.origin !== "env:admin" && this.o.permissionsOf(key.roles).has("ingest:write");
 	}
 
 	/** What a set of roles grants, capped for a read-only (`web`) session. */
@@ -437,9 +415,8 @@ export class Auth {
 
 	/** The roles behind a session's user right now; undefined when the user has no access left (a key revoked). */
 	private userRoles(user: SessionUser): readonly string[] | undefined {
-		if (user.kind === "token") return ENV_KEYS.admin.roles;
 		if (user.kind === "roblox") return this.o.userRoles(user.userId);
-		return this.o.keys?.byId(user.id)?.roles;
+		return this.o.keys.byId(user.id)?.roles;
 	}
 
 	/** The grants of a session's user under its role (the cap); undefined when nothing is left. */
@@ -458,7 +435,7 @@ export class Auth {
 		return this.o.permissionsOf(this.o.userRoles(userId)).size ? "admin" : undefined;
 	}
 
-	/** Whether a Roblox user's roles give more than read-only (so a typetorch.dev sign-in needs a trusted browser for it). */
+	/** Whether a Roblox user's roles give more than read-only (the deprecated `role` says "web" otherwise). */
 	robloxHoldsMoreThanReadOnly(userId: number): boolean {
 		return [...this.o.permissionsOf(this.o.userRoles(userId))].some((p) => !READ_ONLY_PERMISSIONS.has(p));
 	}
@@ -475,18 +452,20 @@ export class Auth {
 		return { role: legacyRole(grants.permissions) === "admin" ? "admin" : "web", grants };
 	}
 
+	/** Whether the API key login is off (pasted-key sessions and app tokens end then). */
+	private keyLoginOff(): boolean {
+		return this.o.tokenLogin !== undefined && !this.o.tokenLogin();
+	}
+
 	/**
 	 * The explorer session behind the request's cookie, if it is live and its user still holds something (a removed
-	 * user, a revoked key, the token login turned off or a revoked device end it).
+	 * user, a revoked key or the API key login turned off end it).
 	 */
 	cookieSession(req: Request): { session: Session; cookie: string } | undefined {
 		const cookie = readCookie(req, SESSION_COOKIE);
 		const session = this.o.sessions.get(cookie);
 		if (!session || !cookie) return undefined;
-		const stale =
-			this.userGrants(session.user, session.role) === undefined ||
-			((session.user.kind === "token" || session.user.kind === "key") && this.o.tokenLogin !== undefined && !this.o.tokenLogin()) ||
-			(session.device !== undefined && this.o.deviceActive !== undefined && !this.o.deviceActive(session.device));
+		const stale = this.userGrants(session.user, session.role) === undefined || (session.user.kind === "key" && this.keyLoginOff());
 		if (stale) {
 			this.o.sessions.destroy(cookie);
 			return undefined;
@@ -501,20 +480,12 @@ export class Auth {
 	mobilePrincipal(req: Request): (Principal & { role: AccessRole; via: "bearer"; mobile: MobileRef }) | undefined {
 		const given = bearer(req);
 		if (!given?.startsWith("ttm_") || !this.o.mobileTokens) return undefined;
-		const t = this.o.mobileTokens.resolve(given, this.adminTokenHash);
+		const t = this.o.mobileTokens.resolve(given);
 		if (!t) return undefined;
-		// The same checks as an explorer session (cookieSession): access still held, the token login still on for a
-		// token made with the admin token, the trusted browser still trusted for a typetorch.dev sign-in.
+		// The same checks as an explorer session (cookieSession): access still held, the API key login still on for a
+		// token made by pasting a key.
 		const held = this.signedIn(t.user, t.role);
-		const stale = !held
-			? t.user.kind === "roblox"
-				? "no longer a user"
-				: "no access left"
-			: t.user.kind === "token" && this.o.tokenLogin !== undefined && !this.o.tokenLogin()
-				? "token login turned off"
-				: t.blessedDevice && this.o.deviceActive !== undefined && !this.o.deviceActive(t.blessedDevice)
-					? "trusted browser revoked"
-					: undefined;
+		const stale = !held ? (t.user.kind === "roblox" ? "no longer a user" : "no access left") : t.user.kind === "key" && this.keyLoginOff() ? "API key login turned off" : undefined;
 		if (stale || !held) {
 			void this.o.mobileTokens.revoke(t.id, stale ?? "no access left").catch(() => {});
 			return undefined;
@@ -533,16 +504,16 @@ export class Auth {
 	}
 
 	/**
-	 * The principal of a key (env or named). A key that only writes game data (role game) or only looks players up
-	 * (identity:resolve, players:read: role lookup) is not signed in; any other key is, with role admin (every permission)
-	 * or web (the rest, e.g. a custom role with settings:write only).
+	 * The principal of a key. A key that only writes game data (role game) or only looks players up (identity:resolve,
+	 * players:read: role lookup) is not signed in; any other key is, with role admin (every permission) or web (the rest,
+	 * e.g. a custom role with settings:write only).
 	 */
 	keyPrincipal(key: CallerKey): Principal {
 		const grants = this.grants(key.roles);
 		const held = [...grants.permissions];
 		if (held.length && held.every((p) => p === "ingest:write")) return { role: "game", via: "bearer", key, ...grants };
 		if (held.every((p) => p === "identity:resolve" || p === "players:read")) return { role: "lookup", via: "bearer", key, ...grants };
-		const user: SessionUser = key.id === ENV_KEYS.admin.id ? { kind: "token" } : { kind: "key", id: key.id, name: key.name };
+		const user: SessionUser = { kind: "key", id: key.id, name: key.name };
 		return { role: legacyRole(grants.permissions) === "admin" ? "admin" : "web", via: "bearer", user, key, ...grants };
 	}
 

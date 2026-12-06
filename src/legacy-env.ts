@@ -1,11 +1,16 @@
 /**
  * Environment variable names from before the rename to one backend (TT_ANALYTICS_*, TT_FLEET_*, TT_SERVER_PARTS,
- * TYPETORCH_FLEET_*). They are still read for one release; each use gives a one-line warning that names the new variable.
- * Values are never part of a warning.
+ * TYPETORCH_FLEET_*), read for one release after 2026-10-09 and no longer. One that is set while its new name is not
+ * stops the start with a message naming the new variable (silently ignoring it could leave a server with no key or the
+ * wrong data dir); one set next to its new name is only a warning. Values are never part of a message.
  */
 
-/** Old name -> new name. Read for one release, with a warning. (TT_ANALYTICS_INGEST_TOKENS is a list: handled apart.) */
+/** Old name -> new name. No longer read (see the header). */
 export const LEGACY_ENV: Readonly<Record<string, string>> = {
+	TT_ANALYTICS_INGEST_TOKENS: "TYPETORCH_API_KEY",
+	// An alias of plans/38 that was never released.
+	TYPETORCH_FLEET_KEY: "TYPETORCH_API_KEY",
+	TYPETORCH_FLEET_KEY_PREVIOUS: "TYPETORCH_API_KEY_PREVIOUS",
 	TT_ANALYTICS_ADMIN_TOKEN: "TYPETORCH_ADMIN_TOKEN",
 	TYPETORCH_FLEET_TOKEN: "TYPETORCH_ADMIN_TOKEN",
 	TYPETORCH_FLEET_INGEST_TOKEN: "TYPETORCH_API_KEY",
@@ -48,22 +53,23 @@ export const LEGACY_CLIENT_ENV: Readonly<Record<string, string>> = {
 	TYPETORCH_FLEET_TOKEN: "TYPETORCH_ADMIN_TOKEN",
 };
 
+/** An old variable name set without its new one (the start stops). */
+export class LegacyEnvError extends Error {}
+
 /**
- * Copies each old name's value to its new name (the new name wins when both are set) and returns one warning per old
- * name found. Returns a new object; the input is left alone.
+ * Checks for old names: throws LegacyEnvError naming the new variable when an old one is set and its new one is not;
+ * returns one warning per old name set next to its new one (it is ignored). Returns the env without the old names.
  */
 export function applyLegacyEnv(env: Record<string, string | undefined>, map: Readonly<Record<string, string>> = LEGACY_ENV): { env: Record<string, string | undefined>; warnings: string[] } {
 	const out = { ...env };
 	const warnings: string[] = [];
+	const missing: string[] = [];
 	for (const [old, current] of Object.entries(map)) {
 		if (out[old] === undefined || out[old] === "") continue;
-		if (out[current] === undefined || out[current] === "") {
-			out[current] = out[old];
-			warnings.push(`${old} is deprecated: use ${current}`);
-		} else {
-			warnings.push(`${old} is ignored because ${current} is set; remove it`);
-		}
+		if (out[current] === undefined || out[current] === "") missing.push(`${old} is no longer read: rename it to ${current}`);
+		else warnings.push(`${old} is ignored (${current} is set); remove it`);
 		delete out[old];
 	}
+	if (missing.length) throw new LegacyEnvError(`old environment variable names (removed after one release): ${missing.join("; ")}`);
 	return { env: out, warnings };
 }
