@@ -1,25 +1,26 @@
 /**
- * Who is calling (plans/38). Every caller holds permissions (permissions.ts), the union of its groups':
- *   keys     - Bearer keys: the env tokens as built-in keys (TYPETORCH_ADMIN_TOKEN = env:admin in group admin,
- *              TYPETORCH_FLEET_KEY / TYPETORCH_API_KEY = env:fleet in group fleet, its previous value env:fleet-previous,
- *              TYPETORCH_LOOKUP_TOKEN = env:lookup in group lookup) and named keys `ttk_<id>_<secret>` (keys.ts) in one
- *              or more groups.
- *   people   - Roblox users who sign in (explorer, mobile app): their groups come from membership (groups.ts: the CLI's
- *              owner list = admin, the Viewers setting = viewer, members added in the explorer).
- * A session or a mobile app token carries a role that caps it: `admin` holds what its user's groups give, `web` at most
- * what a viewer holds (a viewer, or an owner on a typetorch.dev device that was never blessed). Membership, keys and the
- * token login are re-checked on every request, so a removed member or a revoked key loses access at once.
+ * Who is calling (plans/38). There are users, roles, permissions and API keys. Every caller holds permissions
+ * (permissions.ts), the union of its roles':
+ *   API keys - Bearer keys: the env tokens as built-in keys (TYPETORCH_ADMIN_TOKEN = env:admin with role admin,
+ *              TYPETORCH_FLEET_KEY / TYPETORCH_API_KEY = env:fleet with role fleet, its previous value env:fleet-previous,
+ *              TYPETORCH_LOOKUP_TOKEN = env:lookup with role lookup) and named keys `ttk_<id>_<secret>` (keys.ts) with
+ *              one or more roles.
+ *   users    - Roblox users who sign in (explorer, mobile app): their roles are their row in roles.ts (UserStore).
+ * A session or a mobile app token carries a cap (`role` in the token, for compatibility): `admin` = no cap, the user's
+ * roles decide; `web` = read-only at most (READ_ONLY_PERMISSIONS: a typetorch.dev sign-in on a device that was never
+ * blessed, by default). Users, roles, keys and the token login are re-checked on every request, so a removed user or a
+ * revoked key loses access at once.
  *
  * The derived `role` on a principal (admin / web / game / lookup) is for code and clients not yet moved; the gate in
  * app.ts checks permissions.
  *
  * Mobile app tokens (`ttm_<id>_<secret>`, server/mobile-tokens.ts) are Bearers with the role of the sign-in that made
- * them, re-checked on every request like an explorer session (the user's groups, the token login for one made with the
- * admin token, the trusted browser for one an owner made through typetorch.dev).
+ * them, re-checked on every request like an explorer session (the user's roles, the token login for one made with the
+ * admin token, the trusted browser for one made through typetorch.dev).
  *
  * Explorer sessions are signed JWTs (HS256, 3 days by default; see Sessions), keyed by a secret in the data dir and a
  * hash of the admin token, so they survive deploys and changing the token ends them all. A session is made by pasting the admin token or a
- * key that reads (plans/38), or by signing in with Roblox as a member. The cookie is HttpOnly, SameSite=Strict (Lax for the short OAuth state cookie only)
+ * key that reads (plans/38), or by signing in with Roblox as a user. The cookie is HttpOnly, SameSite=Strict (Lax for the short OAuth state cookie only)
  * and Secure over https. A request authenticated by the cookie that changes something also needs the X-TypeTorch header
  * (and a matching Origin when the browser sends one); Bearer requests need neither, a browser can't attach them by itself.
  */
@@ -28,7 +29,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, w
 import { dirname } from "node:path";
 import { bearer, readCookie, tokenIn } from "./http.ts";
 import { KeyStore, type CallerKey } from "./keys.ts";
-import { legacyRole, VIEWER_PERMISSIONS, type Permission } from "./permissions.ts";
+import { legacyRole, READ_ONLY_PERMISSIONS, type Permission } from "./permissions.ts";
 
 export const SESSION_COOKIE = "tt_session";
 export const CSRF_HEADER = "x-typetorch";
@@ -284,7 +285,7 @@ export class Sessions {
 
 	/**
 	 * Ends every session this process knows of that the predicate matches; returns how many. Sessions it never saw are
-	 * stopped by the checks on every request instead (Auth: the owner / viewer lists, the device, the token login).
+	 * stopped by the checks on every request instead (Auth: the user's roles, the device, the token login).
 	 */
 	endWhere(match: (session: Session) => boolean): number {
 		const now = this.clock();
@@ -317,10 +318,10 @@ export interface MobileRef {
 	expires: number;
 }
 
-/** What a caller holds: the union of its groups' permissions (capped for a read-only session), and the groups. */
+/** What a caller holds: the union of its roles' permissions (capped for a read-only session), and the roles. */
 export interface Grants {
 	permissions: ReadonlySet<Permission>;
-	groups: readonly string[];
+	roles: readonly string[];
 }
 
 /**
@@ -338,12 +339,12 @@ export type Principal = Grants &
 /** A signed-in caller: the admin or the web role (a person, or a key that reads). */
 export type SignedIn = Principal & { role: AccessRole };
 
-/** The env tokens as built-in keys (plans/38): their ids, env names, groups and what they are in plain words. */
+/** The env tokens as built-in keys (plans/38): their ids, env names, roles and what they are in plain words. */
 export const ENV_KEYS = {
-	admin: { id: "env:admin", name: "TYPETORCH_ADMIN_TOKEN", groups: ["admin"], about: "Admin key: everything, including who gets in. The owner's CLI (.env) holds it; it is also the token login of the explorer." },
-	fleet: { id: "env:fleet", name: "TYPETORCH_FLEET_KEY / TYPETORCH_API_KEY", groups: ["fleet"], about: "Fleet key: game servers use it to send data (events, heartbeats, errors). It reads nothing. The CLI writes it into the signed settings record (backend.key)." },
-	fleetPrevious: { id: "env:fleet-previous", name: "TYPETORCH_FLEET_KEY_PREVIOUS / TYPETORCH_API_KEY_PREVIOUS", groups: ["fleet"], about: "The previous fleet key, still accepted while game servers move to the new one. Remove it once they all have." },
-	lookup: { id: "env:lookup", name: "TYPETORCH_LOOKUP_TOKEN", groups: ["lookup"], about: "Lookup key: maps player ids to Roblox UserIds and nothing else, for scripts and LLM agents." },
+	admin: { id: "env:admin", name: "TYPETORCH_ADMIN_TOKEN", roles: ["admin"], about: "Admin key: everything, including who gets in. Your CLI (.env) holds it; it is also the token login of the explorer." },
+	fleet: { id: "env:fleet", name: "TYPETORCH_FLEET_KEY / TYPETORCH_API_KEY", roles: ["fleet"], about: "Fleet key: game servers use it to send data (events, heartbeats, errors). It reads nothing. The CLI writes it into the signed settings record (backend.key)." },
+	fleetPrevious: { id: "env:fleet-previous", name: "TYPETORCH_FLEET_KEY_PREVIOUS / TYPETORCH_API_KEY_PREVIOUS", roles: ["fleet"], about: "The previous fleet key, still accepted while game servers move to the new one. Remove it once they all have." },
+	lookup: { id: "env:lookup", name: "TYPETORCH_LOOKUP_TOKEN", roles: ["lookup"], about: "Lookup key: maps player ids to Roblox UserIds and nothing else, for scripts and LLM agents." },
 } as const;
 
 export interface AuthOptions {
@@ -352,10 +353,10 @@ export interface AuthOptions {
 	/** The lookup token, when one is set. */
 	lookupToken?: string;
 	sessions: Sessions;
-	/** The permissions of a set of groups (built-in and custom). */
-	permissionsOf(groups: readonly string[]): Set<Permission>;
-	/** The groups a Roblox user is a member of (owners: admin; viewers: viewer; members added in the explorer). */
-	memberGroups(userId: number): string[];
+	/** The permissions of a set of roles (built-in and custom). */
+	permissionsOf(roles: readonly string[]): Set<Permission>;
+	/** A Roblox user's roles (none: not a user). */
+	userRoles(userId: number): string[];
 	/** Named API keys (plans/31); absent = env tokens only. */
 	keys?: KeyStore;
 	/** Whether the token login is on; a token session (and a pasted-key session) ends while it is off. */
@@ -370,7 +371,7 @@ export interface AuthOptions {
 	};
 }
 
-const toKey = (k: { id: string; name: string; groups: readonly string[] }): CallerKey => ({ id: k.id, name: k.name, groups: [...k.groups], builtIn: true });
+const toKey = (k: { id: string; name: string; roles: readonly string[] }): CallerKey => ({ id: k.id, name: k.name, roles: [...k.roles], builtIn: true });
 
 export class Auth {
 	private readonly adminTokenHash: string;
@@ -399,10 +400,10 @@ export class Auth {
 	}
 
 	/** The built-in keys this server has (the lookup token and the previous fleet key only when set). */
-	builtInKeys(): { id: string; name: string; groups: string[]; about: string }[] {
-		const out: { id: string; name: string; groups: string[]; about: string }[] = [ENV_KEYS.admin, ENV_KEYS.fleet].map((k) => ({ ...k, groups: [...k.groups] }));
-		if (this.o.apiKeys.length > 1) out.push({ ...ENV_KEYS.fleetPrevious, groups: [...ENV_KEYS.fleetPrevious.groups] });
-		if (this.o.lookupToken !== undefined) out.push({ ...ENV_KEYS.lookup, groups: [...ENV_KEYS.lookup.groups] });
+	builtInKeys(): { id: string; name: string; roles: string[]; about: string }[] {
+		const out: { id: string; name: string; roles: string[]; about: string }[] = [ENV_KEYS.admin, ENV_KEYS.fleet].map((k) => ({ ...k, roles: [...k.roles] }));
+		if (this.o.apiKeys.length > 1) out.push({ ...ENV_KEYS.fleetPrevious, roles: [...ENV_KEYS.fleetPrevious.roles] });
+		if (this.o.lookupToken !== undefined) out.push({ ...ENV_KEYS.lookup, roles: [...ENV_KEYS.lookup.roles] });
 		return out;
 	}
 
@@ -414,11 +415,11 @@ export class Auth {
 
 	/**
 	 * A Bearer key that may write game data (the fleet key, the previous one, a named key with ingest:write). Never the env
-	 * admin token: it must not live in game servers, so it is not a game key even though its group holds every permission.
+	 * admin token: it must not live in game servers, so it is not a game key even though its role holds every permission.
 	 */
 	hasGameKey(req: Request): boolean {
 		const key = this.bearerKey(req);
-		return key !== undefined && key.id !== ENV_KEYS.admin.id && this.o.permissionsOf(key.groups).has("ingest:write");
+		return key !== undefined && key.id !== ENV_KEYS.admin.id && this.o.permissionsOf(key.roles).has("ingest:write");
 	}
 
 	/** The active named key behind the Bearer header, or undefined. */
@@ -427,39 +428,42 @@ export class Auth {
 		return this.o.keys && KeyStore.looksLikeKey(token) ? this.o.keys.resolve(token) : undefined;
 	}
 
-	/** What a set of groups grants, capped for a read-only (web) session. */
-	grants(groups: readonly string[], cap: AccessRole = "admin"): Grants {
-		const all = this.o.permissionsOf(groups);
-		const permissions = cap === "web" ? new Set([...all].filter((p) => VIEWER_PERMISSIONS.has(p))) : all;
-		return { permissions, groups: [...groups] };
+	/** What a set of roles grants, capped for a read-only (`web`) session. */
+	grants(roles: readonly string[], cap: AccessRole = "admin"): Grants {
+		const all = this.o.permissionsOf(roles);
+		const permissions = cap === "web" ? new Set([...all].filter((p) => READ_ONLY_PERMISSIONS.has(p))) : all;
+		return { permissions, roles: [...roles] };
 	}
 
-	/** The groups behind a session's user right now; undefined when the user has no access left (a key revoked). */
-	private userGroups(user: SessionUser): readonly string[] | undefined {
-		if (user.kind === "token") return ENV_KEYS.admin.groups;
-		if (user.kind === "roblox") return this.o.memberGroups(user.userId);
-		return this.o.keys?.byId(user.id)?.groups;
+	/** The roles behind a session's user right now; undefined when the user has no access left (a key revoked). */
+	private userRoles(user: SessionUser): readonly string[] | undefined {
+		if (user.kind === "token") return ENV_KEYS.admin.roles;
+		if (user.kind === "roblox") return this.o.userRoles(user.userId);
+		return this.o.keys?.byId(user.id)?.roles;
 	}
 
 	/** The grants of a session's user under its role (the cap); undefined when nothing is left. */
 	userGrants(user: SessionUser, role: AccessRole): Grants | undefined {
-		const groups = this.userGroups(user);
-		if (!groups) return undefined;
-		const grants = this.grants(groups, role);
+		const roles = this.userRoles(user);
+		if (!roles) return undefined;
+		const grants = this.grants(roles, role);
 		return grants.permissions.size ? grants : undefined;
 	}
 
 	/**
-	 * The role a Roblox user signs in with: none without permissions; `web` (read-only) when they hold no more than a viewer
-	 * does; else `admin` (their groups decide what they can do, request by request).
+	 * The cap a Roblox user signs in with: none (undefined) without permissions, else `admin` = no cap (their roles decide
+	 * what they can do, request by request, so a role change applies to a live session at once).
 	 */
 	roleOfRobloxUser(userId: number): AccessRole | undefined {
-		const permissions = this.o.permissionsOf(this.o.memberGroups(userId));
-		if (!permissions.size) return undefined;
-		return [...permissions].every((p) => VIEWER_PERMISSIONS.has(p)) ? "web" : "admin";
+		return this.o.permissionsOf(this.o.userRoles(userId)).size ? "admin" : undefined;
 	}
 
-	/** Whether a Roblox user still holds something under the role of their session (a removed member holds nothing). */
+	/** Whether a Roblox user's roles give more than read-only (so a typetorch.dev sign-in needs a trusted browser for it). */
+	robloxHoldsMoreThanReadOnly(userId: number): boolean {
+		return [...this.o.permissionsOf(this.o.userRoles(userId))].some((p) => !READ_ONLY_PERMISSIONS.has(p));
+	}
+
+	/** Whether a Roblox user still holds something under the cap of their session (a removed user holds nothing). */
 	robloxStillHolds(userId: number, role: AccessRole): boolean {
 		return this.userGrants({ kind: "roblox", userId, name: "" }, role) !== undefined;
 	}
@@ -473,7 +477,7 @@ export class Auth {
 
 	/**
 	 * The explorer session behind the request's cookie, if it is live and its user still holds something (a removed
-	 * member, a revoked key, the token login turned off or a revoked device end it).
+	 * user, a revoked key, the token login turned off or a revoked device end it).
 	 */
 	cookieSession(req: Request): { session: Session; cookie: string } | undefined {
 		const cookie = readCookie(req, SESSION_COOKIE);
@@ -500,11 +504,11 @@ export class Auth {
 		const t = this.o.mobileTokens.resolve(given, this.adminTokenHash);
 		if (!t) return undefined;
 		// The same checks as an explorer session (cookieSession): access still held, the token login still on for a
-		// token made with the admin token, the trusted browser still trusted for an owner's typetorch.dev sign-in.
+		// token made with the admin token, the trusted browser still trusted for a typetorch.dev sign-in.
 		const held = this.signedIn(t.user, t.role);
 		const stale = !held
 			? t.user.kind === "roblox"
-				? "no longer a member"
+				? "no longer a user"
 				: "no access left"
 			: t.user.kind === "token" && this.o.tokenLogin !== undefined && !this.o.tokenLogin()
 				? "token login turned off"
@@ -531,10 +535,10 @@ export class Auth {
 	/**
 	 * The principal of a key (env or named). A key that only writes game data (role game) or only looks players up
 	 * (identity:resolve, players:read: role lookup) is not signed in; any other key is, with role admin (every permission)
-	 * or web (the rest, e.g. a custom group with settings:write only).
+	 * or web (the rest, e.g. a custom role with settings:write only).
 	 */
 	keyPrincipal(key: CallerKey): Principal {
-		const grants = this.grants(key.groups);
+		const grants = this.grants(key.roles);
 		const held = [...grants.permissions];
 		if (held.length && held.every((p) => p === "ingest:write")) return { role: "game", via: "bearer", key, ...grants };
 		if (held.every((p) => p === "identity:resolve" || p === "players:read")) return { role: "lookup", via: "bearer", key, ...grants };
@@ -544,7 +548,7 @@ export class Auth {
 
 	/**
 	 * The caller. A Bearer header decides alone (a wrong Bearer is not rescued by a cookie); without one the session cookie
-	 * counts. Tokens are never read from the URL. Permissions are resolved now, from the caller's groups.
+	 * counts. Tokens are never read from the URL. Permissions are resolved now, from the caller's roles.
 	 */
 	principal(req: Request): Principal | undefined {
 		if (bearer(req) !== undefined) {

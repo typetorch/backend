@@ -60,8 +60,8 @@
  *   GET  /v1/players/by-uid/<uid>/events | summary   one player's support rows (plans/31; a `players:read` key or an admin;
  *                                   pids from identities, the event names in `players.supportEvents` unless admin; audited)
  *
- *   GET|POST /v1/admin/groups, PATCH|DELETE /v1/admin/groups/<name>, GET|POST /v1/admin/members,
- *   PATCH|DELETE /v1/admin/members/<userId>, GET /v1/admin/permissions   groups and members (plans/38, server/groups.ts)
+ *   GET|POST /v1/admin/roles, PATCH|DELETE /v1/admin/roles/<name>, GET|POST /v1/admin/users,
+ *   PATCH|DELETE /v1/admin/users/<userId>, GET /v1/admin/permissions   roles and users (plans/38, server/roles.ts)
  *
  *   permissions (plans/38, server/permissions.ts): every caller (env keys, `ttk_` keys, sessions, mobile app tokens)
  *   holds its groups' permissions; each route needs one (ROUTES), checked by `authorize` before any handler; outside it
@@ -142,8 +142,8 @@ import { BatchShapeError, validateBatch } from "../validate.ts";
 import { PACKAGE } from "../version.ts";
 import { AccessError, AccessStore } from "./access.ts";
 import { KeyError, KeyStore, type CallerKey } from "./keys.ts";
-import { GroupError, GroupStore, MemberStore, parseUserId } from "./groups.ts";
-import { can, isPermission, legacyRole, PERMISSION_INFO, PERMISSIONS, pathRules, ROUTES, ruleFor, VIEWER_PERMISSIONS, type Permission, type RouteRule } from "./permissions.ts";
+import { metaGet, metaSet, parseUserId, RoleError, RoleStore, UserStore, type UserInfo } from "./roles.ts";
+import { can, isPermission, legacyRole, PERMISSION_INFO, PERMISSIONS, pathRules, ROUTES, ruleFor, READ_ONLY_PERMISSIONS, type Permission, type RouteRule } from "./permissions.ts";
 import { NAMES_MAX } from "../queries/player-support.ts";
 import { ANONYMOUS, AUDIT_PAGE_MAX, AuditLog, actorOfUser, routeAction, settingChanges, type AuditActor, type AuditOutcome, type AuditRole, type AuditVia } from "./audit.ts";
 import { BackupError, Backups } from "./backup.ts";
@@ -178,7 +178,7 @@ import { forViewer, PlayerBansError, PlayerBansReader } from "./player-bans.ts";
 import { RobloxServers, RobloxServersError, SEARCH_MAX, SEVERITY_PATTERN } from "./roblox-servers.ts";
 import { ACQUISITION_DAYS, OFF_MESSAGE as ANALYTICS_OFF, RobloxAnalytics, RobloxAnalyticsError } from "./roblox-analytics.ts";
 import { RobloxProfiles, USERNAME_SEARCH } from "./roblox-profiles.ts";
-import { ENV_ONLY, RuntimeSettings, SETTINGS, SETTINGS_BODY_MAX, SettingsError, type SettingsActor } from "./runtime-settings.ts";
+import { ENV_ONLY, RuntimeSettings, SETTINGS, SETTINGS_BODY_MAX, SettingsError, settingPermission, touchedSettings, type SettingsActor } from "./runtime-settings.ts";
 import { SqlInputError, SqlSandbox } from "./sql.ts";
 import { handleSavedQueries, SavedQueryStore, WRITES_PER_MINUTE as SAVED_QUERY_WRITES_PER_MINUTE } from "./saved-queries.ts";
 import { StaticSite } from "./static.ts";
@@ -466,7 +466,12 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	});
 	// The mobile app's push registrations (server/mobile-push.ts): one per mobile app token, gone with it.
 	const mobilePush = await MobilePush.open(sqlite, {
-		isLive: (id) => mobileTokens.get(id) !== undefined,
+		// Live = the token exists and its user still reads the explorer (a removed user, or one whose roles were cut down,
+		// gets no more pushes even before the sweep below revokes the token).
+		isLive: (id) => {
+			const t = mobileTokens.get(id);
+			return t !== undefined && auth.userGrants(t.user, t.role)?.permissions.has("explorer:read") === true;
+		},
 		...(options.fetch ? { fetch: options.fetch } : {}),
 		clock,
 		log,
@@ -705,18 +710,20 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	// Auth -------------------------------------------------------------------------------------------------------------
 	const sessions = new Sessions({ adminToken: config.adminToken, maxMs: config.sessionMaxMs, file: join(config.dataDir, "sessions.json"), clock });
 	// Named API keys (plans/31) in the fleet SQLite file; the secrets made here go on the audit's redaction list.
-	// Plans/38: custom groups and the members added in the explorer, next to the keys; owners and viewers are derived.
-	const groups = await GroupStore.open(sqlite, clock);
-	const members = await MemberStore.open(sqlite, groups, { owners: () => access.ownerIds(), viewers: () => runtime.get("webViewers") }, clock);
-	const keys = await KeyStore.open(sqlite, groups, clock);
+	// Plans/38: users, roles, permissions and API keys, all in the fleet SQLite file (roles.ts, keys.ts).
+	const roles = await RoleStore.open(sqlite, clock);
+	const users = await UserStore.open(sqlite, roles, clock);
+	const keys = await KeyStore.open(sqlite, roles, clock);
+	await migrateLegacyAccess();
+	mirrorLegacyOwners();
 	const auth = new Auth({
 		keys,
 		adminToken: config.adminToken,
 		apiKeys: config.apiKeys,
 		...(config.lookupToken ? { lookupToken: config.lookupToken } : {}),
 		sessions,
-		permissionsOf: (names) => groups.permissionsOf(names),
-		memberGroups: (id) => members.groupsOf(id),
+		permissionsOf: (names) => roles.permissionsOf(names),
+		userRoles: (id) => users.rolesOf(id),
 		tokenLogin: () => runtime.get("tokenLogin"),
 		// `central` is made below; this runs per request, after it.
 		deviceActive: (id) => central?.devices.has(id) ?? true,
@@ -724,8 +731,55 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	});
 	/** The token login turned off: the mobile app tokens made with the admin token end like its explorer sessions. */
 	const endTokenMobileTokens = () => mobileTokens.revokeWhere((t) => t.user.kind === "token", "token login turned off").catch(() => 0);
-	/** Ends the Roblox sessions whose user no longer holds the role they signed in with (an owner removed, a viewer removed). */
-	const endStaleRobloxSessions = () => sessions.endWhere((s) => s.user.kind === "roblox" && !auth.robloxStillHolds(s.user.userId, s.role));
+	/**
+	 * The sweep after any change to users, roles or keys: everyone who holds nothing any more (a removed user, the last
+	 * role taken away, a role cut down to nothing, a revoked key) loses their explorer sessions, their mobile app tokens
+	 * and, with the tokens, their push registrations, at once. Also mirrors the users who hold every permission into
+	 * access.json, the owner list an older build reads after a rollback (fail closed: never more than this build gives).
+	 */
+	async function endLostAccess(): Promise<number> {
+		mirrorLegacyOwners();
+		const ended = sessions.endWhere((s) => (s.user.kind === "roblox" || s.user.kind === "key") && auth.userGrants(s.user, s.role) === undefined);
+		const revoked = await mobileTokens.revokeWhere((t) => t.user.kind === "roblox" && auth.userGrants(t.user, t.role) === undefined, "no longer a user").catch(() => 0);
+		return ended + revoked;
+	}
+	/** access.json's owners for an older build: the users holding every permission now (see endLostAccess). */
+	function mirrorLegacyOwners(): void {
+		const admins = users.ids().filter((id) => {
+			const held = users.permissionsOf(id);
+			return PERMISSIONS.every((p) => held.has(p));
+		});
+		try {
+			access.mirrorOwners(admins);
+		} catch (error) {
+			log(`warning: access.json (the owner list an older build reads) could not be written: ${(error as Error).message.slice(0, 160)}`);
+		}
+	}
+	/**
+	 * One-time moves into users (plans/38; each runs once, recorded in access_meta, so removing what it added sticks):
+	 *   - the old Viewers setting (TYPETORCH_WEB_VIEWERS and the Settings page's list) -> users with the viewer role;
+	 *   - the CLI's owner list (access.json) -> users with the admin role (the CLI keeps syncing it: PUT /v1/access).
+	 */
+	async function migrateLegacyAccess(): Promise<void> {
+		const by = "migration (plans/38)";
+		if ((await metaGet(sqlite, "migrated:viewers")) === undefined) {
+			const legacy = [...new Set([...config.legacyWebViewers, ...runtime.legacyViewers()])];
+			let added = 0;
+			for (const id of legacy) if (await users.grant(id, "viewer", "migrated", by)) added++;
+			await metaSet(sqlite, "migrated:viewers", JSON.stringify({ at: new Date(clock()).toISOString(), count: legacy.length }));
+			runtime.dropLegacyViewers();
+			if (legacy.length) log(`access: the old Viewers list became users with the viewer role (${added} of ${legacy.length}); the Viewers setting and TYPETORCH_WEB_VIEWERS are gone`);
+		} else if (config.legacyWebViewers.length) {
+			log("warning: TYPETORCH_WEB_VIEWERS is set but no longer read (its UserIds became users with the viewer role once): remove it, and manage users in the explorer (Settings, Access) or with typetorch users");
+		}
+		if ((await metaGet(sqlite, "migrated:owners")) === undefined) {
+			const owners = access.cliOwners();
+			let added = 0;
+			for (const id of owners) if (await users.grant(id, "admin", "cli", by)) added++;
+			await metaSet(sqlite, "migrated:owners", JSON.stringify({ at: new Date(clock()).toISOString(), count: owners.length }));
+			if (owners.length) log(`access: the CLI's owner list became users with the admin role (${added} of ${owners.length})`);
+		}
+	}
 	const proxyOpts = { trustProxy: config.trustProxy, ...(config.publicUrl ? { publicUrl: config.publicUrl } : {}) };
 	const proxyTrust = { hops: config.trustProxy, ...(config.trustedProxies ? { proxies: config.trustedProxies } : {}), ...(config.cloudflareIps ? { cloudflare: config.cloudflareIps } : {}) };
 	const authFailures = new FailureLimiter(config.loginMaxFailures, config.loginWindowMs, clock);
@@ -2253,17 +2307,17 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			const stored = key && !key.builtIn ? keys.get(key.id) : undefined;
 			const ref = principal.via === "bearer" && "mobile" in principal ? principal.mobile : undefined;
 			const permissions = PERMISSIONS.filter((p) => principal.permissions.has(p));
-			// A support key said role "support" before groups (plans/31); kept for its clients.
+			// A support key said role "support" before roles (plans/31); kept for its clients.
 			const role = stored?.role === "support" && principal.role === "lookup" ? "support" : principal.role;
 			return json(200, {
 				ok: true,
 				role,
 				via: principal.via,
-				// Plans/38: what the caller may do (the explorer and the app hide what it can't), and its groups.
+				// Plans/38: what the caller may do (the explorer and the app hide what it can't), and its roles.
 				permissions,
-				groups: [...principal.groups],
+				roles: [...principal.roles],
 				...(user ? { user } : {}),
-				...(key ? { key: { id: key.id, name: key.name, role: stored?.role ?? role, groups: [...key.groups], builtIn: key.builtIn }, scopes: permissions } : {}),
+				...(key ? { key: { id: key.id, name: key.name, role: stored?.role ?? role, roles: [...key.roles], builtIn: key.builtIn }, scopes: permissions } : {}),
 				...(principal.role === "lookup" && permissions.length === 1 && permissions[0] === "identity:resolve" ? { routes: ["GET /v1/identity/resolve"] } : {}),
 				...(ref ? { mobile: { id: ref.id, expiresAt: new Date(ref.expires).toISOString() } } : {}),
 				service: "typetorch-backend",
@@ -2281,16 +2335,17 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	}
 
 	/**
-	 * `untrustedOwner`: this read-only session is a listed owner's, signed in with typetorch.dev on a browser that was never
-	 * blessed, so the explorer can say why and offer "Trust this browser". Never for a viewer, and never while blessing is
-	 * not required (TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin). `trustWithToken`: whether
+	 * `untrustedOwner` (the name kept for clients): this read-only session belongs to a user whose roles give more than
+	 * read-only, signed in with typetorch.dev on a browser that was never blessed, so the explorer can say why and offer
+	 * "Trust this browser". Never for a user who only reads anyway, and never while blessing is not required
+	 * (TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin). `trustWithToken`: whether
 	 * POST /auth/device takes the admin token here (the token login is on); otherwise `typetorch backend bless`. Nothing is
 	 * granted by the flag itself: blessing this browser (either way) upgrades this session to admin in place.
 	 */
 	function untrustedOwner(principal: Principal): { untrustedOwner?: true; trustWithToken?: boolean } {
 		if (!central || central.config.unblessed === "admin" || principal.role !== "web" || principal.via !== "cookie") return {};
 		const user = principal.user;
-		if (user.kind !== "roblox" || user.login !== "typetorch.dev" || auth.roleOfRobloxUser(user.userId) !== "admin") return {};
+		if (user.kind !== "roblox" || user.login !== "typetorch.dev" || !auth.robloxHoldsMoreThanReadOnly(user.userId)) return {};
 		return { untrustedOwner: true, trustWithToken: runtime.get("tokenLogin") };
 	}
 
@@ -2312,14 +2367,14 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		// Plans/38: a named key that reads the explorer may be pasted too; its session follows the key (revoked = ended).
 		const named = typeof token === "string" && KeyStore.looksLikeKey(token) ? keys.resolve(token) : undefined;
 		if (named) {
-			const grants = auth.grants(named.groups);
-			if (!grants.permissions.has("explorer:read")) return json(403, { error: "this key can't read the explorer (its groups don't give explorer:read): sign in with Roblox or use a key that reads" });
+			const grants = auth.grants(named.roles);
+			if (!grants.permissions.has("explorer:read")) return json(403, { error: "this key can't read the explorer (its roles don't give explorer:read): sign in with Roblox or use a key that reads" });
 			authFailures.reset(ip);
 			const user: SessionUser = { kind: "key", id: named.id, name: named.name };
 			const role = legacyRole(grants.permissions) === "admin" ? "admin" : "web";
 			const id = sessions.create(user, "admin");
 			noteSignIn(req, user, role, "token");
-			return json(200, { ok: true, role, via: "cookie", user, permissions: PERMISSIONS.filter((p) => grants.permissions.has(p)), groups: grants.groups }, { "set-cookie": sessionCookie(req, id) });
+			return json(200, { ok: true, role, via: "cookie", user, permissions: PERMISSIONS.filter((p) => grants.permissions.has(p)), roles: grants.roles }, { "set-cookie": sessionCookie(req, id) });
 		}
 		if (typeof token !== "string" || !tokenIn(token, [config.adminToken])) {
 			failedAuth(ip, "admin login", "token");
@@ -2328,7 +2383,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		authFailures.reset(ip);
 		const id = sessions.create({ kind: "token" });
 		noteSignIn(req, { kind: "token" }, "admin", "token");
-		return json(200, { ok: true, role: "admin", via: "cookie", user: { kind: "token" }, permissions: [...PERMISSIONS], groups: ["admin"] }, { "set-cookie": sessionCookie(req, id) });
+		return json(200, { ok: true, role: "admin", via: "cookie", user: { kind: "token" }, permissions: [...PERMISSIONS], roles: ["admin"] }, { "set-cookie": sessionCookie(req, id) });
 	}
 
 	function logout(req: Request): Response {
@@ -2376,8 +2431,8 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			);
 			const role = auth.roleOfRobloxUser(who.userId);
 			if (!role) {
-				log(`roblox sign-in refused from ${ip}: user ${who.userId} is not an owner or a viewer`);
-				noteAudit(req, { actor: { kind: "roblox", label: `roblox user ${who.userId}`, userId: who.userId }, role: "none", via: "none", action: "sign-in", outcome: "refused", details: { method: "roblox", reason: "not an owner or a viewer" } });
+				log(`roblox sign-in refused from ${ip}: Roblox user ${who.userId} is not a user here (no role)`);
+				noteAudit(req, { actor: { kind: "roblox", label: `roblox user ${who.userId}`, userId: who.userId }, role: "none", via: "none", action: "sign-in", outcome: "refused", details: { method: "roblox", reason: "not a user (no role)" } });
 				return mobile ? mobileFailed(req, mobile, "not_owner", [clear]) : redirect("/?login_error=not_owner", [clear]);
 			}
 			const user: SessionUser = { kind: "roblox", userId: who.userId, name: who.name, ...(who.displayName ? { displayName: who.displayName } : {}), ...(who.avatar ? { avatar: who.avatar } : {}) };
@@ -2419,8 +2474,9 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 
 	/**
 	 * GET /auth/typetorch/callback: redeem the code, check the broker's assertion and Roblox's ID token, then the role from
-	 * this backend's own lists (the per-game sign-in's code path). An owner gets admin on a blessed device; on any other
-	 * device what TYPETORCH_CENTRAL_LOGIN_UNBLESSED says (admin, the default; web; or refused). A fresh session every time.
+	 * this backend's users (the per-game sign-in's code path). A user whose roles give more than read-only gets them in
+	 * full on a blessed device; on any other device what TYPETORCH_CENTRAL_LOGIN_UNBLESSED says (viewer, the default:
+	 * read-only at most; admin: their roles in full; or refused). A fresh session every time.
 	 */
 	async function centralCallback(req: Request, url: URL, ip: string): Promise<Response> {
 		if (!central) return centralOff();
@@ -2440,20 +2496,22 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		}
 		const listed = auth.roleOfRobloxUser(who.userId);
 		if (!listed) {
-			failedAuth(ip, `typetorch.dev login (user ${who.userId} is not an owner or a viewer)`, "typetorch.dev");
+			failedAuth(ip, `typetorch.dev login (Roblox user ${who.userId} is not a user here)`, "typetorch.dev");
 			return mobile ? mobileFailed(req, mobile, "not_owner", [clear]) : redirect("/?login_error=not_owner", [clear]);
 		}
 		let role = listed;
 		const cookies = [clear];
 		let rotated: string | undefined;
-		if (listed === "admin") {
+		// Device trust matters only for a user who can do more than read.
+		const needsTrust = auth.robloxHoldsMoreThanReadOnly(who.userId);
+		if (needsTrust) {
 			rotated = central.devices.use(readCookie(req, DEVICE_COOKIE), adminTokenHash);
 			if (rotated) cookies.push(deviceCookie(req, rotated));
 			else if (central.config.unblessed === "admin") {
-				// TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin (the default): no device trust required; the owner list, both
-				// signatures and the allow list already passed. The session is not tied to a device.
+				// TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin: no device trust required; the user's roles, both signatures and
+				// the allow list already passed. The session is not tied to a device.
 			} else if (central.config.unblessed === "refuse") {
-				log(`login: typetorch.dev refused owner ${who.userId} from ${ip}: this device was never blessed (TYPETORCH_CENTRAL_LOGIN_UNBLESSED=refuse)`);
+				log(`login: typetorch.dev refused user ${who.userId} from ${ip}: this device was never blessed (TYPETORCH_CENTRAL_LOGIN_UNBLESSED=refuse)`);
 				noteAudit(req, { actor: actorOfUser({ kind: "roblox", userId: who.userId, name: who.name, login: "typetorch.dev" }), role: "none", via: "none", action: "sign-in", outcome: "refused", details: { method: "typetorch.dev", reason: "this browser was never trusted" } });
 				return mobile ? mobileFailed(req, mobile, "not_blessed", [clear]) : redirect("/?login_error=not_blessed", [clear]);
 			} else role = "web";
@@ -2472,8 +2530,8 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		const deviceId = role === "admin" && rotated ? rotated.slice(0, rotated.indexOf(".")) : undefined;
 		const user: SessionUser = { kind: "roblox", userId: who.userId, name: who.name, ...(who.displayName ? { displayName: who.displayName } : {}), ...(who.avatar ? { avatar: who.avatar } : {}), login: "typetorch.dev" };
 		const id = sessions.create(user, role, undefined, deviceId);
-		noteSignIn(req, user, role, "typetorch.dev", { device: listed === "admin" ? (rotated ? "trusted" : "not trusted") : "n/a" });
-		log(`login: typetorch.dev user ${who.userId} role ${role}${listed === "admin" ? (rotated ? " (blessed device)" : role === "admin" ? " (unblessed device, TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin)" : " (owner on a device that was never blessed: read-only)") : ""} from ${ip}`);
+		noteSignIn(req, user, role, "typetorch.dev", { device: needsTrust ? (rotated ? "trusted" : "not trusted") : "n/a" });
+		log(`login: typetorch.dev user ${who.userId} ${role === "web" ? "read-only" : "full roles"}${needsTrust ? (rotated ? " (blessed device)" : role === "admin" ? " (unblessed device, TYPETORCH_CENTRAL_LOGIN_UNBLESSED=admin)" : " (a device that was never blessed: read-only)") : ""} from ${ip}`);
 		return redirect("/", [...cookies, sessionCookie(req, id)]);
 	}
 
@@ -2489,7 +2547,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		const { session, cookie } = found;
 		const user = session.user;
 		if (session.role !== "web" || user.kind !== "roblox" || user.login !== "typetorch.dev") return undefined;
-		if (auth.roleOfRobloxUser(user.userId) !== "admin") return undefined;
+		if (!auth.robloxHoldsMoreThanReadOnly(user.userId)) return undefined;
 		const deviceId = deviceValue.slice(0, deviceValue.indexOf("."));
 		sessions.destroy(cookie);
 		const id = sessions.create(user, "admin", undefined, deviceId);
@@ -3246,10 +3304,15 @@ ${goesTo}
 		}
 	}
 
-	/** PUT /v1/access (the admin token only: the CLI sends the signed access list's owners). */
+	/**
+	 * PUT /v1/access (deprecated, kept for the released CLI; the env admin token only): the signed record's owners. There
+	 * is no owner list (plans/38): owners new to the CLI's list get the admin role as users, owners dropped from it lose it
+	 * (and with nothing left, their sessions, app tokens and pushes). Owners already on the list are not touched again, so
+	 * a change made in the explorer sticks until the CLI's list itself changes.
+	 */
 	async function putAccess(req: Request, principal: Principal): Promise<Response> {
-		if (isNamedKey(principal)) return json(403, { error: "the owner list is set with the admin token (the CLI), not with a named API key" });
-		if (!isAdminToken(principal)) return json(403, { error: "the owner list is set with the admin token (the CLI), not from the explorer" });
+		if (isNamedKey(principal)) return json(403, { error: "the CLI's owner sync uses the admin token, not a named API key" });
+		if (!isAdminToken(principal)) return json(403, { error: "the CLI's owner sync uses the admin token; manage users in Settings, Access" });
 		const raw = await readCapped(req, 64 * 1024);
 		if (!raw) return json(413, { error: "body too large" });
 		let body: unknown;
@@ -3259,16 +3322,18 @@ ${goesTo}
 			return json(400, { error: "body is not JSON" });
 		}
 		try {
-			const before = access.get().owners;
 			const result = access.put(body);
-			// Owners who were removed (or never were) lose their admin sessions at once (a viewer's web session stays).
-			const ended = endStaleRobloxSessions();
-			const after = result.record.owners;
+			const by = "the CLI's owner sync";
+			let granted = 0;
+			let dropped = 0;
+			for (const id of result.added) if (await users.grant(id, "admin", "cli", by)) granted++;
+			for (const id of result.removed) if (await users.revokeRole(id, "admin")) dropped++;
+			const ended = result.changed ? await endLostAccess() : 0;
 			noteAudit(req, {
 				action: "access.owners",
-				details: { seq: result.record.seq, changed: result.changed, added: after.filter((o) => !before.includes(o)), removed: before.filter((o) => !after.includes(o)), sessionsEnded: ended },
+				details: { seq: result.record.seq, changed: result.changed, added: result.added, removed: result.removed, adminGiven: granted, adminTaken: dropped, sessionsEnded: ended },
 			});
-			if (result.changed) log(`owner list updated to seq ${result.record.seq}: ${result.record.owners.length} owner(s)${ended ? `, ${ended} session(s) ended` : ""}`);
+			if (result.changed) log(`CLI owner sync at seq ${result.record.seq}: admin role given to ${granted}, taken from ${dropped}${ended ? `, ${ended} session(s) / app token(s) ended` : ""}`);
 			return json(200, { ...result.record, changed: result.changed, sessionsEnded: ended });
 		} catch (error) {
 			if (error instanceof AccessError) {
@@ -3323,12 +3388,22 @@ ${goesTo}
 		} catch {
 			return json(400, { error: "body is not JSON" });
 		}
+		// S1: each setting needs its own permission (settingPermission): settings:write alone never changes who gets in,
+		// notifications or retention. Checked for every key before anything applies (all or nothing).
+		for (const key of touchedSettings(body)) {
+			const def = SETTINGS.find((d) => d.key === key);
+			if (!def) continue; // runtime.patch names unknown keys
+			const needed = settingPermission(def.key);
+			if (!can(principal, needed)) {
+				noteAudit(req, { action: "settings.change", outcome: "refused", details: { key: def.key, permission: needed } });
+				return json(403, { error: `changing ${def.key} needs ${needed}`, key: def.key, permission: needed });
+			}
+		}
 		// The values before, for the audit entry's old -> new (secrets only as set / not set: settingChanges).
 		const before = new Map(SETTINGS.map((d) => [d.key, runtime.get(d.key)]));
 		try {
 			const result = runtime.patch(body, { ...actorOf(principal), ip, robloxSession: isRobloxSession(principal), robloxSignIn: Boolean(oauth) });
 			// The token login turned off: browser sessions made with the token end too (the caller's is a Roblox session).
-			// Viewers taken off the list lose their sessions at once.
 			// A notification kind switched back on loses its S1b halt (the owner fixed the template).
 			if (result.changed.includes("notify.kinds")) {
 				const kinds = runtime.get("notify.kinds");
@@ -3336,12 +3411,13 @@ ${goesTo}
 			}
 			// Notifications turned back on: the auth halt (a refused Open Cloud key) ends.
 			if (result.changed.includes("notify.enabled") && runtime.get("notify.enabled")) await notify.resume();
-			const sessionsEnded = (result.tokenLoginTurnedOff ? sessions.endWhere((s) => s.user.kind === "token") + (await endTokenMobileTokens()) : 0) + (result.changed.includes("webViewers") ? endStaleRobloxSessions() : 0);
+			const sessionsEnded = result.tokenLoginTurnedOff ? sessions.endWhere((s) => s.user.kind === "token") + (await endTokenMobileTokens()) : 0;
 			noteAudit(req, {
 				action: "settings.change",
 				details: { changes: settingChanges(result.changed, (k) => before.get(k), (k) => runtime.get(k), (k) => runtime.source(k)), ...(sessionsEnded ? { sessionsEnded } : {}) },
 			});
-			return json(200, { ...settingsView(ip, principal), changed: result.changed, ...(sessionsEnded ? { sessionsEnded } : {}) });
+			// The full view only to a caller that may read it (sensitive:read); others get what changed.
+			return json(200, { ...(can(principal, "sensitive:read") ? settingsView(ip, principal) : {}), changed: result.changed, ...(sessionsEnded ? { sessionsEnded } : {}) });
 		} catch (error) {
 			if (error instanceof SettingsError) {
 				// The refusal's message names the key and the rule, never a value.
@@ -3518,7 +3594,7 @@ ${goesTo}
 		}
 	}
 
-	// Keys, groups and members (plans/38) --------------------------------------------------------------------------------
+	// API keys, roles and users (plans/38) ---------------------------------------------------------------------------------
 
 	/** The JSON body of an access change (4 KB at most), or the answer. */
 	async function accessBody(req: Request, shape: string): Promise<unknown | Response> {
@@ -3533,21 +3609,22 @@ ${goesTo}
 	}
 
 	/**
-	 * The escalation rule: a caller gives (and takes away) only what it holds itself. Throws GroupError 403 naming the
+	 * The escalation rule: a caller gives (and takes away) only what it holds itself. Throws RoleError 403 naming the
 	 * first permission it lacks. `touched` are the permissions an entry has now (to change or remove it) and will have.
 	 */
 	function grantable(principal: SignedIn, touched: Iterable<Permission>): void {
-		for (const p of touched) if (!principal.permissions.has(p)) throw new GroupError(`you can't give or take away ${p}: you don't hold it`, 403);
+		for (const p of touched) if (!principal.permissions.has(p)) throw new RoleError(`you can't give or take away ${p}: you don't hold it`, 403);
 	}
-	const permsOf = (names: readonly string[]) => groups.permissionsOf(names);
+	const permsOf = (names: readonly string[]) => roles.permissionsOf(names);
+	const roleNames = (v: unknown): string[] => (Array.isArray(v) ? v.filter((g): g is string => typeof g === "string") : []);
 	/** The key a caller is (its Bearer, or the key a pasted-key session was made with). */
 	const ownKeyId = (p: SignedIn) => (p.via === "bearer" && p.key ? p.key.id : p.user.kind === "key" ? p.user.id : undefined);
 	const ownUserId = (p: SignedIn) => (p.user.kind === "roblox" ? p.user.userId : undefined);
-	/** The env admin token always exists (it is required), so the admin group keeps a way in whatever else is removed. */
+	/** The env admin token always exists (it is required), so the admin role keeps a way in whatever else is removed. */
 	const adminKeepsAWayIn = () => config.adminToken.length > 0;
 
 	function accessError(req: Request, action: string, error: unknown, details: Record<string, unknown> = {}): Response {
-		if (error instanceof KeyError || error instanceof GroupError) {
+		if (error instanceof KeyError || error instanceof RoleError) {
 			noteAudit(req, { action, outcome: error.status === 403 ? "refused" : "failed", details: { ...details, error: error.message } });
 			return json(error.status, { error: error.message });
 		}
@@ -3560,16 +3637,16 @@ ${goesTo}
 		if (path === "/v1/admin/keys") {
 			if (method === "GET") return json(200, { keys: keys.list(url.searchParams.get("all") === "1", auth.builtInKeys()) });
 			if (method !== "POST") return json(405, { error: "GET or POST only" });
-			const body = await accessBody(req, "{ name, groups, expiresDays? }");
+			const body = await accessBody(req, "{ name, roles, expiresDays? }");
 			if (body instanceof Response) return body;
 			try {
 				const made = await keys.create(body, actorOf(admin).who, (names) => grantable(admin, permsOf(names)));
 				madeKeys.push(made.key);
 				if (madeKeys.length > 200) madeKeys.shift();
-				noteAudit(req, { action: "keys.create", details: { id: made.info.id, name: made.info.name, groups: made.info.groups, expiresAt: made.info.expiresAt } });
-				log(`api key ${made.info.id} (${made.info.name}, groups ${made.info.groups.join(",")}) created by ${actorOf(admin).who}`);
-				const { id, name, groups: inGroups, permissions, role, scopes, createdAt, expiresAt } = made.info;
-				return json(201, { id, key: made.key, name, groups: inGroups, permissions, role, scopes, createdAt, expiresAt }, { "cache-control": "no-store" });
+				noteAudit(req, { action: "keys.create", details: { id: made.info.id, name: made.info.name, roles: made.info.roles, expiresAt: made.info.expiresAt } });
+				log(`api key ${made.info.id} (${made.info.name}, roles ${made.info.roles.join(",")}) created by ${actorOf(admin).who}`);
+				const { id, name, roles: keyRoles, permissions, role, scopes, createdAt, expiresAt } = made.info;
+				return json(201, { id, key: made.key, name, roles: keyRoles, permissions, role, scopes, createdAt, expiresAt }, { "cache-control": "no-store" });
 			} catch (error) {
 				return accessError(req, "keys.create", error);
 			}
@@ -3582,19 +3659,21 @@ ${goesTo}
 			const current = keys.get(id);
 			if (current && !id.startsWith("env:")) {
 				grantable(admin, current.permissions);
-				if (ownKeyId(admin) === id) throw new GroupError("you can't change or revoke the key you are using: use another key or the admin token", 403);
-				if (!adminKeepsAWayIn()) throw new GroupError("the admin group would have no way in left", 409);
+				if (ownKeyId(admin) === id) throw new RoleError("you can't change or revoke the key you are using: use another key or the admin token", 403);
+				if (!adminKeepsAWayIn()) throw new RoleError("the admin role would have no way in left", 409);
 			}
 			if (method === "PATCH") {
-				const body = await accessBody(req, "{ groups }");
+				const body = await accessBody(req, "{ roles }");
 				if (body instanceof Response) return body;
 				const { before, after } = await keys.update(id, body, (names) => grantable(admin, permsOf(names)));
-				noteAudit(req, { action, details: { id, name: after.name, before: before.groups, after: after.groups } });
-				log(`api key ${id} groups ${before.groups.join(",")} -> ${after.groups.join(",")} by ${actorOf(admin).who}`);
+				const ended = await endLostAccess();
+				noteAudit(req, { action, details: { id, name: after.name, before: before.roles, after: after.roles, ...(ended ? { sessionsEnded: ended } : {}) } });
+				log(`api key ${id} roles ${before.roles.join(",")} -> ${after.roles.join(",")} by ${actorOf(admin).who}`);
 				return json(200, { ok: true, key: after });
 			}
 			const done = await keys.revoke(id);
-			noteAudit(req, { action, details: { id, ...(current ? { name: current.name, groups: current.groups } : {}) } });
+			const ended = await endLostAccess();
+			noteAudit(req, { action, details: { id, ...(current ? { name: current.name, roles: current.roles } : {}), ...(ended ? { sessionsEnded: ended } : {}) } });
 			log(`api key ${id} revoked by ${actorOf(admin).who}`);
 			return json(200, { ok: true, ...done });
 		} catch (error) {
@@ -3602,108 +3681,123 @@ ${goesTo}
 		}
 	}
 
-	/** Who uses a group: active keys and stored members (a group in use can't be deleted). */
-	const groupUse = (name: string) => ({ keys: keys.inGroup(name).length, members: members.usersOfGroup(name).length });
+	/** Who has a role: active keys and users (a role in use can't be deleted). */
+	const roleUse = (name: string) => ({ keys: keys.withRole(name).length, users: users.usersOfRole(name).length });
 
-	/** GET|POST /v1/admin/groups, PATCH|DELETE /v1/admin/groups/<name> (access:manage). Built-in groups are read-only. */
-	async function groupsRoute(req: Request, path: string, admin: SignedIn): Promise<Response> {
+	/**
+	 * After a role's permissions change or it goes: the legacy columns of the keys (rollback safety, keys.ts) and the sweep
+	 * (who holds nothing any more loses sessions, app tokens and pushes at once).
+	 */
+	async function afterRoleChange(): Promise<number> {
+		await keys.syncLegacy();
+		return endLostAccess();
+	}
+
+	/** GET|POST /v1/admin/roles, PATCH|DELETE /v1/admin/roles/<name> (access:manage). admin and fleet are fixed. */
+	async function rolesRoute(req: Request, path: string, admin: SignedIn): Promise<Response> {
 		const method = req.method;
-		if (path === "/v1/admin/groups") {
-			if (method === "GET") return json(200, { groups: groups.list().map((g) => ({ ...g, ...groupUse(g.name) })), permissions: PERMISSIONS.map((name) => ({ name, description: PERMISSION_INFO[name] })) });
+		if (path === "/v1/admin/roles") {
+			if (method === "GET") return json(200, { roles: roles.list().map((g) => ({ ...g, ...roleUse(g.name) })), permissions: PERMISSIONS.map((name) => ({ name, description: PERMISSION_INFO[name] })) });
 			if (method !== "POST") return json(405, { error: "GET or POST only" });
 			const body = await accessBody(req, "{ name, description?, permissions }");
 			if (body instanceof Response) return body;
 			try {
 				const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
 				if (Array.isArray(b.permissions)) grantable(admin, b.permissions.filter(isPermission));
-				const made = await groups.create(body, actorOf(admin).who);
-				noteAudit(req, { action: "groups.create", details: { name: made.name, permissions: made.permissions } });
-				log(`group ${made.name} created by ${actorOf(admin).who}`);
-				return json(201, { group: { ...made, ...groupUse(made.name) } });
+				const made = await roles.create(body, actorOf(admin).who);
+				noteAudit(req, { action: "roles.create", details: { name: made.name, permissions: made.permissions } });
+				log(`role ${made.name} created by ${actorOf(admin).who}`);
+				return json(201, { role: { ...made, ...roleUse(made.name) } });
 			} catch (error) {
-				return accessError(req, "groups.create", error);
+				return accessError(req, "roles.create", error);
 			}
 		}
-		const name = decodeURIComponent(path.slice("/v1/admin/groups/".length));
+		const name = decodeURIComponent(path.slice("/v1/admin/roles/".length));
 		if (method !== "PATCH" && method !== "DELETE") return json(405, { error: "PATCH or DELETE only" });
-		const action = method === "PATCH" ? "groups.update" : "groups.delete";
+		const action = method === "PATCH" ? "roles.update" : "roles.delete";
 		try {
-			const current = groups.get(name);
-			if (current?.builtIn) throw new GroupError(`${name} is a built-in group: its permissions are fixed and it can't be deleted`, 400);
+			const current = roles.get(name);
+			if (current && !current.editable) throw new RoleError(`${name} is a built-in role whose permissions are fixed`, 400);
+			if (current?.builtIn && method === "DELETE") throw new RoleError(`${name} is a built-in role: it can't be deleted`, 400);
 			if (current) grantable(admin, current.permissions);
 			if (method === "PATCH") {
 				const body = await accessBody(req, "{ description?, permissions? }");
 				if (body instanceof Response) return body;
 				const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
 				if (Array.isArray(b.permissions)) grantable(admin, b.permissions.filter(isPermission));
-				// A caller in this group can't take access:manage away from itself through it.
-				if (current && admin.groups.includes(name) && Array.isArray(b.permissions) && current.permissions.includes("access:manage") && !b.permissions.includes("access:manage")) {
-					const without = groups.permissionsOf(admin.groups.filter((g) => g !== name));
-					if (!without.has("access:manage")) throw new GroupError("you would lose access:manage: ask another admin", 403);
+				// A caller with this role can't take access:manage away from itself through it.
+				if (current && admin.roles.includes(name) && Array.isArray(b.permissions) && current.permissions.includes("access:manage") && !b.permissions.includes("access:manage")) {
+					const without = roles.permissionsOf(admin.roles.filter((g) => g !== name));
+					if (!without.has("access:manage")) throw new RoleError("you would lose access:manage: ask another admin", 403);
 				}
-				const { before, after } = await groups.update(name, body);
-				noteAudit(req, { action, details: { name, before: before.permissions, after: after.permissions } });
-				log(`group ${name} changed by ${actorOf(admin).who}`);
-				return json(200, { ok: true, group: { ...after, ...groupUse(name) } });
+				const { before, after } = await roles.update(name, body, actorOf(admin).who);
+				const ended = await afterRoleChange();
+				noteAudit(req, { action, details: { name, before: before.permissions, after: after.permissions, ...(ended ? { sessionsEnded: ended } : {}) } });
+				log(`role ${name} changed by ${actorOf(admin).who}`);
+				return json(200, { ok: true, role: { ...after, ...roleUse(name) }, sessionsEnded: ended });
 			}
-			const use = groupUse(name);
-			if (current && (use.keys || use.members)) throw new GroupError(`group ${name} is in use (${use.keys} key(s), ${use.members} member(s)): move them to other groups first`, 409);
-			const gone = await groups.delete(name);
+			const use = roleUse(name);
+			if (current && (use.keys || use.users)) throw new RoleError(`role ${name} is in use (${use.keys} key(s), ${use.users} user(s)): give them other roles first`, 409);
+			const gone = await roles.delete(name);
+			await afterRoleChange();
 			noteAudit(req, { action, details: { name, permissions: gone.permissions } });
-			log(`group ${name} deleted by ${actorOf(admin).who}`);
+			log(`role ${name} deleted by ${actorOf(admin).who}`);
 			return json(200, { ok: true, name });
 		} catch (error) {
 			return accessError(req, action, error, { name });
 		}
 	}
 
-	/** GET|POST /v1/admin/members, PATCH|DELETE /v1/admin/members/<userId> (access:manage). Owners and viewers are read-only here. */
-	async function membersRoute(req: Request, path: string, admin: SignedIn): Promise<Response> {
+	/** GET|POST /v1/admin/users, PATCH|DELETE /v1/admin/users/<userId> (access:manage). */
+	async function usersRoute(req: Request, path: string, admin: SignedIn): Promise<Response> {
 		const method = req.method;
-		const view = (m: ReturnType<typeof members.list>[number]) => ({ ...m, permissions: [...permsOf(m.groups)] });
-		if (path === "/v1/admin/members") {
-			if (method === "GET") return json(200, { members: members.list().map(view) });
+		const view = (m: UserInfo) => ({ ...m, permissions: [...permsOf(m.roles)] });
+		if (path === "/v1/admin/users") {
+			if (method === "GET") return json(200, { users: users.list().map(view) });
 			if (method !== "POST") return json(405, { error: "GET or POST only" });
-			const body = await accessBody(req, "{ userId, groups, note? }");
+			const body = await accessBody(req, "{ userId, roles, note? }");
 			if (body instanceof Response) return body;
 			try {
 				const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
-				if (Array.isArray(b.groups)) grantable(admin, permsOf(b.groups.filter((g): g is string => typeof g === "string")));
-				const made = await members.add(body, actorOf(admin).who);
-				noteAudit(req, { action: "members.add", details: { userId: made.userId, groups: made.groups } });
-				log(`member ${made.userId} (${made.groups.join(",")}) added by ${actorOf(admin).who}`);
-				return json(201, { member: view(made) });
+				grantable(admin, permsOf(roleNames(b.roles)));
+				const made = await users.add(body, actorOf(admin).who);
+				mirrorLegacyOwners();
+				noteAudit(req, { action: "users.add", details: { userId: made.userId, roles: made.roles } });
+				log(`user ${made.userId} (${made.roles.join(",")}) added by ${actorOf(admin).who}`);
+				return json(201, { user: view(made) });
 			} catch (error) {
-				return accessError(req, "members.add", error);
+				return accessError(req, "users.add", error);
 			}
 		}
-		const userId = parseUserId(decodeURIComponent(path.slice("/v1/admin/members/".length)));
+		const userId = parseUserId(path.slice("/v1/admin/users/".length));
 		if (method !== "PATCH" && method !== "DELETE") return json(405, { error: "PATCH or DELETE only" });
 		if (userId === undefined) return json(400, { error: "bad UserId" });
-		const action = method === "PATCH" ? "members.update" : "members.remove";
+		const action = method === "PATCH" ? "users.update" : "users.remove";
 		try {
-			const current = members.get(userId);
-			if (current) grantable(admin, permsOf(current.groups));
+			const current = users.get(userId);
+			if (current) grantable(admin, permsOf(current.roles));
 			if (method === "PATCH") {
-				const body = await accessBody(req, "{ groups?, note? }");
+				const body = await accessBody(req, "{ roles?, note? }");
 				if (body instanceof Response) return body;
 				const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
-				if (Array.isArray(b.groups)) {
-					const next = permsOf(b.groups.filter((g): g is string => typeof g === "string"));
+				if (Array.isArray(b.roles)) {
+					const next = permsOf(roleNames(b.roles));
 					grantable(admin, next);
-					if (ownUserId(admin) === userId && current && permsOf(current.groups).has("access:manage") && !next.has("access:manage")) throw new GroupError("you can't take your own access:manage away: ask another admin", 403);
+					if (ownUserId(admin) === userId && current && permsOf(current.roles).has("access:manage") && !next.has("access:manage")) throw new RoleError("you can't take your own access:manage away: ask another admin", 403);
 				}
-				const { before, after } = await members.update(userId, body);
-				noteAudit(req, { action, details: { userId, before: before.groups, after: after.groups } });
-				log(`member ${userId} groups ${before.groups.join(",")} -> ${after.groups.join(",")} by ${actorOf(admin).who}`);
-				return json(200, { ok: true, member: view(after) });
+				const { before, after } = await users.update(userId, body);
+				const ended = await endLostAccess();
+				noteAudit(req, { action, details: { userId, before: before.roles, after: after.roles, ...(ended ? { sessionsEnded: ended } : {}) } });
+				log(`user ${userId} roles ${before.roles.join(",")} -> ${after.roles.join(",")} by ${actorOf(admin).who}`);
+				return json(200, { ok: true, user: view(after), sessionsEnded: ended });
 			}
-			if (ownUserId(admin) === userId && current && permsOf(current.groups).has("access:manage")) throw new GroupError("you can't remove your own admin membership: ask another admin", 403);
-			if (!adminKeepsAWayIn()) throw new GroupError("the admin group would have no way in left", 409);
-			const gone = await members.remove(userId);
-			noteAudit(req, { action, details: { userId, groups: gone.groups } });
-			log(`member ${userId} removed by ${actorOf(admin).who}`);
-			return json(200, { ok: true, userId });
+			if (ownUserId(admin) === userId && current && permsOf(current.roles).has("access:manage")) throw new RoleError("you can't remove yourself while you manage access: ask another admin", 403);
+			if (!adminKeepsAWayIn()) throw new RoleError("the admin role would have no way in left", 409);
+			const gone = await users.remove(userId);
+			const ended = await endLostAccess();
+			noteAudit(req, { action, details: { userId, roles: gone.roles, sessionsEnded: ended } });
+			log(`user ${userId} removed by ${actorOf(admin).who}${ended ? ` (${ended} session(s) / app token(s) ended)` : ""}`);
+			return json(200, { ok: true, userId, sessionsEnded: ended });
 		} catch (error) {
 			return accessError(req, action, error, { userId });
 		}
@@ -3778,7 +3872,7 @@ ${goesTo}
 			action: "players.read",
 			outcome: response.status < 400 ? "ok" : response.status === 403 || response.status === 429 ? "refused" : "failed",
 			status: response.status,
-			details: { route: `/v1/players/by-uid/:uid/${which}`, ...(caller.key ? { key: caller.key.id, keyName: caller.key.name, keyGroups: [...caller.key.groups], keyRole: keys.get(caller.key.id)?.role ?? "none" } : {}), pids: pidCount },
+			details: { route: `/v1/players/by-uid/:uid/${which}`, ...(caller.key ? { key: caller.key.id, keyName: caller.key.name, keyRoles: [...caller.key.roles], keyRole: keys.get(caller.key.id)?.role ?? "none" } : {}), pids: pidCount },
 		});
 		return response;
 	}
@@ -4123,7 +4217,7 @@ ${goesTo}
 				if (refused) return refused;
 				// A caller that only reads changes nothing, known route or not.
 				const principal = gatedPrincipals.get(req);
-				if (principal && !READ_METHODS.has(method) && [...principal.permissions].every((p) => VIEWER_PERMISSIONS.has(p))) return refusal(principal, "admin");
+				if (principal && !READ_METHODS.has(method) && [...principal.permissions].every((p) => READ_ONLY_PERMISSIONS.has(p))) return refusal(principal, "admin");
 			}
 		}
 		if (path === "/healthz" && method === "GET") return health(req, ip);
@@ -4355,19 +4449,19 @@ ${goesTo}
 				const admin = manage("access:manage");
 				return admin instanceof Response ? admin : keysRoute(req, path, url, admin);
 			}
-			// Plans/38: groups, members, and the permission list (with their descriptions) for the Access tab and the CLI.
-			if (path === "/v1/admin/groups" || path.startsWith("/v1/admin/groups/")) {
+			// Plans/38: roles, users, and the permission list (with their descriptions) for the Access tab and the CLI.
+			if (path === "/v1/admin/roles" || path.startsWith("/v1/admin/roles/")) {
 				const admin = manage("access:manage");
-				return admin instanceof Response ? admin : groupsRoute(req, path, admin);
+				return admin instanceof Response ? admin : rolesRoute(req, path, admin);
 			}
-			if (path === "/v1/admin/members" || path.startsWith("/v1/admin/members/")) {
+			if (path === "/v1/admin/users" || path.startsWith("/v1/admin/users/")) {
 				const admin = manage("access:manage");
-				return admin instanceof Response ? admin : membersRoute(req, path, admin);
+				return admin instanceof Response ? admin : usersRoute(req, path, admin);
 			}
 			if (path === "/v1/admin/permissions") {
 				if (method !== "GET") return json(405, { error: "GET only" });
 				const admin = manage("access:manage");
-				return admin instanceof Response ? admin : json(200, { permissions: PERMISSIONS.map((name) => ({ name, description: PERMISSION_INFO[name] })), groups: groups.list(), routes: ROUTES.map((r) => ({ method: r.method, path: r.path, permission: r.permission, ...(r.only ? { only: r.only } : {}) })) });
+				return admin instanceof Response ? admin : json(200, { permissions: PERMISSIONS.map((name) => ({ name, description: PERMISSION_INFO[name] })), roles: roles.list(), routes: ROUTES.map((r) => ({ method: r.method, path: r.path, permission: r.permission, ...(r.only ? { only: r.only } : {}) })) });
 			}
 			if (path === "/v1/admin/settings") {
 				if (method !== "GET" && method !== "PATCH") return json(405, { error: "GET or PATCH only" });
@@ -4678,13 +4772,19 @@ ${goesTo}
 		attachWarehouse(opened);
 		if (!options.manualJobs) startWarehouseJobs(opened);
 		log(`handover: DuckDB is open after ${((Date.now() - handover.since) / 1000).toFixed(1)} s; analytics is on`);
-		// The previous server is gone now; what it saved while both ran (the Settings page, the owner list) applies here too.
+		// The previous server is gone now; what it saved while both ran (the Settings page, the CLI's owner sync, users,
+		// roles and API keys made or changed there) applies here too: roles first (keys and users read them), then the
+		// sweep ends what lost its access meanwhile.
 		const changed = runtime.reload();
 		sessions.reload();
 		await mobileTokens.reload().catch((e) => log(`handover: mobile app tokens could not be read again (${(e as Error).message.slice(0, 120)})`));
-		const listsChanged = access.reload() || changed.includes("webViewers");
+		access.reload();
+		const reread = async (what: string, run: () => Promise<void>) => run().catch((e) => log(`handover: ${what} could not be read again (${(e as Error).message.slice(0, 120)})`));
+		await reread("roles", () => roles.reload());
+		await reread("users", () => users.reload());
+		await reread("API keys", () => keys.reload());
 		const tokenLoginOff = changed.includes("tokenLogin") && !runtime.get("tokenLogin");
-		const ended = (listsChanged ? endStaleRobloxSessions() : 0) + (tokenLoginOff ? sessions.endWhere((s) => s.user.kind === "token") + (await endTokenMobileTokens()) : 0);
+		const ended = (await endLostAccess()) + (tokenLoginOff ? sessions.endWhere((s) => s.user.kind === "token") + (await endTokenMobileTokens()) : 0);
 		if (changed.length || ended) log(`handover: picked up what the previous server saved meanwhile${changed.length ? ` (settings: ${changed.join(", ")})` : ""}${ended ? `; ${ended} session(s) ended` : ""}`);
 	}
 	if (lockedAtStart) {

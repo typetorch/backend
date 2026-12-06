@@ -1,10 +1,11 @@
 /**
- * Permissions, built-in groups and the route table (plans/38).
+ * Permissions, built-in roles and the route table (plans/38).
  *
- * A permission is `area:action`, from the fixed list below (each with the line the explorer shows). A group is a set of
- * permissions: the built-in ones always exist and never change (so "admin" and "fleet" mean the same thing on every
- * backend); custom groups live in the fleet SQLite file (server/groups.ts). Keys (`ttk_` and the env tokens) and Roblox
- * members are in groups; a caller holds the union of its groups' permissions, resolved on every request.
+ * There are users, roles, permissions and API keys. A permission is `area:action`, from the fixed list below (each with
+ * the line the explorer shows). A role is a set of permissions: the built-in ones always exist (admin and fleet never
+ * change; the others may be edited), custom roles live in the fleet SQLite file (server/roles.ts). API keys (`ttk_` and
+ * the env tokens) and users (Roblox UserIds) have roles; a caller holds the union of its roles' permissions, resolved
+ * on every request.
  *
  * ROUTES maps every route of the spec (openapi.ts) to the one permission it needs; `authorize` in app.ts reads it before
  * any handler runs. test/permissions.test.ts checks that every spec route has exactly one entry.
@@ -28,68 +29,84 @@ export const PERMISSIONS = [
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
-/** What each permission allows, in plain words (the explorer's Groups tab shows these). */
+/** What each permission allows, in plain words (the explorer's Roles tab shows these). */
 export const PERMISSION_INFO: Record<Permission, string> = {
 	"ingest:write": "Send game data: events, server heartbeats, deploy reports, error logs, notification intents. What game servers do.",
 	"identity:resolve": "Look up which Roblox UserId a player id belongs to, and back (GET /v1/identity/resolve).",
 	"players:read": "Read one player's support rows by Roblox UserId (anticheat flags, joins), for support bots.",
 	"explorer:read": "See the explorer: analytics, recordings, error logs, servers, maps, experiments, live events, the MCP tools.",
 	"analytics:sql": "Run read-only SQL on the analytics tables (the Query page, saved-query runs).",
-	"sensitive:read": "See owner-only details: server IP addresses, private ban reasons and moderators, per-player notification views, the server's settings, storage and the audit log.",
-	"settings:write": "Change the runtime settings, alert rules, error drop rules; send a test alert; acknowledge alerts.",
+	"sensitive:read": "See sensitive details: server IP addresses, private ban reasons and moderators, per-player notification views, the server's settings, storage and the audit log.",
+	"settings:write": "Change the runtime settings (those not covered by notify:manage, data:manage or access:manage), alert rules, error drop rules; send a test alert; acknowledge alerts.",
 	"experiments:write": "Change experiments and schedule or cancel live events.",
-	"notify:manage": "Run push notifications: their config, kinds, keys, test sends and sends.",
+	"notify:manage": "Run push notifications: their config, kinds, keys, test sends and sends, and their runtime settings.",
 	"maps:manage": "Export maps and animations, override map geometry.",
 	"queries:write": "Create, edit and delete saved queries.",
 	"fleet:debug": "Debug game servers: watch one, send it commands, open its streams and the live map, read the debug audit.",
-	"data:manage": "Manage the data: erasure, identity backfill, exports, backups, the migration, the backend's own stats.",
-	"access:manage": "Manage who gets in: keys, groups, members, trusted devices, the owner list, mobile app tokens of others.",
+	"data:manage": "Manage the data: erasure, identity backfill, exports, backups, the migration, the backend's own stats, how long data is kept.",
+	"access:manage": "Manage who gets in: API keys, roles, users, trusted devices, mobile app tokens of others; the sign-in settings (token login, admin IP allow-list).",
 };
 
 export function isPermission(value: unknown): value is Permission {
 	return typeof value === "string" && (PERMISSIONS as readonly string[]).includes(value);
 }
 
-export interface GroupDef {
+export interface RoleDef {
 	name: string;
 	description: string;
 	permissions: readonly Permission[];
 	builtIn: boolean;
+	/** Whether its permissions (and description) may be changed. admin and fleet never; the other built-ins and custom roles yes. */
+	editable: boolean;
 }
 
-/** The built-in groups: fixed in code, never edited or deleted. */
-export const BUILTIN_GROUPS: readonly GroupDef[] = [
-	{ name: "admin", description: "Everything: reads, changes, and who gets in. The env admin token (TYPETORCH_ADMIN_TOKEN) and the owners are here.", permissions: PERMISSIONS, builtIn: true },
-	{ name: "fleet", description: "Game servers: they send data and read nothing. The env API key (TYPETORCH_API_KEY, the settings record's backend.key) is here.", permissions: ["ingest:write"], builtIn: true },
-	{ name: "viewer", description: "Read-only: sees the explorer and runs read-only SQL, changes nothing.", permissions: ["explorer:read", "analytics:sql"], builtIn: true },
-	{ name: "analyst", description: "A viewer that may also map player ids to Roblox UserIds (scripts, LLM agents).", permissions: ["explorer:read", "analytics:sql", "identity:resolve"], builtIn: true },
-	{ name: "support", description: "Support bots: one player's rows by UserId, and the id lookup.", permissions: ["identity:resolve", "players:read"], builtIn: true },
-	{ name: "lookup", description: "The id lookup only (GET /v1/identity/resolve). The env lookup token (TYPETORCH_LOOKUP_TOKEN) is here.", permissions: ["identity:resolve"], builtIn: true },
+/**
+ * The built-in roles: always there, never deleted or renamed. `admin` (every permission) and `fleet` (game servers) are
+ * fixed, so they mean the same thing on every backend; the others start with these permissions and may be edited
+ * (roles.ts keeps the edited set).
+ */
+export const BUILTIN_ROLES: readonly RoleDef[] = [
+	{ name: "admin", description: "Everything: reads, changes, and who gets in. The env admin token (TYPETORCH_ADMIN_TOKEN) has it.", permissions: PERMISSIONS, builtIn: true, editable: false },
+	{ name: "fleet", description: "Game servers: they send data and read nothing. The env fleet key (TYPETORCH_FLEET_KEY, the settings record's backend.key) has it.", permissions: ["ingest:write"], builtIn: true, editable: false },
+	{ name: "viewer", description: "Read-only: sees the explorer and runs read-only SQL, changes nothing.", permissions: ["explorer:read", "analytics:sql"], builtIn: true, editable: true },
+	{ name: "analyst", description: "A viewer that may also map player ids to Roblox UserIds (scripts, LLM agents).", permissions: ["explorer:read", "analytics:sql", "identity:resolve"], builtIn: true, editable: true },
+	{ name: "support", description: "Support bots: one player's rows by UserId, and the id lookup.", permissions: ["identity:resolve", "players:read"], builtIn: true, editable: true },
+	{ name: "lookup", description: "The id lookup only (GET /v1/identity/resolve). The env lookup token (TYPETORCH_LOOKUP_TOKEN) has it.", permissions: ["identity:resolve"], builtIn: true, editable: true },
 ];
-export const BUILTIN_NAMES: readonly string[] = BUILTIN_GROUPS.map((g) => g.name);
+export const BUILTIN_NAMES: readonly string[] = BUILTIN_ROLES.map((g) => g.name);
 export const ALL_PERMISSIONS: ReadonlySet<Permission> = new Set(PERMISSIONS);
-/** What a read-only ("web") session can hold at most: the viewer group. */
-export const VIEWER_PERMISSIONS: ReadonlySet<Permission> = new Set((BUILTIN_GROUPS.find((g) => g.name === "viewer") as GroupDef).permissions);
+/**
+ * The read-only set: what changes nothing. A session capped to read-only (an owner on a typetorch.dev device that was
+ * never blessed) holds at most this, and a caller holding nothing beyond it is refused every change. Fixed in code, not
+ * tied to the viewer role (which may be edited).
+ */
+export const READ_ONLY_PERMISSIONS: ReadonlySet<Permission> = new Set<Permission>(["explorer:read", "analytics:sql"]);
 
-/** The key roles of plans/31 and their groups (`role` is still accepted as an alias of one group). */
-export const ROLE_GROUP = { game: "fleet", lookup: "lookup", support: "support", analyst: "analyst", admin: "admin" } as const;
-export type KeyRole = keyof typeof ROLE_GROUP;
-/** What each old role reached (the backend before groups): writing `role` for a rollback never grants more than this. */
+/** The key roles of plans/31 (the `role` column and field before roles) and the role each became. */
+export const LEGACY_ROLE = { game: "fleet", lookup: "lookup", support: "support", analyst: "analyst", admin: "admin" } as const;
+export type KeyRole = keyof typeof LEGACY_ROLE;
+/**
+ * What each plans/31 role reached in the backend before roles (4a41086 keys.ts ROLE_SCOPES + scopeOf): analyst's
+ * `analytics:query` covered POST /v1/query and GET /v1/queries, which are explorer:read here. Writing a legacy role for a
+ * rollback never grants more than the key holds now.
+ */
 const ROLE_REACH: Record<KeyRole, readonly Permission[]> = {
 	game: ["ingest:write"],
 	lookup: ["identity:resolve"],
 	support: ["identity:resolve", "players:read"],
-	analyst: ["analytics:sql", "identity:resolve"],
+	analyst: ["explorer:read", "analytics:sql", "identity:resolve"],
 	admin: PERMISSIONS,
 };
 
 /**
- * The old `role` to keep in `api_keys.role` for a set of permissions (so an older build after a rollback still reads the
- * row): the widest old role whose reach the key holds entirely, or `none` (an older build refuses such a key).
+ * The plans/31 role to keep in `api_keys.role` for a set of permissions, so a backend from before roles still reads the
+ * row after a rollback: the widest old role whose whole reach the key holds now (never more than it holds). `faithful`
+ * is false when no old role fits; the row then gets `lookup` (a valid value: older builds answer 500 on anything else)
+ * and is made unusable there (keys.ts writes a past `expires_at`), so it fails closed with a 401.
  */
-export function roleFor(permissions: ReadonlySet<Permission>): KeyRole | "none" {
-	for (const role of ["admin", "support", "analyst", "game", "lookup"] as const) if (ROLE_REACH[role].every((p) => permissions.has(p))) return role;
-	return "none";
+export function legacyRoleFor(permissions: ReadonlySet<Permission>): { role: KeyRole; faithful: boolean } {
+	for (const role of ["admin", "support", "analyst", "game", "lookup"] as const) if (ROLE_REACH[role].every((p) => permissions.has(p))) return { role, faithful: true };
+	return { role: "lookup", faithful: false };
 }
 
 /** The legacy role a caller shows (`/v1/auth/check`, old clients): admin with every permission, else web / game / lookup. */
@@ -111,8 +128,8 @@ export function can(caller: { permissions: ReadonlySet<Permission> } | undefined
  * Who may call a route, beyond the permission:
  *   key      - a Bearer key only (the env fleet key or a `ttk_` key, never the env admin token, which must not live in
  *              game servers): the game routes; sessions and app tokens don't send data.
- *   envAdmin - the env admin token itself as a Bearer (the CLI): the owner list, the signing keys, the export API.
- *   noNamedKey - not a `ttk_` key: starting a migration (the CLI with the env admin token, or an owner).
+ *   envAdmin - the env admin token itself as a Bearer (the CLI): its owner sync (PUT /v1/access), the signing keys, the export API.
+ *   noNamedKey - not a `ttk_` key: starting a migration (the CLI with the env admin token, or a signed-in user with data:manage).
  *   mobile   - a mobile app token (`ttm_`): the app's own routes.
  */
 export type Only = "key" | "envAdmin" | "noNamedKey" | "mobile";
@@ -248,7 +265,7 @@ export const ROUTES: readonly RouteRule[] = [
 	read("/v1/roblox/demographics"),
 	read("/v1/live"),
 
-	// Owner-only reads.
+	// Sensitive reads.
 	r("GET", "/v1/settings", "sensitive:read"),
 	r("GET", "/v1/storage", "sensitive:read"),
 	r("GET", "/v1/admin/settings", "sensitive:read"),
@@ -307,14 +324,14 @@ export const ROUTES: readonly RouteRule[] = [
 	r("POST", "/v1/admin/keys", "access:manage"),
 	r("PATCH", "/v1/admin/keys/{id}", "access:manage"),
 	r("DELETE", "/v1/admin/keys/{id}", "access:manage"),
-	r("GET", "/v1/admin/groups", "access:manage"),
-	r("POST", "/v1/admin/groups", "access:manage"),
-	r("PATCH", "/v1/admin/groups/{name}", "access:manage"),
-	r("DELETE", "/v1/admin/groups/{name}", "access:manage"),
-	r("GET", "/v1/admin/members", "access:manage"),
-	r("POST", "/v1/admin/members", "access:manage"),
-	r("PATCH", "/v1/admin/members/{userId}", "access:manage"),
-	r("DELETE", "/v1/admin/members/{userId}", "access:manage"),
+	r("GET", "/v1/admin/roles", "access:manage"),
+	r("POST", "/v1/admin/roles", "access:manage"),
+	r("PATCH", "/v1/admin/roles/{name}", "access:manage"),
+	r("DELETE", "/v1/admin/roles/{name}", "access:manage"),
+	r("GET", "/v1/admin/users", "access:manage"),
+	r("POST", "/v1/admin/users", "access:manage"),
+	r("PATCH", "/v1/admin/users/{userId}", "access:manage"),
+	r("DELETE", "/v1/admin/users/{userId}", "access:manage"),
 	r("GET", "/v1/admin/permissions", "access:manage"),
 	r("GET", "/v1/admin/devices", "access:manage"),
 	r("DELETE", "/v1/admin/devices/{id}", "access:manage"),

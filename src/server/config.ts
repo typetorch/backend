@@ -4,7 +4,8 @@
  *
  * Required: TYPETORCH_API_KEY (or its newer name TYPETORCH_FLEET_KEY: game servers write with it) and TYPETORCH_ADMIN_TOKEN (the CLI and the explorer read and
  * manage with it), 32+ characters each and different. Everything else is optional; the tuning knobs keep their defaults.
- * TYPETORCH_WEB_VIEWERS lists Roblox UserIds who get the read-only `web` role when they sign in with Roblox.
+ * Who may sign in is not set here: users, roles and API keys live in the fleet SQLite file (plans/38). The old
+ * TYPETORCH_WEB_VIEWERS is read only for its one-time move into users with the viewer role (`legacyWebViewers`).
  * The names from before the rename (TT_ANALYTICS_*, TT_FLEET_*, TT_SERVER_PARTS, TYPETORCH_FLEET_*) are still read for
  * one release, each with a one-line warning that names the new one (`config.warnings`).
  */
@@ -103,8 +104,8 @@ export interface ServerConfig {
 	 * scripts and LLM agents that must not hold the admin token. Undefined = that route takes the admin role only.
 	 */
 	lookupToken?: string;
-	/** Roblox UserIds who may sign in with Roblox as read-only viewers (TYPETORCH_WEB_VIEWERS; the Settings page can add more). */
-	webViewers: number[];
+	/** The removed TYPETORCH_WEB_VIEWERS, read only for its one-time move into users with the viewer role (plans/38). */
+	legacyWebViewers: number[];
 	/** Only these addresses may reach admin routes and the login (everything else gets 404). Undefined = any. */
 	adminAllowIps?: IpRule[];
 	/** Explorer login with the admin token (TYPETORCH_TOKEN_LOGIN=off hides and refuses it). */
@@ -262,11 +263,11 @@ export interface ServerConfig {
 	warnings: string[];
 }
 
-export type CentralUnblessed = "admin" | "web" | "refuse";
+export type CentralUnblessed = "admin" | "viewer" | "refuse";
 
 export interface CentralLoginConfig {
 	issuer: string;
-	/** What an owner gets on a browser that was never blessed: admin (the default), web (read-only) or refused. */
+	/** What a user gets on a browser that was never blessed: viewer (read-only at most, the default), admin (their roles in full) or refused. */
 	unblessed: CentralUnblessed;
 	kids?: string[];
 	/** TYPETORCH_ROBLOX_BROKER_CLIENT_ID: a pin; the broker's published value must equal it. */
@@ -507,11 +508,11 @@ export function loadConfig(argv: string[] = process.argv.slice(2), realEnv: Reco
 	}
 	const lookupToken = secret(env, "TYPETORCH_LOOKUP_TOKEN", false);
 	if (lookupToken && (lookupToken === adminToken || apiKeys.includes(lookupToken))) throw new Error("TYPETORCH_LOOKUP_TOKEN must differ from TYPETORCH_ADMIN_TOKEN and every API key");
-	let webViewers: number[];
+	let legacyWebViewers: number[] = [];
 	try {
-		webViewers = parseUserIds(env.TYPETORCH_WEB_VIEWERS ?? "");
+		legacyWebViewers = parseUserIds(env.TYPETORCH_WEB_VIEWERS ?? "", 1000);
 	} catch (error) {
-		throw new Error(`TYPETORCH_WEB_VIEWERS: ${(error as Error).message}`);
+		warnings.push(`TYPETORCH_WEB_VIEWERS is ignored (${(error as Error).message}); it is no longer a setting: users and roles are managed in the explorer`);
 	}
 
 	const dataDir = resolve(env.TYPETORCH_DATA_DIR ?? "data");
@@ -604,9 +605,11 @@ export function loadConfig(argv: string[] = process.argv.slice(2), realEnv: Reco
 	if (flag(env, "TYPETORCH_CENTRAL_LOGIN", true)) {
 		const issuer = originOf(env.TYPETORCH_CENTRAL_LOGIN_ISSUER ?? CENTRAL_LOGIN_ISSUER);
 		if (!issuer) throw new Error("TYPETORCH_CENTRAL_LOGIN_ISSUER must be an origin: https://host[:port] (plain http only for localhost / 127.0.0.1), no path");
-		// admin (default): an owner gets admin on any browser; web / refuse require a blessed (trusted) browser for admin.
-		const unblessed = (env.TYPETORCH_CENTRAL_LOGIN_UNBLESSED || "admin").trim().toLowerCase();
-		if (unblessed !== "admin" && unblessed !== "web" && unblessed !== "refuse") throw new Error("TYPETORCH_CENTRAL_LOGIN_UNBLESSED is admin, web or refuse");
+		// viewer (default): a browser that was never blessed gets read-only at most; admin: the user's roles in full on any
+		// browser; refuse: no sign-in there. `web` is the old name of viewer.
+		const unblessedRaw = (env.TYPETORCH_CENTRAL_LOGIN_UNBLESSED || "viewer").trim().toLowerCase();
+		const unblessed = unblessedRaw === "web" ? "viewer" : unblessedRaw;
+		if (unblessed !== "admin" && unblessed !== "viewer" && unblessed !== "refuse") throw new Error("TYPETORCH_CENTRAL_LOGIN_UNBLESSED is viewer (the default), admin or refuse");
 		const kids = (env.TYPETORCH_CENTRAL_LOGIN_KIDS ?? "")
 			.split(",")
 			.map((k) => k.trim())
@@ -651,7 +654,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2), realEnv: Reco
 		apiKeys,
 		adminToken,
 		...(lookupToken ? { lookupToken } : {}),
-		webViewers,
+		legacyWebViewers,
 		tokenLogin: flag(env, "TYPETORCH_TOKEN_LOGIN", true),
 		trustProxy,
 		sessionMaxMs: num(env, "TYPETORCH_SESSION_MAX_DAYS", 3, 0.01, 90) * 86_400_000,
@@ -783,9 +786,8 @@ export function describeConfig(config: ServerConfig): string {
 		`lookup token=${yes(config.lookupToken)}`,
 		`explorer=${config.webDir ? "served at /" : "not served"}`,
 		`token login=${config.tokenLogin ? "on" : "off"}`,
-		`web viewers=${config.webViewers.length}`,
 		`roblox sign-in=${config.robloxOAuth ? "on" : "off"}`,
-		`typetorch.dev login=${config.centralLogin ? `on (issuer ${config.centralLogin.issuer}, unblessed owners: ${config.centralLogin.unblessed}${config.centralLogin.unblessed === "admin" ? " (typetorch.dev logins grant owners admin without device trust)" : ""}${config.centralLogin.kids ? `, ${config.centralLogin.kids.length} pinned kid(s)` : ""}${config.centralLogin.robloxClientId || config.centralLogin.robloxDiscoveryUrl ? ", Roblox settings pinned" : `, Roblox client id from the broker, discovery ${["localhost", "127.0.0.1", "[::1]"].includes(new URL(config.centralLogin.issuer).hostname) ? "from the local broker" : "Roblox's own"}`})` : "off"}`,
+		`typetorch.dev login=${config.centralLogin ? `on (issuer ${config.centralLogin.issuer}, unblessed browsers: ${config.centralLogin.unblessed}${config.centralLogin.unblessed === "admin" ? " (typetorch.dev logins get their roles in full without device trust)" : ""}${config.centralLogin.kids ? `, ${config.centralLogin.kids.length} pinned kid(s)` : ""}${config.centralLogin.robloxClientId || config.centralLogin.robloxDiscoveryUrl ? ", Roblox settings pinned" : `, Roblox client id from the broker, discovery ${["localhost", "127.0.0.1", "[::1]"].includes(new URL(config.centralLogin.issuer).hostname) ? "from the local broker" : "Roblox's own"}`})` : "off"}`,
 		`admin allow list=${config.adminAllowIps ? `${config.adminAllowIps.length} rule(s)` : "off"}`,
 		`trust proxy=${config.trustProxy || "off"}${config.trustedProxies ? ` (from ${config.trustedProxies.length} proxy rule(s))` : ""}`,
 		`cloudflare=${config.cloudflareIps ? "on" : "off"}`,

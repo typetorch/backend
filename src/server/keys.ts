@@ -1,32 +1,41 @@
 /**
- * Named API keys (plans/31, groups from plans/38). A key is `ttk_<id>_<secret>`: `id` 10 chars [0-9a-z] (public: lists,
- * audit), `secret` base64url of 32 random bytes, shown once at creation and never stored or logged. The table lives in
- * the fleet SQLite file:
+ * API keys (plans/31; roles from plans/38). A key is `ttk_<id>_<secret>`: `id` 10 chars [0-9a-z] (public: lists, audit),
+ * `secret` base64url of 32 random bytes, shown once at creation and never stored or logged. The table lives in the
+ * fleet SQLite file:
  *
- *   api_keys (id PK, name, role, hash, created_at, created_by, expires_at, last_used_at, revoked_at, groups)
+ *   api_keys (id PK, name, role, hash, created_at, created_by, expires_at, last_used_at, revoked_at,  <- plans/31 columns
+ *             roles, access_expires_at)                                                              <- this build's
  *
  * `hash` = SHA-256 hex of the whole key string. A request's key is parsed for its id, the row is found in memory (every
- * active key is cached: the server is one process and creates / revokes through this store), and the hash is compared
- * in constant time. Revoked or expired keys answer like unknown ones (401). `last_used_at` is written at most once a
- * minute per key.
+ * active key is cached), and the hash is compared in constant time. Revoked or expired keys answer like unknown ones
+ * (401). `last_used_at` is written at most once a minute per key.
  *
- * A key is in one or more groups (`groups`, a JSON array; permissions.ts / groups.ts). `role` (plans/31) is still
- * written, as the widest old role the key's permissions cover (`none` when none does), so an older build after a
- * rollback reads the row without granting more; a request may still send `role` instead of `groups` (game = fleet). Rows
- * from before groups get `groups` from their role when the store opens. The env tokens are listed as built-in keys
- * (`env:admin`, `env:fleet`, `env:fleet-previous`, `env:lookup`), not revocable or editable here.
+ * A key has one or more roles (`roles`, a JSON array; permissions.ts / roles.ts) and expires at `access_expires_at`.
+ *
+ * Rollback safety (an older build reading this table after a rollback): `role` and `expires_at` are kept for it only,
+ * recomputed from the key's permissions now whenever a key or a role changes and at every start (`syncLegacy`):
+ *   - `role` is the widest plans/31 role whose whole reach the key holds now, so an older build never grants more than
+ *     this one does (a key whose role was cut down can't come back as admin);
+ *   - when no old role fits (e.g. a key with only the viewer role), `role` is `lookup` (a value older builds know: any
+ *     other answers 500 there) and `expires_at` is 1 (1970), so an older build refuses the key with a 401 (fail closed);
+ *   - the new columns are nullable, so an older build can still create keys; its rows (`roles` NULL) get their roles
+ *     from `role` and their expiry from `expires_at` at the next start of this build.
+ * A request may still send `role` (one name) instead of `roles`: a role name, or a plans/31 name (game = fleet). The env
+ * tokens are listed as built-in keys (`env:admin`, `env:fleet`, `env:fleet-previous`, `env:lookup`), not revocable or
+ * editable here.
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { FleetDb } from "../fleet/db.ts";
-import type { GroupStore } from "./groups.ts";
-import { ROLE_GROUP, roleFor, type KeyRole, type Permission } from "./permissions.ts";
+import type { RoleStore } from "./roles.ts";
+import { LEGACY_ROLE, legacyRoleFor, type KeyRole, type Permission } from "./permissions.ts";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, hash TEXT NOT NULL, created_at INTEGER NOT NULL, created_by TEXT NOT NULL, expires_at INTEGER, last_used_at INTEGER, revoked_at INTEGER);
 CREATE INDEX IF NOT EXISTS api_keys_name ON api_keys (name, revoked_at);
 `;
 
-export const ROLES = Object.keys(ROLE_GROUP) as KeyRole[];
+/** The plans/31 role names (still accepted as `role`). */
+export const LEGACY_ROLES = Object.keys(LEGACY_ROLE) as KeyRole[];
 export type { KeyRole };
 
 export const KEY_PATTERN = /^ttk_([0-9a-z]{10})_([A-Za-z0-9_-]{43})$/;
@@ -35,15 +44,17 @@ export const NAME_PATTERN = /^[a-z0-9._-]{1,48}$/;
 export const KEYS_MAX = 1000;
 const LAST_USED_EVERY_MS = 60_000;
 const DAY_MS = 86_400_000;
+/** The `expires_at` an older build sees for a key it must refuse (no plans/31 role fits it). */
+export const LEGACY_OFF = 1;
 
 export interface KeyInfo {
 	id: string;
 	name: string;
-	groups: string[];
+	roles: string[];
 	permissions: Permission[];
-	/** The old role kept for older clients and a rollback (`none`: no old role fits). */
+	/** Deprecated: the plans/31 role, for clients from before roles (`none`: no old role fits). */
 	role: KeyRole | "none";
-	/** Old name of `permissions` (plans/31 clients print it). */
+	/** Deprecated: old name of `permissions` (plans/31 clients print it). */
 	scopes: Permission[];
 	createdAt: string;
 	createdBy: string;
@@ -59,21 +70,24 @@ export interface KeyInfo {
 export interface CallerKey {
 	id: string;
 	name: string;
-	groups: readonly string[];
+	roles: readonly string[];
 	builtIn: boolean;
 }
 
 interface Row {
 	id: string;
 	name: string;
+	/** Legacy (rollback): see the header. */
 	role: string;
 	hash: string;
 	created_at: number;
 	created_by: string;
+	/** Legacy (rollback): see the header. */
 	expires_at: number | null;
 	last_used_at: number | null;
 	revoked_at: number | null;
-	groups: string | null;
+	roles: string | null;
+	access_expires_at: number | null;
 }
 
 export class KeyError extends Error {
@@ -96,89 +110,144 @@ function newId(): string {
 	return out;
 }
 
-export function isRole(value: unknown): value is KeyRole {
-	return typeof value === "string" && (ROLES as readonly string[]).includes(value);
+export function isLegacyRole(value: unknown): value is KeyRole {
+	return typeof value === "string" && (LEGACY_ROLES as readonly string[]).includes(value);
 }
 
-function groupsOfRow(r: Row): string[] {
-	if (typeof r.groups === "string") {
-		try {
-			const parsed = JSON.parse(r.groups) as unknown;
-			if (Array.isArray(parsed)) return parsed.filter((g): g is string => typeof g === "string");
-		} catch {}
-		return [];
-	}
-	return isRole(r.role) ? [ROLE_GROUP[r.role]] : [];
+function parseRoleList(text: string | null): string[] | undefined {
+	if (typeof text !== "string") return undefined;
+	try {
+		const parsed = JSON.parse(text) as unknown;
+		if (Array.isArray(parsed)) return parsed.filter((g): g is string => typeof g === "string");
+	} catch {}
+	return [];
 }
 
-/** A built-in key (an env token): its id, the env name it comes from, its group and what it is. */
+function rolesOfRow(r: Row): string[] {
+	return parseRoleList(r.roles) ?? (isLegacyRole(r.role) ? [LEGACY_ROLE[r.role]] : []);
+}
+
+/** A built-in key (an env token): its id, the env name it comes from, its roles and what it is. */
 export interface BuiltInKey {
 	id: string;
 	name: string;
-	groups: string[];
+	roles: string[];
 	about: string;
 }
 
-/** Checks the groups a create or an edit asks for; throws (KeyError 403) when the caller may not give them. */
-export type GrantCheck = (groups: string[]) => void;
+/** Checks the roles a create or an edit asks for; throws (403) when the caller may not give them. */
+export type GrantCheck = (roles: string[]) => void;
 
 export class KeyStore {
 	private readonly rows = new Map<string, Row>();
+	/** Rows whose roles were filled in memory and are not written yet (syncLegacy writes them). */
+	private readonly unsaved = new Set<string>();
 
 	private constructor(
 		private readonly db: FleetDb,
-		private readonly groups: GroupStore,
+		private readonly roles: RoleStore,
 		private readonly clock: () => number,
 	) {}
 
-	static async open(db: FleetDb, groups: GroupStore, clock: () => number = Date.now): Promise<KeyStore> {
+	static async open(db: FleetDb, roles: RoleStore, clock: () => number = Date.now): Promise<KeyStore> {
 		await db.exec(SCHEMA);
-		// Plans/38 (additive): the groups column, filled from the role for rows made before it.
-		const columns = await db.all<{ name: string }>("PRAGMA table_info(api_keys)");
-		if (!columns.some((c) => c.name === "groups")) await db.exec("ALTER TABLE api_keys ADD COLUMN groups TEXT");
-		const store = new KeyStore(db, groups, clock);
-		for (const r of await db.all<Row>("SELECT * FROM api_keys ORDER BY created_at LIMIT ?", [KEYS_MAX])) {
-			const row = store.normal(r);
-			if (row.groups === null) {
-				row.groups = JSON.stringify(groupsOfRow(row));
-				await db.run("UPDATE api_keys SET groups = ? WHERE id = ?", [row.groups, row.id]);
-			}
-			store.rows.set(row.id, row);
-		}
+		// Plans/38 (additive, nullable: an older build's INSERT names its columns and still works after a rollback).
+		const columns = (await db.all<{ name: string }>("PRAGMA table_info(api_keys)")).map((c) => c.name);
+		if (!columns.includes("roles")) await db.exec("ALTER TABLE api_keys ADD COLUMN roles TEXT");
+		if (!columns.includes("access_expires_at")) await db.exec("ALTER TABLE api_keys ADD COLUMN access_expires_at INTEGER");
+		// Rows an older build wrote (or an unreleased build of this branch, which named roles "groups"): their roles from
+		// that column or the plans/31 role, their expiry from expires_at. Idempotent: only rows with no roles yet.
+		const fromGroups = columns.includes("groups") ? "groups" : "NULL";
+		await db.exec(`UPDATE api_keys SET roles = ${fromGroups}, access_expires_at = expires_at WHERE roles IS NULL`);
+		const store = new KeyStore(db, roles, clock);
+		await store.reload();
 		return store;
+	}
+
+	/** Reads the table again (a deploy's previous server may have changed it while both ran), then the legacy columns. */
+	async reload(): Promise<void> {
+		const rows = await this.db.all<Row>("SELECT * FROM api_keys ORDER BY created_at LIMIT ?", [KEYS_MAX]);
+		this.rows.clear();
+		for (const r of rows) {
+			const row = this.normal(r);
+			if (row.roles === null) {
+				// Written by an older build since this one started: the same fill as at open.
+				row.roles = JSON.stringify(isLegacyRole(row.role) ? [LEGACY_ROLE[row.role]] : []);
+				row.access_expires_at = row.expires_at;
+				this.unsaved.add(row.id);
+			}
+			this.rows.set(row.id, row);
+		}
+		await this.syncLegacy();
 	}
 
 	private normal(r: Row): Row {
 		const n = (v: unknown) => (v === null || v === undefined ? null : Number(v));
-		return { ...r, created_at: Number(r.created_at), expires_at: n(r.expires_at), last_used_at: n(r.last_used_at), revoked_at: n(r.revoked_at), groups: r.groups ?? null };
+		return {
+			id: r.id,
+			name: r.name,
+			role: r.role,
+			hash: r.hash,
+			created_at: Number(r.created_at),
+			created_by: r.created_by,
+			expires_at: n(r.expires_at),
+			last_used_at: n(r.last_used_at),
+			revoked_at: n(r.revoked_at),
+			roles: r.roles ?? null,
+			access_expires_at: n(r.access_expires_at),
+		};
+	}
+
+	/** The legacy `role` and `expires_at` for a row from its permissions now (see the header). */
+	private legacyOf(r: Row): { role: KeyRole; expires_at: number | null } {
+		const { role, faithful } = legacyRoleFor(this.roles.permissionsOf(rolesOfRow(r)));
+		return { role, expires_at: faithful ? r.access_expires_at : LEGACY_OFF };
+	}
+
+	/**
+	 * Recomputes the legacy columns of every key (after a role's permissions change or it is deleted, and at start), so an
+	 * older build after a rollback never grants a key more than it holds here. Returns how many rows changed.
+	 */
+	async syncLegacy(): Promise<number> {
+		let changed = 0;
+		for (const r of this.rows.values()) {
+			const want = this.legacyOf(r);
+			if (r.role === want.role && r.expires_at === want.expires_at && !this.unsaved.has(r.id)) continue;
+			r.role = want.role;
+			r.expires_at = want.expires_at;
+			await this.db.run("UPDATE api_keys SET role = ?, expires_at = ?, roles = ?, access_expires_at = ? WHERE id = ?", [r.role, r.expires_at, r.roles, r.access_expires_at, r.id]);
+			this.unsaved.delete(r.id);
+			changed++;
+		}
+		return changed;
 	}
 
 	private active(r: Row, now: number): boolean {
-		return r.revoked_at === null && (r.expires_at === null || r.expires_at > now);
+		return r.revoked_at === null && (r.access_expires_at === null || r.access_expires_at > now);
 	}
 
-	/** `groups`, or `role` as its alias (one of them). */
-	private groupsOfInput(b: Record<string, unknown>, required: boolean): string[] | undefined {
-		if (b.groups !== undefined) return this.groups.parseGroups(b.groups);
+	/** `roles`, or `role` as its alias (one name: a role, or a plans/31 name). */
+	private rolesOfInput(b: Record<string, unknown>): string[] {
+		if (b.roles !== undefined) return this.roles.parseRoles(b.roles);
 		if (b.role !== undefined) {
-			if (!isRole(b.role)) throw new KeyError(`role is one of ${ROLES.join(", ")} (or send groups)`, 400);
-			return [ROLE_GROUP[b.role]];
+			if (typeof b.role === "string" && this.roles.has(b.role)) return [b.role];
+			if (isLegacyRole(b.role)) return [LEGACY_ROLE[b.role]];
+			throw new KeyError(`role is a role name (or one of ${LEGACY_ROLES.join(", ")}); or send roles: [...]`, 400);
 		}
-		if (required) throw new KeyError("groups is an array of group names (or role: one of game, lookup, support, analyst, admin)", 400);
-		return undefined;
+		throw new KeyError("roles is an array of role names (or role: one role name)", 400);
 	}
 
-	/** Creates a key. Returns the key string (only here) and its info. Throws KeyError / GroupError on bad input. */
+	/** Creates a key. Returns the key string (only here) and its info. Throws KeyError / RoleError on bad input. */
 	async create(input: unknown, createdBy: string, check: GrantCheck): Promise<{ key: string; info: KeyInfo }> {
 		const b = (typeof input === "object" && input !== null && !Array.isArray(input) ? input : {}) as Record<string, unknown>;
 		if (typeof b.name !== "string" || !NAME_PATTERN.test(b.name)) throw new KeyError("name is 1-48 characters of a-z 0-9 . _ -", 400);
-		const groups = this.groupsOfInput(b, true) as string[];
+		const roles = this.rolesOfInput(b);
 		let expiresDays: number | undefined;
 		if (b.expiresDays !== undefined && b.expiresDays !== null) {
 			if (typeof b.expiresDays !== "number" || !Number.isSafeInteger(b.expiresDays) || b.expiresDays < 1 || b.expiresDays > 3650) throw new KeyError("expiresDays is a whole number from 1 to 3650", 400);
 			expiresDays = b.expiresDays;
 		}
-		check(groups);
+		check(roles);
 		const now = this.clock();
 		if ([...this.rows.values()].some((r) => r.name === b.name && r.revoked_at === null)) throw new KeyError(`a key named ${b.name} exists: revoke it first, or pick another name`, 409);
 		if (this.rows.size >= KEYS_MAX) throw new KeyError(`at most ${KEYS_MAX} keys (revoked ones count)`, 409);
@@ -188,16 +257,18 @@ export class KeyStore {
 		const row: Row = {
 			id,
 			name: b.name,
-			role: roleFor(this.groups.permissionsOf(groups)),
+			role: "lookup",
 			hash: sha256(key),
 			created_at: now,
 			created_by: createdBy.slice(0, 120),
-			expires_at: expiresDays !== undefined ? now + expiresDays * DAY_MS : null,
+			expires_at: null,
 			last_used_at: null,
 			revoked_at: null,
-			groups: JSON.stringify(groups),
+			roles: JSON.stringify(roles),
+			access_expires_at: expiresDays !== undefined ? now + expiresDays * DAY_MS : null,
 		};
-		await this.db.run("INSERT INTO api_keys (id, name, role, hash, created_at, created_by, expires_at, last_used_at, revoked_at, groups) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)", [
+		Object.assign(row, this.legacyOf(row));
+		await this.db.run("INSERT INTO api_keys (id, name, role, hash, created_at, created_by, expires_at, last_used_at, revoked_at, roles, access_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)", [
 			row.id,
 			row.name,
 			row.role,
@@ -205,23 +276,25 @@ export class KeyStore {
 			row.created_at,
 			row.created_by,
 			row.expires_at,
-			row.groups,
+			row.roles,
+			row.access_expires_at,
 		]);
 		this.rows.set(id, row);
 		return { key, info: this.info(row) };
 	}
 
-	/** Changes an active key's groups (or `role`). Returns before and after. */
+	/** Changes an active key's roles (or `role`). Returns before and after. */
 	async update(id: string, input: unknown, check: GrantCheck): Promise<{ before: KeyInfo; after: KeyInfo }> {
-		if (id.startsWith("env:")) throw new KeyError("built-in keys are the environment's tokens: their groups are fixed", 400);
+		if (id.startsWith("env:")) throw new KeyError("built-in keys are the environment's tokens: their roles are fixed", 400);
 		const row = this.rows.get(id);
 		if (!row || row.revoked_at !== null) throw new KeyError("no such key", 404);
 		const b = (typeof input === "object" && input !== null && !Array.isArray(input) ? input : {}) as Record<string, unknown>;
-		const groups = this.groupsOfInput(b, true) as string[];
-		check(groups);
+		const roles = this.rolesOfInput(b);
+		check(roles);
 		const before = this.info(row);
-		const next: Row = { ...row, groups: JSON.stringify(groups), role: roleFor(this.groups.permissionsOf(groups)) };
-		await this.db.run("UPDATE api_keys SET groups = ?, role = ? WHERE id = ?", [next.groups, next.role, id]);
+		const next: Row = { ...row, roles: JSON.stringify(roles) };
+		Object.assign(next, this.legacyOf(next));
+		await this.db.run("UPDATE api_keys SET roles = ?, role = ?, expires_at = ? WHERE id = ?", [next.roles, next.role, next.expires_at, id]);
 		this.rows.set(id, next);
 		return { before, after: this.info(next) };
 	}
@@ -229,8 +302,9 @@ export class KeyStore {
 	/** The keys, newest first (revoked ones with `all`); never a hash or a secret. Built-ins first. */
 	list(all: boolean, builtIns: readonly BuiltInKey[]): KeyInfo[] {
 		const env = builtIns.map((k): KeyInfo => {
-			const permissions = [...this.groups.permissionsOf(k.groups)];
-			return { id: k.id, name: k.name, groups: [...k.groups], permissions, role: roleFor(new Set(permissions)), scopes: permissions, createdAt: new Date(0).toISOString(), createdBy: "environment", expiresAt: null, lastUsedAt: null, revokedAt: null, builtIn: true, about: k.about };
+			const permissions = [...this.roles.permissionsOf(k.roles)];
+			const legacy = legacyRoleFor(new Set(permissions));
+			return { id: k.id, name: k.name, roles: [...k.roles], permissions, role: legacy.faithful ? legacy.role : "none", scopes: permissions, createdAt: new Date(0).toISOString(), createdBy: "environment", expiresAt: null, lastUsedAt: null, revokedAt: null, builtIn: true, about: k.about };
 		});
 		const rows = [...this.rows.values()].filter((r) => all || r.revoked_at === null).sort((a, b) => b.created_at - a.created_at);
 		return [...env, ...rows.map((r) => this.info(r))];
@@ -241,10 +315,10 @@ export class KeyStore {
 		return row ? this.info(row) : undefined;
 	}
 
-	/** Active keys in a group (a group in use can't be deleted). */
-	inGroup(name: string): string[] {
+	/** Active keys with a role (a role in use can't be deleted). */
+	withRole(name: string): string[] {
 		const now = this.clock();
-		return [...this.rows.values()].filter((r) => this.active(r, now) && groupsOfRow(r).includes(name)).map((r) => r.id);
+		return [...this.rows.values()].filter((r) => this.active(r, now) && rolesOfRow(r).includes(name)).map((r) => r.id);
 	}
 
 	async revoke(id: string): Promise<{ id: string; revokedAt: string }> {
@@ -274,14 +348,14 @@ export class KeyStore {
 			row.last_used_at = now;
 			void this.db.run("UPDATE api_keys SET last_used_at = ? WHERE id = ?", [now, row.id]).catch(() => undefined);
 		}
-		return { id: row.id, name: row.name, groups: groupsOfRow(row), builtIn: false };
+		return { id: row.id, name: row.name, roles: rolesOfRow(row), builtIn: false };
 	}
 
 	/** The active key with this id (a pasted-key explorer session re-checks its key on every request), or undefined. */
 	byId(id: string): CallerKey | undefined {
 		const row = this.rows.get(id);
 		if (!row || !this.active(row, this.clock())) return undefined;
-		return { id: row.id, name: row.name, groups: groupsOfRow(row), builtIn: false };
+		return { id: row.id, name: row.name, roles: rolesOfRow(row), builtIn: false };
 	}
 
 	/** Whether a bearer looks like a named key (`ttk_...`), right or wrong. */
@@ -290,18 +364,19 @@ export class KeyStore {
 	}
 
 	private info(r: Row): KeyInfo {
-		const groups = groupsOfRow(r);
-		const permissions = [...this.groups.permissionsOf(groups)];
+		const roles = rolesOfRow(r);
+		const permissions = [...this.roles.permissionsOf(roles)];
+		const legacy = legacyRoleFor(new Set(permissions));
 		return {
 			id: r.id,
 			name: r.name,
-			groups,
+			roles,
 			permissions,
-			role: isRole(r.role) ? r.role : "none",
+			role: legacy.faithful ? legacy.role : "none",
 			scopes: permissions,
 			createdAt: iso(r.created_at) as string,
 			createdBy: r.created_by,
-			expiresAt: iso(r.expires_at),
+			expiresAt: iso(r.access_expires_at),
 			lastUsedAt: iso(r.last_used_at),
 			revokedAt: iso(r.revoked_at),
 			builtIn: false,
