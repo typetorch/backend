@@ -13,6 +13,8 @@
  *   - Luau Execution (v2): the map export's read-only task with binary output (maps/export.ts). Scope
  *     universe.place.luau-execution-session:read + :write. The place's version list (Assets API, asset:read) says when
  *     the maps are out of date.
+ *   - User restrictions (v2): a player's bans, read and changed (server/player-bans.ts). Scopes
+ *     universe.user-restriction:read and :write.
  */
 export const OPEN_CLOUD = "https://apis.roblox.com";
 
@@ -400,4 +402,32 @@ export async function listUserRestrictionLogs(options: OpenCloudOptions & { univ
 	const body = record(response.body);
 	const logs = Array.isArray(body.logs) ? (body.logs as unknown[]).map(record) : [];
 	return { logs, ...(typeof body.nextPageToken === "string" && body.nextPageToken ? { nextPageToken: body.nextPageToken } : {}) };
+}
+
+/** The scope banning and unbanning need. */
+export const RESTRICTION_WRITE_SCOPE = "universe.user-restriction:write";
+
+/** What a ban or unban sets. Roblox replaces the whole `gameJoinRestriction` (its field mask can't name parts of it). */
+export interface GameJoinRestriction {
+	active: boolean;
+	/** "<whole seconds>s"; left out = permanent. */
+	duration?: string;
+	/** Shown to the player, at most 400 characters. */
+	displayReason?: string;
+	/** Never shown to the player, at most 1000 characters. */
+	privateReason?: string;
+	/** true = the player's alt accounts are left alone. */
+	excludeAltAccounts?: boolean;
+}
+
+/**
+ * Bans or unbans one player in the whole experience (`PATCH /cloud/v2/universes/{u}/user-restrictions/{userId}`). Sent
+ * once, never retried: with status 0 (no answer) or 5xx it may have been applied. The error carries the status only, not
+ * Roblox's text (it can quote the request, private reason included).
+ */
+export async function updateUserRestriction(options: OpenCloudOptions & { universeId: number; userId: number; restriction: GameJoinRestriction }): Promise<Record<string, unknown>> {
+	const path = `/cloud/v2/universes/${options.universeId}/user-restrictions/${options.userId}`;
+	const response = await call(options, "PATCH", `${path}?updateMask=gameJoinRestriction`, { gameJoinRestriction: options.restriction });
+	if (response.status < 200 || response.status >= 300) throw new OpenCloudError(`PATCH ${path} -> ${response.status}`, response.status);
+	return record(response.body);
 }

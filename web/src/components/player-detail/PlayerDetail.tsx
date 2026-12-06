@@ -86,6 +86,8 @@ export function PlayerDetail({ pid }: { pid: string }) {
 	const bans = usePlayerBans(pid);
 	// Notifications are an owner route: the read-only role doesn't get the button.
 	const owner = !isReadOnly(useAuth());
+	const p = profile.data;
+	const robloxName = p?.name ? (p.displayName && p.displayName !== p.name ? `${p.displayName} (@${p.name})` : `@${p.name}`) : undefined;
 	const buttons = VIEW_BUTTONS.filter((b) => b.id !== "notifications" || owner);
 	const onShow = (next: Show) => patch({ show: next === "table" ? "table" : null });
 	return (
@@ -119,7 +121,7 @@ export function PlayerDetail({ pid }: { pid: string }) {
 					{view === "notifications" && owner ? (
 						<NotificationsView pid={pid} />
 					) : view === "bans" ? (
-						<BansView pid={pid} />
+						<BansView pid={pid} name={robloxName} />
 					) : view === "feedback" ? (
 						<FeedbackView pid={pid} />
 					) : view === "errors" ? (

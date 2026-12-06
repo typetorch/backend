@@ -503,6 +503,81 @@ describe("the player detail's Bans view", () => {
 		expect(within(region).getByText("Private reasons and who banned are for owners only.")).toBeTruthy();
 	});
 
+	const ADMIN_AUTH: AuthInfo = { ok: true, role: "admin", via: "cookie" };
+	const free = { ...banned(true), current: null };
+
+	it("admins ban: the confirmation names the player, the request carries what was chosen and the UserId", async () => {
+		const read = vi.spyOn(api, "playerBans").mockResolvedValue(free);
+		const ban = vi.spyOn(api, "banPlayer").mockResolvedValue({ ok: true, pid: ALPHA, uid: 4242, current: null });
+		mount(`?pid=${ALPHA}&view=bans`, ADMIN_AUTH);
+		const region = await detail();
+		await within(region).findByRole("heading", { name: "Builder Alpha" });
+		fireEvent.click(await within(region).findByRole("button", { name: "Ban player" }));
+		const dialog = within(region).getByRole("alertdialog", { name: "Ban Builder Alpha (@builder_alpha), UserId 4242?" });
+		expect(within(dialog).getByText("They are kicked and can't join any place of this experience for 1 day. Their alt accounts are banned too.")).toBeTruthy();
+		// Nothing goes out without a reason for the player.
+		expect((within(dialog).getByRole("button", { name: "Ban for 1 day" }) as HTMLButtonElement).disabled).toBe(true);
+		fireEvent.change(within(dialog).getByLabelText("Reason shown to the player"), { target: { value: " Cheating " } });
+		fireEvent.change(within(dialog).getByLabelText("Private reason (optional)"), { target: { value: "fly" } });
+		fireEvent.click(within(dialog).getByLabelText("Ban their alt accounts too"));
+		fireEvent.click(within(dialog).getByRole("button", { name: "Custom" }));
+		fireEvent.change(within(dialog).getByLabelText("Days"), { target: { value: "0" } });
+		expect((within(dialog).getByRole("button", { name: "Ban" }) as HTMLButtonElement).disabled).toBe(true);
+		fireEvent.change(within(dialog).getByLabelText("Days"), { target: { value: "2" } });
+		expect(within(dialog).getByText(/for 2 days\. Their alt accounts can still join\./)).toBeTruthy();
+		expect(ban).not.toHaveBeenCalled();
+		fireEvent.click(within(dialog).getByRole("button", { name: "Ban for 2 days" }));
+		expect(await within(region).findByText("Banned.")).toBeTruthy();
+		expect(ban).toHaveBeenCalledTimes(1);
+		expect(ban).toHaveBeenCalledWith(ALPHA, { durationSeconds: 172_800, displayReason: "Cheating", privateReason: "fly", excludeAltAccounts: true, uid: 4242 });
+		await waitFor(() => expect(read.mock.calls.length).toBeGreaterThan(1));
+	});
+
+	it("a permanent ban says so; Cancel sends nothing; a failure shows the backend's words and keeps the form", async () => {
+		vi.spyOn(api, "playerBans").mockResolvedValue(free);
+		const ban = vi.spyOn(api, "banPlayer").mockRejectedValue(new ApiError(502, "OPENCLOUD_API_KEY needs the scope universe.user-restriction:write", "/x"));
+		mount(`?pid=${ALPHA}&view=bans`, ADMIN_AUTH);
+		const region = await detail();
+		fireEvent.click(await within(region).findByRole("button", { name: "Ban player" }));
+		fireEvent.click(within(region).getByRole("button", { name: "Cancel" }));
+		expect(within(region).queryByRole("alertdialog")).toBeNull();
+		expect(ban).not.toHaveBeenCalled();
+		fireEvent.click(within(region).getByRole("button", { name: "Ban player" }));
+		fireEvent.change(within(region).getByLabelText("Reason shown to the player"), { target: { value: "Cheating" } });
+		fireEvent.click(within(region).getByRole("button", { name: "Permanent" }));
+		expect(within(region).getByText(/again until you unban them/)).toBeTruthy();
+		fireEvent.click(within(region).getByRole("button", { name: "Ban permanently" }));
+		expect((await within(region).findByRole("alert")).textContent).toContain("universe.user-restriction:write");
+		expect(ban).toHaveBeenCalledWith(ALPHA, { durationSeconds: null, displayReason: "Cheating", excludeAltAccounts: false, uid: 4242 });
+		expect(within(region).getByRole("alertdialog")).toBeTruthy();
+	});
+
+	it("admins unban after a confirmation", async () => {
+		vi.spyOn(api, "playerBans").mockResolvedValue(banned(true));
+		const unban = vi.spyOn(api, "unbanPlayer").mockResolvedValue({ ok: true, pid: ALPHA, uid: 4242, current: null });
+		mount(`?pid=${ALPHA}&view=bans`, ADMIN_AUTH);
+		const region = await detail();
+		fireEvent.click(await within(region).findByRole("button", { name: "Unban" }));
+		expect(within(region).queryByRole("button", { name: "Ban player" })).toBeNull();
+		const dialog = within(region).getByRole("alertdialog");
+		expect(within(dialog).getByText(/^Unban .*UserId 4242\?$/)).toBeTruthy();
+		expect(unban).not.toHaveBeenCalled();
+		fireEvent.click(within(dialog).getByRole("button", { name: "Unban" }));
+		expect(await within(region).findByText("Unbanned.")).toBeTruthy();
+		expect(unban).toHaveBeenCalledWith(ALPHA, 4242);
+	});
+
+	it("the read-only role gets no ban or unban button", async () => {
+		for (const answer of [banned(false), { ...banned(false), current: null }]) {
+			vi.spyOn(api, "playerBans").mockResolvedValue(answer);
+			mount(`?pid=${ALPHA}&view=bans`, { ok: true, role: "web", via: "cookie" });
+			const region = await detail();
+			await within(region).findByRole("list", { name: "Ban history" });
+			expect(within(region).queryByRole("button", { name: /^(Ban player|Unban)$/ })).toBeNull();
+			cleanup();
+		}
+	});
+
 	it("unlinked and unconfigured players say why", async () => {
 		mount(`?pid=${ALPHA}&view=bans`);
 		const region = await detail();

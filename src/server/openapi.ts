@@ -558,6 +558,36 @@ const ROUTES: Route[] = [
 		description: "Open Cloud user restrictions, read with OPENCLOUD_API_KEY (scope universe.user-restriction:read), cached a minute. Owners get `privateReason` and `by` (a moderator's UserId, or a game server script); viewers get `by: { kind: \"hidden\" }` and no private reasons. `linked: false` without a UserId; `configured: false` without the key.",
 		params: [p("pid", "a pid"), q("fresh", "1 skips the minute cache")],
 	},
+	{
+		method: "post",
+		path: "/v1/players/{pid}/ban",
+		tag: "players",
+		roles: ["admin"],
+		summary: "Ban the player from the whole experience (a Roblox ban; replaces one they have)",
+		description:
+			"Open Cloud user restrictions, with OPENCLOUD_API_KEY (scope universe.user-restriction:write). `{ ok, pid, uid, current }`. Audited, without the reasons. Sent to Roblox once: `502 { error, unknown: true }` means Roblox didn't confirm it, so read the bans before trying again. Two changes a minute per player, 10 per address.",
+		params: [p("pid", "a pid")],
+		body: obj(
+			{
+				durationSeconds: { type: ["integer", "null"], description: "1 to 315576000000, or null for a permanent ban" },
+				displayReason: str("shown to the player, 1 to 400 characters"),
+				privateReason: str("never shown to the player, at most 1000 characters"),
+				excludeAltAccounts: { type: "boolean", description: "true leaves the player's alt accounts alone (default false)" },
+				uid: int("the UserId you mean: 409 when the pid belongs to another"),
+			},
+			["durationSeconds", "displayReason"],
+		),
+	},
+	{
+		method: "post",
+		path: "/v1/players/{pid}/unban",
+		tag: "players",
+		roles: ["admin"],
+		summary: "End the player's experience-wide Roblox ban",
+		description: "Like the ban route (same scope, limits, answers and audit). Bans on a single place stay.",
+		params: [p("pid", "a pid")],
+		body: obj({ uid: int("the UserId you mean: 409 when the pid belongs to another") }),
+	},
 	{ method: "get", path: "/v1/servers/{jobId}/errors", tag: "errors", roles: ["admin", "web"], summary: "The error kinds one game server reported", params: [JOB, ...WINDOW, q("limit", "at most 200", int())] },
 
 	// Fleet -----------------------------------------------------------------------------------------------------------------
