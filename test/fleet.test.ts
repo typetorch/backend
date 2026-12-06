@@ -358,7 +358,7 @@ describe("notifier and storage units", () => {
 
 	test("throttle", async () => {
 		const posts: unknown[] = [];
-		const n = createNotifier({ url: "https://example.com/h", perMinute: 2, fetch: (async (_u: unknown, init?: RequestInit) => (posts.push(init?.body), new Response(""))) as unknown as typeof fetch, clock: () => T0 });
+		const n = createNotifier({ url: "https://example.com/h", perMinute: 2, resolve: async () => ["93.184.215.14"], fetch: (async (_u: unknown, init?: RequestInit) => (posts.push(init?.body), new Response(""))) as unknown as typeof fetch, clock: () => T0 });
 		for (let i = 0; i < 5; i++) n.notify({ id: i, level: "critical", code: `c${i}`, message: "m", job: null, branch: null, artifact: null, seq: null, generation: null, kernel: null, source: "game", details: null, createdAt: "", at: 0, acked: false, ackedAt: null, ackedBy: null });
 		await n.flush();
 		expect(posts.length).toBe(2);

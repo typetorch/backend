@@ -124,7 +124,7 @@ const TOOL_COST: Record<string, number> = {
 	ui_lint_diff: 10,
 	last_screens: 5,
 	run_query: 1,
-	list_queries: 0,
+	list_queries: 1,
 };
 /** Most bytes of decoded images kept between calls (RGBA). */
 const IMAGE_CACHE_BYTES = 64 * 1024 * 1024;
@@ -477,7 +477,7 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 		const caps = sheetFrameCaps(picked.length, width);
 		for (const x of picked) {
 			try {
-				const r = await replay(x.sid, { days: input.days ?? 7 });
+				const r = await replay(x.sid, { from: filters.from, to: filters.to });
 				const ext = extOf(r);
 				const at = Math.max(0, (r.duration ?? 0) - 1000);
 				const drawn = await gate.run(() => renderUiFrame(ext, at, { ...caps, image, taps: tapsOf(r) }).image);
@@ -501,7 +501,7 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 	 */
 	async function buildDiff(art: string, base: string | null, input: Record<string, unknown>): Promise<UiBuildDiff> {
 		const a = await lintRecent({ ...input, art });
-		const b = base ? await lintRecent({ ...input, art: base, days: input.baseDays ?? 14 }) : null;
+		const b = base ? await lintRecent({ ...input, from: undefined, to: undefined, art: base, days: input.baseDays ?? 14 }) : null;
 		const bKeys = new Set(b?.issues.map((g) => g.key) ?? []);
 		const aKeys = new Set(a.issues.map((g) => g.key));
 		const newIssues = b ? a.issues.filter((g) => !bKeys.has(g.key)) : a.issues;
@@ -988,10 +988,7 @@ export function createAgentReplays(deps: AgentReplayDeps) {
 			gate.take(`replays:${who}`, messages.reduce((n: number, m) => n + costOf(m), 0));
 		} catch (error) {
 			if (!(error instanceof WorkRefused)) throw error;
-			for (const m of messages) {
-				const tool = toolOf(m);
-				if (tool) deps.audit?.(caller, { tool: tool.name, ok: false, ms: 0, status: 429 });
-			}
+			// not in the audit log: nothing ran, and a caller over the limit could fill it
 			return json(429, { jsonrpc: "2.0", id: null, error: { code: -32000, message: error.message } }, { "retry-after": String(error.retryAfter) });
 		}
 		if (Array.isArray(body)) {

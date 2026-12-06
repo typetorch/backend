@@ -19,9 +19,16 @@
  *   (message contains "asset" or message contains "mesh") and realm = client
  *   any matches /Content failed to load|HTTP 4\d\d/i and not branch is "dev"
  *
- * Bounds keep the matching cheap on every ingest: 50 rules, 500 characters each, regexes of 200 characters without a
- * quantified group that is itself quantified (the classic catastrophic backtracking shape); messages are at most 1,000
- * characters and stacks 4,000 (parse.ts).
+ * Bounds keep the matching cheap on every ingest: 50 rules, 500 characters each, regexes of 200 characters that pass
+ * checkRegexShape (security audit 2026-12-06 A3; JS regexes backtrack, and no linear-time engine ships with Bun):
+ *   - a plain subset only: no backreferences, no lookaround, no named groups;
+ *   - no repeated group that itself repeats or has alternatives ((a+)+, ((a+))+, (a|aa)+, (a?){20});
+ *   - at most one open-ended repeat (*, +, {n,}, or {n,m} wider than 8) in the whole regex: two of them make the
+ *     search cubic in the input (a*a*a*b, .*a.*b took seconds on 2,000 characters);
+ *   - few alternative paths (alternatives, ?, small {n,m} multiply): 256, or 4 with an open-ended repeat.
+ * A regex only ever sees the first 1,000 characters of a field (REGEX_INPUT_MAX; messages are at most 1,000 characters
+ * and stacks 4,000, parse.ts), so one test stays in the low milliseconds even when it backtracks quadratically, and a
+ * batch's matching stops after DROP_BATCH_BUDGET_MS (the rest of its items are kept, as if no rule matched).
  */
 import type { ErrorItem } from "./parse.ts";
 
@@ -29,6 +36,15 @@ export const DROP_RULES_MAX = 50;
 export const DROP_EXPR_MAX = 500;
 export const DROP_REGEX_MAX = 200;
 export const DROP_NOTE_MAX = 120;
+/** The characters of a field a /regex/ sees (a whole message; the start of a long stack). */
+export const REGEX_INPUT_MAX = 1000;
+/** Matching time one batch may spend (ms); past it the batch's other items are kept unfiltered (and counted). */
+export const DROP_BATCH_BUDGET_MS = 50;
+/** Alternative paths a regex may have (see checkRegexShape), without / with an open-ended repeat. */
+const REGEX_PATHS_MAX = 256;
+const REGEX_PATHS_WITH_REPEAT_MAX = 4;
+/** A {n,m} wider than this counts as an open-ended repeat. */
+const REGEX_SMALL_RANGE = 8;
 
 export const DROP_FIELDS = ["message", "stack", "any", "realm", "branch", "build", "fp"] as const;
 export type DropField = (typeof DROP_FIELDS)[number];
@@ -123,14 +139,155 @@ function tokenize(src: string): Token[] {
 	return out;
 }
 
-/** A quantifier right after a group that itself holds one: (a+)+, (\w*)*, (x|y+){2,}. */
-const NESTED_QUANTIFIER = /\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)\s*[+*{?]/;
+/** What the shape check knows of a piece of a regex. */
+interface Shape {
+	/** Ways it can match the same text (alternatives, optional parts): a product along a sequence. */
+	paths: number;
+	/** Open-ended repeats in it. */
+	open: number;
+	/** It holds alternatives or a variable repeat (so repeating it backtracks). */
+	variable: boolean;
+}
+
+const SIMPLE: Shape = { paths: 1, open: 0, variable: false };
+
+/**
+ * Parses a /regex/ source of the plain subset and measures it; throws DropRuleError when it is outside the subset or
+ * could backtrack badly (see the header). The source is at most DROP_REGEX_MAX characters.
+ */
+export function checkRegexShape(src: string): void {
+	let i = 0;
+	const fail = (why: string): never => {
+		throw new DropRuleError(`a /regex/ ${why}`);
+	};
+	const peek = () => src[i];
+	const disjunction = (): Shape => {
+		const branches = [alternative()];
+		while (peek() === "|") {
+			i++;
+			branches.push(alternative());
+		}
+		if (branches.length === 1) return branches[0] as Shape;
+		return { paths: branches.reduce((n, b) => n + b.paths, 0), open: Math.max(...branches.map((b) => b.open)), variable: true };
+	};
+	const alternative = (): Shape => {
+		let out: Shape = { ...SIMPLE };
+		while (i < src.length && peek() !== "|" && peek() !== ")") {
+			const t = term();
+			out = { paths: out.paths * t.paths, open: out.open + t.open, variable: out.variable || t.variable };
+		}
+		return out;
+	};
+	const term = (): Shape => {
+		const c = peek() as string;
+		if (c === "^" || c === "$") {
+			i++;
+			return SIMPLE;
+		}
+		const atomStart = i;
+		const a = atom();
+		const q = quantifier();
+		if (!q) return a;
+		const [min, max] = q;
+		if (min === max) return { paths: a.paths ** min, open: a.open * min, variable: a.variable };
+		if (max === 1) return { paths: a.paths + 1, open: a.open, variable: true };
+		// a variable repeat (min < max, max > 1): of something plain only
+		if (a.variable || a.open > 0) fail(`may not repeat a group that itself repeats or has alternatives (at character ${atomStart + 1}): slow on long messages`);
+		if (max === Infinity || max - min > REGEX_SMALL_RANGE) return { paths: 1, open: 1, variable: true };
+		return { paths: max - min + 1, open: 0, variable: true };
+	};
+	const quantifier = (): [number, number] | null => {
+		const c = peek();
+		let q: [number, number] | null = null;
+		if (c === "*") q = [0, Infinity];
+		else if (c === "+") q = [1, Infinity];
+		else if (c === "?") q = [0, 1];
+		if (q) i++;
+		else if (c === "{") {
+			const m = /^\{(\d{1,4})(,(\d{0,4}))?\}/.exec(src.slice(i));
+			if (!m) fail(`has a { that is not a {n}, {n,} or {n,m} repeat (escape it as \\{)`);
+			const min = Number((m as RegExpExecArray)[1]);
+			const max = (m as RegExpExecArray)[2] === undefined ? min : (m as RegExpExecArray)[3] === "" ? Infinity : Number((m as RegExpExecArray)[3]);
+			if (min > 1000 || (max !== Infinity && (max > 1000 || max < min))) fail("has a {n,m} repeat out of order or over 1000");
+			i += (m as RegExpExecArray)[0].length;
+			q = [min, max];
+		}
+		if (q && peek() === "?") i++; // lazy: the same paths
+		if (q && (peek() === "*" || peek() === "+" || peek() === "?" || peek() === "{")) fail(`has a repeat of a repeat at character ${i + 1}`);
+		return q;
+	};
+	const atom = (): Shape => {
+		const c = peek() as string;
+		if (c === "(") {
+			const start = i;
+			i++;
+			if (peek() === "?") {
+				if (src[i + 1] !== ":") fail("may not use lookarounds or named groups ((?=, (?!, (?<): only ( ) and (?: )");
+				i += 2;
+			}
+			const inner = disjunction();
+			if (peek() !== ")") fail(`has an unclosed ( at character ${start + 1}`);
+			i++;
+			return inner;
+		}
+		if (c === ")") fail(`has an unmatched ) at character ${i + 1}`);
+		if (c === "[") {
+			charClass();
+			return SIMPLE;
+		}
+		if (c === "\\") {
+			escape(false);
+			return SIMPLE;
+		}
+		if (c === "*" || c === "+" || c === "?" || c === "{") fail(`has a repeat with nothing before it at character ${i + 1}`);
+		if (c === "]" || c === "}") fail(`has an unescaped ${c} at character ${i + 1}`);
+		i++;
+		return SIMPLE;
+	};
+	const escape = (inClass: boolean) => {
+		i++;
+		const e = peek();
+		if (e === undefined) fail("ends with a lone \\");
+		const ch = e as string;
+		if (/[1-9]/.test(ch)) fail("may not use backreferences (\\1)");
+		if (ch === "k") fail("may not use named backreferences (\\k)");
+		if (ch === "x") {
+			if (!/^x[0-9a-fA-F]{2}/.test(src.slice(i))) fail("has a bad \\x escape");
+			i += 3;
+			return;
+		}
+		if (ch === "u") {
+			if (!/^u[0-9a-fA-F]{4}/.test(src.slice(i))) fail("has a bad \\u escape");
+			i += 5;
+			return;
+		}
+		if (ch === "0" && /[0-9]/.test(src[i + 1] ?? "")) fail("may not use octal escapes");
+		if (/[A-Za-z]/.test(ch) && !(inClass ? "dDwWsStnrfvb" : "dDwWsStnrfvbB").includes(ch)) fail(`has an unknown escape \\${ch}`);
+		i++;
+	};
+	const charClass = () => {
+		const start = i;
+		i++;
+		if (peek() === "^") i++;
+		if (peek() === "]") i++; // a leading ] is a literal
+		while (i < src.length && peek() !== "]") {
+			if (peek() === "\\") escape(true);
+			else i++;
+		}
+		if (peek() !== "]") fail(`has an unclosed [ at character ${start + 1}`);
+		i++;
+	};
+	const shape = disjunction();
+	if (i < src.length) fail(`has an unmatched ) at character ${i + 1}`);
+	if (shape.open > 1) fail("may repeat open-endedly (*, +, {n,}) only once: two such repeats are slow on long messages (split it into two conditions joined with and)");
+	if (shape.paths > (shape.open ? REGEX_PATHS_WITH_REPEAT_MAX : REGEX_PATHS_MAX)) fail(`has too many alternatives (${shape.paths > 1e6 ? "over a million" : shape.paths} ways to match; at most ${shape.open ? `${REGEX_PATHS_WITH_REPEAT_MAX} with a * or +` : REGEX_PATHS_MAX})`);
+}
 
 function compileRegex(source: string, flags: string): RegExp {
 	if (source.length === 0) throw new DropRuleError("an empty /regex/");
 	if (source.length > DROP_REGEX_MAX) throw new DropRuleError(`a /regex/ is at most ${DROP_REGEX_MAX} characters`);
 	if (!/^i?$/.test(flags)) throw new DropRuleError(`regex flags: only i (got "${flags}")`);
-	if (NESTED_QUANTIFIER.test(source)) throw new DropRuleError("a /regex/ may not repeat a group that repeats inside ((a+)+ and the like: slow on long messages)");
+	checkRegexShape(source);
 	try {
 		return new RegExp(source, flags);
 	} catch (error) {
@@ -259,7 +416,7 @@ function evaluate(n: Node, s: DropSubject): boolean {
 			return vs.some((raw) => {
 				if (n.re) {
 					n.re.lastIndex = 0;
-					return n.re.test(raw);
+					return n.re.test(raw.length > REGEX_INPUT_MAX ? raw.slice(0, REGEX_INPUT_MAX) : raw);
 				}
 				const v = raw.toLowerCase();
 				const t = n.text as string;
@@ -271,8 +428,12 @@ function evaluate(n: Node, s: DropSubject): boolean {
 
 export const subjectOf = (item: ErrorItem): DropSubject => ({ message: item.template, stack: item.stack, realm: item.realm, branch: item.branch, build: item.build, fp: item.fp });
 
-/** Checks a saved list strictly (the settings PATCH); returns it normalised. */
-export function checkDropRules(raw: unknown): ErrorDropRule[] {
+/**
+ * Checks a saved list strictly (the settings PATCH); returns it normalised. `lenient` (loading what was saved before,
+ * e.g. under older, looser regex checks): a rule whose expression no longer passes is kept but switched off, and
+ * `disabled` gets its id and why; the shape of the list is still checked strictly.
+ */
+export function checkDropRules(raw: unknown, lenient?: { disabled: { id: string; why: string }[] }): ErrorDropRule[] {
 	if (!Array.isArray(raw)) throw new DropRuleError("errorDropRules is a list of { id, expr, note?, on }");
 	if (raw.length > DROP_RULES_MAX) throw new DropRuleError(`at most ${DROP_RULES_MAX} drop rules`);
 	const out: ErrorDropRule[] = [];
@@ -286,14 +447,17 @@ export function checkDropRules(raw: unknown): ErrorDropRule[] {
 		if (ids.has(id)) throw new DropRuleError(`${where}: the id ${id} is used twice`);
 		ids.add(id);
 		if (typeof rule.expr !== "string") throw new DropRuleError(`${where}: expr is a string`);
+		let off = false;
 		try {
 			compileDropExpr(rule.expr);
 		} catch (error) {
-			throw new DropRuleError(`${where}: ${(error as Error).message}`);
+			if (!lenient || !(error instanceof DropRuleError) || rule.expr.length > DROP_EXPR_MAX) throw new DropRuleError(`${where}: ${(error as Error).message}`);
+			lenient.disabled.push({ id, why: error.message });
+			off = true;
 		}
 		if (rule.note !== undefined && (typeof rule.note !== "string" || rule.note.length > DROP_NOTE_MAX || /[\u0000-\u001f\u007f]/.test(rule.note))) throw new DropRuleError(`${where}: note is text up to ${DROP_NOTE_MAX} characters`);
 		if (typeof rule.on !== "boolean") throw new DropRuleError(`${where}: on is true or false`);
-		out.push({ id, expr: rule.expr.trim(), ...(rule.note ? { note: rule.note as string } : {}), on: rule.on });
+		out.push({ id, expr: rule.expr.trim(), ...(rule.note ? { note: rule.note as string } : {}), on: off ? false : rule.on });
 	});
 	return out;
 }
@@ -313,6 +477,8 @@ export class ErrorDropper {
 	private rules: { rule: ErrorDropRule; test: (s: DropSubject) => boolean }[] = [];
 	private readonly compiled = new Map<string, (s: DropSubject) => boolean>();
 	private readonly counts = new Map<string, DropRuleCount>();
+	/** Items kept without matching because their batch ran out of DROP_BATCH_BUDGET_MS (since the process started). */
+	overBudget = 0;
 	readonly since: number;
 
 	constructor(
@@ -342,19 +508,29 @@ export class ErrorDropper {
 		while (this.compiled.size > DROP_RULES_MAX * 2) this.compiled.delete(this.compiled.keys().next().value as string);
 	}
 
-	/** The rule that drops this subject, if any (only rules that are on). */
-	match(s: DropSubject): ErrorDropRule | undefined {
-		for (const r of this.rules) if (r.rule.on && r.test(s)) return r.rule;
+	/** The rule that drops this subject, if any (only rules that are on); `null` when `deadline` (performance.now()) passed first. */
+	match(s: DropSubject, deadline = Infinity): ErrorDropRule | undefined | null {
+		for (const r of this.rules) {
+			if (performance.now() > deadline) return null;
+			if (r.rule.on && r.test(s)) return r.rule;
+		}
 		return undefined;
 	}
 
-	filter(items: ErrorItem[]): { kept: ErrorItem[]; dropped: number } {
-		if (!this.rules.some((r) => r.rule.on)) return { kept: items, dropped: 0 };
+	filter(items: ErrorItem[], budgetMs = DROP_BATCH_BUDGET_MS): { kept: ErrorItem[]; dropped: number; overBudget: number } {
+		if (!this.rules.some((r) => r.rule.on)) return { kept: items, dropped: 0, overBudget: 0 };
 		const kept: ErrorItem[] = [];
 		let dropped = 0;
+		let overBudget = 0;
 		const now = this.clock();
+		const deadline = performance.now() + budgetMs;
 		for (const item of items) {
-			const rule = this.match(subjectOf(item));
+			const rule = overBudget ? null : this.match(subjectOf(item), deadline);
+			if (rule === null) {
+				overBudget++;
+				kept.push(item);
+				continue;
+			}
 			if (!rule) {
 				kept.push(item);
 				continue;
@@ -366,7 +542,8 @@ export class ErrorDropper {
 			c.lastAt = now;
 			this.counts.set(rule.id, c);
 		}
-		return { kept, dropped };
+		this.overBudget += overBudget;
+		return { kept, dropped, overBudget };
 	}
 
 	stats(): Record<string, DropRuleCount> {

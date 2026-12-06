@@ -54,26 +54,37 @@ export function wrapText(text: string, size: number, width: number | null): stri
 			out.push(para);
 			continue;
 		}
+		// widths add up as the line grows (measuring it again for every word or character is quadratic)
 		let line = "";
+		let lineW = 0;
 		for (const word of para.split(/(\s+)/)) {
 			if (!word) continue;
-			const next = line + word;
-			if (measureText(next, size) <= width || !line.trim()) {
-				if (measureText(next, size) > width && !line) {
-					// a word longer than the line: break it
-					let part = "";
-					for (const ch of word) {
-						if (part && measureText(part + ch, size) > width) {
-							out.push(part);
-							part = "";
-						}
-						part += ch;
+			const wordW = measureText(word, size);
+			const fits = lineW + wordW <= width;
+			if (!fits && !line) {
+				// a word longer than the line: break it
+				let part = "";
+				let partW = 0;
+				for (const ch of word) {
+					const w = measureText(ch, size);
+					if (part && partW + w > width) {
+						out.push(part);
+						part = "";
+						partW = 0;
 					}
-					line = part;
-				} else line = next;
+					part += ch;
+					partW += w;
+				}
+				line = part;
+				lineW = partW;
+			} else if (fits || !line.trim()) {
+				line += word;
+				lineW += wordW;
 			} else {
 				out.push(line.trimEnd());
-				line = /^\s+$/.test(word) ? "" : word;
+				const blank = /^\s+$/.test(word);
+				line = blank ? "" : word;
+				lineW = blank ? 0 : wordW;
 			}
 		}
 		out.push(line.trimEnd());
@@ -192,9 +203,9 @@ export class Canvas implements Rgba {
 			}
 			const [x0, y0, x1, y1] = this.bounds(pen, y, gw, size, clip);
 			for (let py = y0; py < y1; py++) {
-				const gy = Math.min(FONT_HEIGHT - 1, Math.floor((py + 0.5 - y) / scale));
+				const gy = Math.max(0, Math.min(FONT_HEIGHT - 1, Math.floor((py + 0.5 - y) / scale)));
 				for (let px = x0; px < x1; px++) {
-					const gx = Math.min(g.adv - 1, Math.floor((px + 0.5 - pen) / scale));
+					const gx = Math.max(0, Math.min(g.adv - 1, Math.floor((px + 0.5 - pen) / scale)));
 					const n = gy * g.adv + gx;
 					const byte = blob[g.off + (n >> 1)] as number;
 					const v = n & 1 ? byte & 15 : byte >> 4;

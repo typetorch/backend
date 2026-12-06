@@ -60,6 +60,10 @@ describe("png and canvas", () => {
 		expect(measureText("WWW", 20)).toBeGreaterThan(measureText("iii", 20));
 		expect(wrapText("one two three four", 20, 80).length).toBeGreaterThan(1);
 		expect(wrapText("a\nb", 20, null)).toEqual(["a", "b"]);
+		// a long word without spaces (a forged recording) is broken in linear time
+		const started = performance.now();
+		expect(wrapText("W".repeat(60_000), 1, 20_000).join("")).toBe("W".repeat(60_000));
+		expect(performance.now() - started).toBeLessThan(1000);
 	});
 });
 

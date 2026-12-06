@@ -21,6 +21,7 @@ const ALL: Permission[] = [
 	"ingest:write",
 	"identity:resolve",
 	"players:read",
+	"players:ban",
 	"explorer:read",
 	"analytics:sql",
 	"sensitive:read",

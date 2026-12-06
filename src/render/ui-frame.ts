@@ -58,8 +58,12 @@ export function layoutText(n: UiNodeAt): TextLayout | null {
 	return out;
 }
 
+/** The most characters of a node laid out and drawn. */
+const TEXT_MAX = 2000;
+
 function layoutTextNow(n: UiNodeAt): TextLayout | null {
-	const text = plainText(n.fields);
+	// a forged recording's text can be 64 KB
+	const text = plainText(n.fields).slice(0, TEXT_MAX);
 	if (!text.trim()) return null;
 	const s = n.fields.textStyle;
 	const [x, y, w, h] = n.box;

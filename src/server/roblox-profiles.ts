@@ -145,6 +145,12 @@ export class RobloxProfiles {
 		while (this.names.size > this.maxEntries) this.names.delete(this.names.keys().next().value as string);
 	}
 
+	/** Forgets a UserId (an erasure): its cached profile and any username that pointed to it. */
+	forget(userId: number): void {
+		this.cache.delete(userId);
+		for (const [name, entry] of this.names) if (entry.userId === userId) this.names.delete(name);
+	}
+
 	/** A UserId's profile from memory only (no lookup, no rate limit used), and whether it is still fresh; undefined when not cached. */
 	peek(userId: number): { profile: RobloxProfile; fresh: boolean } | undefined {
 		const hit = this.cache.get(userId);

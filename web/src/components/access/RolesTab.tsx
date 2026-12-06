@@ -36,6 +36,7 @@ const GROUPS: { title: string; permissions: Partial<Record<Permission, string>> 
 			"queries:write": "Edit saved queries",
 			"maps:manage": "Manage maps",
 			"fleet:debug": "Debug live game servers",
+			"players:ban": "Ban and unban players",
 		},
 	},
 	{
