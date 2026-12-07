@@ -482,9 +482,9 @@ export class RuntimeSettings {
 		return this.allowRules;
 	}
 
-	/** The old Viewers list still in the file (plans/38 moves it into users once; app.ts migrateLegacyAccess). */
-	legacyViewers(): number[] {
-		return [...this.legacyViewerIds];
+	/** The old Viewers list still in the file (plans/38 moves it into users once; app.ts migrateLegacyAccess); undefined when it has none. */
+	legacyViewers(): number[] | undefined {
+		return this.legacyViewersInFile ? [...this.legacyViewerIds] : undefined;
 	}
 
 	/** Takes the old Viewers list out of the file, after the migration (the audit list and the other values stay). */
