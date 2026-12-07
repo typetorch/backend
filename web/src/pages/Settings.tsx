@@ -80,7 +80,7 @@ export function tabOf(params: URLSearchParams): string | null {
 	const tab = params.get("tab");
 	if (tab === "general") return "server";
 	if (tab === "audit") return "activity";
-	if (tab !== "access") return tab;
+	if (tab !== "access" && (tab !== null || !params.has("access"))) return tab;
 	const sub = params.get("access");
 	return sub === "devices" ? "signin" : sub === "users" || sub === "roles" ? sub : "keys";
 }
@@ -138,7 +138,7 @@ function FindSetting({ visible, settings, onPick }: { visible: readonly Tab[]; s
 			{query.trim() ? (
 				<div className="absolute inset-x-0 top-full z-30 mt-1 rounded-lg border bg-popover p-1 text-sm text-popover-foreground shadow-md">
 					{hits.map((h) => (
-						<button key={`${h.tab}-${h.title}`} type="button" className="flex w-full cursor-pointer justify-between gap-3 rounded-md px-2 py-1.5 text-left hover:bg-muted focus-visible:bg-muted" onClick={() => pick(h)}>
+						<button key={`${h.tab}-${h.title}`} type="button" className="flex w-full cursor-pointer justify-between gap-3 rounded-md px-2 py-1.5 text-left hover:bg-muted focus-visible:bg-muted" onMouseDown={(e) => e.preventDefault()} onClick={() => pick(h)}>
 							{h.title}
 							<span className="text-xs leading-5 text-muted-foreground">{TAB_TITLE[h.tab]}</span>
 						</button>

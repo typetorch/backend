@@ -296,7 +296,8 @@ describe("settings helpers", () => {
 		expect(sameAsSaved(of("jobPerMinute"), "91")).toBe(false);
 		expect(sameAsSaved(of("ipPerMinute"), null)).toBe(false);
 		expect(sameAsSaved(of("jobPerMinute"), null)).toBe(true);
-		expect(sameAsSaved(of("adminAllowIps"), "203.0.113.7\n")).toBe(true);
+		expect(sameAsSaved(of("adminAllowIps"), "203.0.113.7")).toBe(true);
+		expect(sameAsSaved(of("adminAllowIps"), "203.0.113.7\n")).toBe(false);
 		expect(sameAsSaved(of("alertWebhookLevels"), ["critical"])).toBe(true);
 		expect(sameAsSaved(of("alertWebhookUrl"), "")).toBe(false);
 	});

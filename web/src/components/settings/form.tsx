@@ -135,12 +135,12 @@ export function splitList(text: string): string[] {
 		.filter(Boolean);
 }
 
-/** Whether a drafted value is what is saved already (changed, then changed back). */
+/** Whether a drafted value is what is saved already (changed, then changed back). A list counts as typed: its new last line is a change. */
 export function sameAsSaved(setting: RuntimeSetting, value: unknown): boolean {
 	if (value === null) return setting.source !== "dashboard";
 	if (setting.kind === "secret") return value === "" && !setting.set;
 	if (setting.kind === "number") return String(value).trim() === String(setting.value);
-	if (setting.kind === "ips" || setting.kind === "names") return splitList(String(value)).join("\n") === ((setting.value as string[]) ?? []).join("\n");
+	if (setting.kind === "ips" || setting.kind === "names") return String(value) === ((setting.value as string[]) ?? []).join("\n");
 	if (setting.kind === "alertRules" && setting.rules) {
 		const next = alertRulesChange(setting.rules, value as AlertRulesDraft);
 		return "value" in next && JSON.stringify(next) === JSON.stringify(alertRulesChange(setting.rules, setting.value as AlertRulesDraft));
