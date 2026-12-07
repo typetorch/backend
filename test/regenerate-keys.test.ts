@@ -89,6 +89,7 @@ describe("regenerate a key", () => {
 		const next = await asJson(await regenerate(other.id, { keepOldHours: 1 }));
 		h.setNow(T0 + HOUR);
 		expect([await works(other.key), await works(next.key)]).toEqual([false, true]);
+		expect(await listed(other.id, false)).toBeUndefined();
 		h.setNow(T0);
 	});
 
@@ -230,6 +231,7 @@ describe("keys saved from the environment, over restarts", () => {
 		expect((await s.keys(made.key)).find((k) => k.id === made.id)?.origin).toBeUndefined();
 		// The last lasting way in can't be revoked by the value that is about to stop.
 		expect((await s.call(`/v1/admin/keys/${made.id}`, init("DELETE", ADMIN))).status).toBe(409);
+		expect((await s.call(`/v1/admin/keys/${made.id}`, init("PATCH", ADMIN, { roles: ["viewer"] }))).status).toBe(409);
 		await s.stop();
 
 		// Restart inside the two hours, the variable unchanged: still the same key, same end.
@@ -331,11 +333,19 @@ describe("the limits", () => {
 		await db.close();
 	});
 
+	test("a key revoked while it is regenerated stays revoked", async () => {
+		const { db, keys, live } = await full(1, false);
+		const [done] = await Promise.all([keys.regenerate(live.info.id, { keepOldHours: 5 }, "test", () => undefined), keys.revoke(live.info.id)]).catch(() => []);
+		expect(keys.resolve(live.key)).toBeUndefined();
+		expect(keys.list(false).map((k) => k.id)).toEqual(done ? [done.info.id] : []);
+		await db.close();
+	});
+
 	test("a failed transaction changes nothing", async () => {
 		const { db, keys, live } = await full(1, false);
 		// Another process revoked it since this one read the table.
 		await db.run("UPDATE api_keys SET revoked_at = 5 WHERE id = ?", [live.info.id]);
-		await expect(regenerate(keys, live.info.id)).rejects.toThrow("just revoked or regenerated");
+		await expect(regenerate(keys, live.info.id)).rejects.toThrow("just changed, revoked or regenerated");
 		expect(await db.all("SELECT id, replaced_by FROM api_keys")).toEqual([{ id: live.info.id, replaced_by: null }]);
 		expect(keys.list(true)).toHaveLength(1);
 		await db.close();

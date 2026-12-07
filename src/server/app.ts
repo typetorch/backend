@@ -802,7 +802,8 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	async function migrateLegacyAccess(): Promise<void> {
 		const by = "migration (plans/38)";
 		if ((await metaGet(sqlite, "migrated:viewers")) === undefined) {
-			const legacy = [...new Set([...config.legacyWebViewers, ...runtime.legacyViewers()])];
+			// A list saved on the Settings page replaced the environment's, so a viewer removed there stays removed.
+			const legacy = [...new Set(runtime.legacyViewers() ?? config.legacyWebViewers)];
 			let added = 0;
 			for (const id of legacy) if (await users.grant(id, "viewer", "migrated", by)) added++;
 			await metaSet(sqlite, "migrated:viewers", JSON.stringify({ at: new Date(clock()).toISOString(), count: legacy.length }));
@@ -1120,8 +1121,11 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		const before = auditNotes.get(req);
 		auditNotes.set(req, { ...before, ...note, ...(before?.details || note.details ? { details: { ...before?.details, ...note.details } } : {}) });
 	}
+	/** The role an audit entry shows for a sign-in: admin for every permission, else web (a session's own role is only its cap). */
+	const auditRole = (user: SessionUser, cap: AccessRole): AccessRole => (legacyRole(auth.userGrants(user, cap)?.permissions ?? new Set<Permission>()) === "admin" ? "admin" : "web");
 	/** A note for a session that just started: who, with which role, by which sign-in. */
-	function noteSignIn(req: Request, user: SessionUser, role: AccessRole, method: string, extra: Record<string, unknown> = {}): void {
+	function noteSignIn(req: Request, user: SessionUser, cap: AccessRole, method: string, extra: Record<string, unknown> = {}): void {
+		const role = auditRole(user, cap);
 		noteAudit(req, { actor: actorOfUser(user), role, via: "cookie", action: "sign-in", outcome: "ok", details: { method, role, ...extra } });
 	}
 	/** Records an entry now (no request behind it, or one the handler can't wait for). */
@@ -2323,8 +2327,11 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		}
 		// A caller with data:manage erases; a signed-in caller or a named key without it is refused; anything else is the
 		// webhook (its own secret, below).
-		const principal = adminIpOk(ip) ? auth.principal(req) : undefined;
-		if (principal && principal.role !== "game") noteAudit(req, { principal });
+		// A wrong Bearer counts toward the sign-in lockout, as on /healthz.
+		const given = bearer(req) !== undefined;
+		const principal = adminIpOk(ip) && !(given && authFailures.blocked(ip)) ? auth.principal(req) : undefined;
+		if (!principal && given && adminIpOk(ip)) failedAuth(ip, "erasure", "bearer");
+		if (principal && "user" in principal) noteAudit(req, { principal });
 		const namedKey = principal?.via === "bearer" && principal.key !== undefined && !principal.key.builtIn;
 		if (principal && !can(principal, "data:manage") && (principal.role === "admin" || principal.role === "web" || namedKey)) return refusal(principal, "data:manage");
 		if (principal && can(principal, "data:manage")) {
@@ -2510,9 +2517,11 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	 */
 	function authCheck(req: Request, ip: string): Response {
 		// A key that only writes game data (the fleet key): it may check itself from any address, like its routes.
-		const gameOnly = auth.principal(req)?.role === "game";
-		// Behind the allow list the admin side doesn't exist for other addresses; a game key may still check itself.
-		if (!adminIpOk(ip) && !gameOnly) return notFound();
+		// Behind the allow list the rest of the admin side doesn't exist for other addresses.
+		if (!adminIpOk(ip)) {
+			const key = auth.bearerKey(req);
+			if (!key || auth.keyPrincipal(key).role !== "game") return notFound();
+		}
 		const blocked = blockedResponse(ip);
 		if (blocked) return blocked;
 		if (!checkLimiter.take(ip)) return tooMany(checkLimiter.retryAfter(ip));
@@ -2593,7 +2602,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			const problem = cookieMutationProblem(req, proxyOpts);
 			if (problem) return json(403, { error: problem });
 			sessions.destroy(cookie);
-			noteAudit(req, { actor: actorOfUser(session.user), role: session.role, via: "cookie", action: "sign-out", outcome: "ok" });
+			noteAudit(req, { actor: actorOfUser(session.user), role: auditRole(session.user, session.role), via: "cookie", action: "sign-out", outcome: "ok" });
 		}
 		return json(200, { ok: true }, { "set-cookie": clearCookie(SESSION_COOKIE, { secure: secureCookie(req), sameSite: "Strict" }) });
 	}
@@ -2876,7 +2885,8 @@ button.primary{background:var(--primary);color:var(--primary-fg);border-color:va
 		// A development build (Expo Go) reads only: an exp:// address could be someone else's development server.
 		const role: AccessRole = isDevRedirect(m.pending.redirectUri) ? "web" : given;
 		m.pending.login = { user, role, method, form: randomBytes(24).toString("base64url") };
-		noteAudit(req, { actor: actorOfUser(user), role, via: "none", action: "mobile.sign-in", outcome: "ok", details: { method, role, device: m.pending.device } });
+		const shown = auditRole(user, role);
+		noteAudit(req, { actor: actorOfUser(user), role: shown, via: "none", action: "mobile.sign-in", outcome: "ok", details: { method, role: shown, device: m.pending.device } });
 		return redirect(`${MOBILE_PATH}/consent`, cookies);
 	}
 
@@ -2968,7 +2978,7 @@ ${goesTo}
 		const { login, redirectUri, state } = m.pending;
 		const cookies = [clearMobileCookie(req)];
 		if (form.get("decision") !== "allow") {
-			noteAudit(req, { actor: actorOfUser(login.user), role: login.role, via: "none", action: "mobile.sign-in", outcome: "refused", details: { method: login.method, reason: "cancelled on the consent page" } });
+			noteAudit(req, { actor: actorOfUser(login.user), role: auditRole(login.user, login.role), via: "none", action: "mobile.sign-in", outcome: "refused", details: { method: login.method, reason: "cancelled on the consent page" } });
 			return seeOther(appRedirect(redirectUri, { error: "access_denied", state }), cookies);
 		}
 		// Time passed since the login: the role must still hold.
@@ -3014,7 +3024,8 @@ ${goesTo}
 		// The phone's push registration follows its token (one registration per token; the old token is gone).
 		if (replacing) await mobilePush.move(replacing.id, record.id).catch((e) => log(`mobile push: could not move a registration (${(e as Error).message.slice(0, 120)})`));
 		const view = viewOf(record);
-		noteAudit(req, { actor: actorOfUser(record.user), role: record.role, via: "bearer", action, outcome: "ok", details: { mobile: record.id, device: record.device, role: record.role, ...details } });
+		const held = auditRole(record.user, record.role);
+		noteAudit(req, { actor: actorOfUser(record.user), role: held, via: "bearer", action, outcome: "ok", details: { mobile: record.id, device: record.device, role: held, ...details } });
 		log(`mobile app token ${record.id} ${replacing ? `refreshed (was ${replacing.id})` : "made"} for ${actorOfUser(record.user).label}, role ${record.role}`);
 		// `role` (deprecated) as auth/check says it: "web" for a user whose roles only read.
 		// "web" for a key too, unless it holds every permission.
@@ -3766,7 +3777,12 @@ ${goesTo}
 			if (method === "PATCH") {
 				const body = await accessBody(req, "{ roles }");
 				if (body instanceof Response) return body;
-				const { before, after } = await keys.update(id, body, (names) => grantable(admin, permsOf(names)));
+				const { before, after } = await keys.update(id, body, (names) => {
+					const next = permsOf(names);
+					grantable(admin, next);
+					// A caller on a regenerated key's old value, which stops soon, isn't a way in.
+					if (current?.permissions.includes("access:manage") && !next.has("access:manage") && !adminKeepsAWayIn({ key: id })) throw new RoleError(NO_WAY_IN, 409);
+				});
 				const ended = await endLostAccess();
 				noteAudit(req, { action, details: { id, name: after.name, before: before.roles, after: after.roles, ...(ended ? { sessionsEnded: ended } : {}) } });
 				log(`api key ${id} roles ${before.roles.join(",")} -> ${after.roles.join(",")} by ${actorOf(admin).who}`);
@@ -3902,6 +3918,7 @@ ${goesTo}
 					const next = permsOf(roleNames(b.roles));
 					grantable(admin, next);
 					if (ownUserId(admin) === userId && current && permsOf(current.roles).has("access:manage") && !next.has("access:manage")) throw new RoleError("you can't take your own access:manage away: ask another admin", 403);
+					if (current && permsOf(current.roles).has("access:manage") && !next.has("access:manage") && !adminKeepsAWayIn({ user: userId })) throw new RoleError(NO_WAY_IN, 409);
 				}
 				const { before, after } = await users.update(userId, body);
 				const ended = await endLostAccess();
@@ -4226,7 +4243,8 @@ ${goesTo}
 			return json(401, { error: "not signed in: this needs an API key or a session" });
 		}
 		// Who called, for the audit entry `handle` writes after the route (a write by this caller is recorded).
-		if (principal.role !== "game") noteAudit(req, { principal });
+		// A key without a user (fleet, lookup) has no name to record here.
+		if ("user" in principal) noteAudit(req, { principal });
 		if (principal.via === "cookie") {
 			const problem = cookieMutationProblem(req, proxyOpts);
 			if (problem) return json(403, { error: problem });

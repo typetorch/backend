@@ -154,7 +154,7 @@ describe("the web role", () => {
 });
 
 describe("the removed Viewers list", () => {
-	test("its UserIds (env and the Settings page's file) become users with the viewer role once; a removal sticks across restarts", async () => {
+	test("its UserIds (the Settings page's file, which replaced the env list) become users with the viewer role once; a removal sticks across restarts", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "tt-viewers-"));
 		const logs: string[] = [];
 		const env = { TYPETORCH_API_KEY: API, TYPETORCH_ADMIN_TOKEN: ADMIN, TYPETORCH_DATA_DIR: dir, PORT: "0", TYPETORCH_MEMORY_LIMIT: "256MB", TYPETORCH_EXPLORER: "off", TYPETORCH_CENTRAL_LOGIN: "off", TYPETORCH_WEB_VIEWERS: "11,12" };
@@ -169,7 +169,6 @@ describe("the removed Viewers list", () => {
 			const first = await start();
 			const users = async (call: (p: string, i?: RequestInit) => Promise<Response>) => ((await asJson(await call("/v1/admin/users", { headers: bearer(ADMIN) }))).users as { userId: number; roles: string[]; source: string }[]).map((u) => [u.userId, u.roles, u.source]).sort();
 			expect(await users(first.call)).toEqual([
-				[11, ["viewer"], "migrated"],
 				[12, ["viewer"], "migrated"],
 				[13, ["viewer"], "migrated"],
 			]);
@@ -177,12 +176,12 @@ describe("the removed Viewers list", () => {
 			expect(first.app.settings.get("ipPerMinute")).toBe(7000);
 			const file = await Bun.file(join(dir, "runtime-settings.json")).text();
 			expect(file).not.toContain("webViewers");
-			expect(logs.some((l) => l.includes("the old Viewers list became users with the viewer role (3 of 3)"))).toBe(true);
+			expect(logs.some((l) => l.includes("the old Viewers list became users with the viewer role (2 of 2)"))).toBe(true);
 			expect((await first.call(`/v1/admin/users/12`, { method: "DELETE", headers: bearer(ADMIN) })).status).toBe(200);
 			await first.app.stop();
 			// Started again with the variable still set: no re-add, a warning to remove it.
 			const second = await start();
-			expect((await users(second.call)).map((u) => u[0])).toEqual([11, 13]);
+			expect((await users(second.call)).map((u) => u[0])).toEqual([13]);
 			expect(logs.some((l) => l.includes("TYPETORCH_WEB_VIEWERS is set but no longer read"))).toBe(true);
 			await second.app.stop();
 		} finally {
