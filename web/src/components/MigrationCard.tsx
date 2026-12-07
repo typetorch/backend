@@ -8,7 +8,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRightLeft, Ban, CircleAlert, Pause, Play } from "lucide-react";
 import { useState, type FormEvent } from "react";
-import { EmptyState, ErrorState, LoadingBlock, Section, ShareBar } from "@/components/common";
+import { EmptyState, ErrorState, LoadingBlock, ShareBar } from "@/components/common";
+import { Fold } from "@/components/settings/parts";
 import { DataTable, type DataColumn } from "@/components/data-table";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -342,8 +343,9 @@ export function MigrationCard() {
 	const q = useMigrateStatus({ poll: true });
 	if (q.isError && migrateHidden(q.error)) return null;
 	return (
-		<Section title="Migration" description="Moving analytics history from another server or Basin to this one, or from this one to Basin, day by day, with a row count check per day.">
+		<Fold title="Move from another server" open={q.data ? q.data.state !== "idle" && q.data.state !== "done" : false}>
+			<p className="mb-3 text-sm text-muted-foreground">Moving analytics history from another server or Basin to this one, or from this one to Basin, day by day, with a row count check per day.</p>
 			{q.data ? <MigrationBody s={q.data} /> : q.isError ? <ErrorState error={q.error} /> : <LoadingBlock rows={2} />}
-		</Section>
+		</Fold>
 	);
 }

@@ -118,7 +118,7 @@ function mount(rules: () => Promise<AlertRulesStatus> = () => Promise.resolve(st
 	const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 	return render(
 		<QueryClientProvider client={client}>
-			<MemoryRouter initialEntries={["/settings"]}>
+			<MemoryRouter initialEntries={["/settings?tab=alerts"]}>
 				<Settings />
 			</MemoryRouter>
 		</QueryClientProvider>,
@@ -131,7 +131,7 @@ const findRule = (id: string) =>
 		if (!el) throw new Error(`no rule ${id} yet`);
 		return el;
 	});
-const saveButton = () => screen.getByRole("button", { name: /^save$/i }) as HTMLButtonElement;
+const saveButton = () => screen.getByRole("button", { name: "Save changes" }) as HTMLButtonElement;
 
 describe("alertRulesChange", () => {
 	it("turns typed text into the value, or names the first problem", () => {
@@ -150,28 +150,23 @@ describe("alertRulesChange", () => {
 });
 
 describe("Settings page: backend alerts", () => {
-	it("lists the rules by group with their state, env names and thresholds", async () => {
+	it("lists the rules with their main threshold; a badge only for one that needs a look", async () => {
 		mount();
-		expect(await screen.findByText("Backend alerts")).toBeTruthy();
 		const ccu = await findRule("ccuDrop");
-		expect(within(ccu).getByText("Firing")).toBeTruthy();
-		expect(within(ccu).getByText("TYPETORCH_ALERT_CCU_DROP")).toBeTruthy();
+		expect(await within(ccu).findByText("Firing")).toBeTruthy();
+		expect(within(ccu).getByTitle("TYPETORCH_ALERT_CCU_DROP")).toBeTruthy();
 		expect(within(ccu).getByText(/Last run: down 62%; last raised/)).toBeTruthy();
 		expect((within(ccu).getByLabelText("Players online drop: Drop") as HTMLInputElement).value).toBe("50");
-		const ingest = rule("ingestStopped");
-		expect(within(ingest).getByText("Unavailable")).toBeTruthy();
-		expect(within(ingest).getByText("needs analytics")).toBeTruthy();
-		expect(within(rule("diskLow")).getByText("OK")).toBeTruthy();
-		for (const title of ["Players online", "Analytics ingest", "Disk"]) expect(screen.getByText(title)).toBeTruthy();
+		expect(within(rule("ingestStopped")).getByText("Unavailable").title).toBe("analytics aren't running");
+		expect(within(rule("diskLow")).queryByText(/Firing|Unavailable|OK/)).toBeNull();
 		expect(await screen.findByText(/2 alerts raised, 1 over the hourly cap since the start/)).toBeTruthy();
-		expect(saveButton().disabled).toBe(true);
+		expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
 	});
 
 	it("turns a rule off, changes a level and a threshold, and saves the whole value", async () => {
 		const save = vi.spyOn(api, "saveSettings").mockResolvedValue({ ...view, changed: ["backendAlerts"] });
 		mount();
 		const ccu = await findRule("ccuDrop");
-		fireEvent.click(within(ccu).getByRole("radio", { name: "Off" }));
 		fireEvent.click(within(rule("ingestStopped")).getByRole("radio", { name: "critical" }));
 		const percent = within(ccu).getByLabelText("Players online drop: Drop") as HTMLInputElement;
 		fireEvent.change(percent, { target: { value: "5" } });
@@ -180,6 +175,7 @@ describe("Settings page: backend alerts", () => {
 		expect(saveButton().disabled).toBe(true);
 		fireEvent.change(percent, { target: { value: "35" } });
 		expect(saveButton().disabled).toBe(false);
+		fireEvent.click(within(ccu).getByRole("switch"));
 		fireEvent.click(saveButton());
 		await waitFor(() =>
 			expect(save).toHaveBeenCalledWith({
@@ -196,7 +192,7 @@ describe("Settings page: backend alerts", () => {
 		mount();
 		await findRule("ccuDrop");
 		fireEvent.click(within(rule("ingestStopped")).getByRole("radio", { name: "critical" }));
-		fireEvent.click(within(screen.getByLabelText("Backend alerts on or off")).getByRole("radio", { name: "Off" }));
+		fireEvent.click(screen.getByRole("switch", { name: "All alert rules" }));
 		fireEvent.change(screen.getByLabelText("Repeat after"), { target: { value: "30" } });
 		fireEvent.click(saveButton());
 		await waitFor(() =>

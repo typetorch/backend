@@ -3168,6 +3168,8 @@ export interface AccessKey {
 	origin?: "env:admin" | "env:fleet" | "env:fleet-previous" | "env:lookup";
 	/** What the key is, in plain words (env keys). */
 	about?: string;
+	/** The old value of a regenerated key: the new key's id. It stops at `expiresAt`. */
+	replacedBy?: string;
 }
 
 /** POST /v1/admin/keys: the key itself, shown once. */
@@ -3179,6 +3181,13 @@ export interface CreatedKey {
 	permissions: Permission[];
 	createdAt: string;
 	expiresAt: string | null;
+}
+
+/** POST /v1/admin/keys/<id>/regenerate: the new key, shown once, and the one it replaces. */
+export interface RegeneratedKey extends CreatedKey {
+	/** `env`: the environment variable that still holds the old value. */
+	replaced: { id: string; name: string; stopsAt: string; origin?: string; env?: string };
+	note?: string;
 }
 
 export interface AccessRole {
@@ -3212,6 +3221,10 @@ export type AccessUserSource = "explorer" | "cli" | "migrated";
 
 export interface AccessUser {
 	userId: number;
+	/** From Roblox; null when not known, missing on an older backend. */
+	name?: string | null;
+	displayName?: string | null;
+	avatar?: string | null;
 	roles: string[];
 	permissions: Permission[];
 	source: AccessUserSource;

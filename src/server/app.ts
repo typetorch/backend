@@ -810,7 +810,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			runtime.dropLegacyViewers();
 			if (legacy.length) log(`access: the old Viewers list became users with the viewer role (${added} of ${legacy.length}); the Viewers setting and TYPETORCH_WEB_VIEWERS are gone`);
 		} else if (config.legacyWebViewers.length) {
-			log("warning: TYPETORCH_WEB_VIEWERS is set but no longer read (its UserIds became users with the viewer role once): remove it, and manage users in the explorer (Settings, Access) or with typetorch users");
+			log("warning: TYPETORCH_WEB_VIEWERS is set but no longer read (its UserIds became users with the viewer role once): remove it, and manage users in the explorer (Settings, Users) or with typetorch users");
 		}
 		if ((await metaGet(sqlite, "migrated:owners")) === undefined) {
 			const owners = access.cliOwners();
@@ -3870,14 +3870,31 @@ ${goesTo}
 		const method = req.method;
 		const view = (m: UserInfo) => ({ ...m, permissions: [...permsOf(m.roles)] });
 		if (path === "/v1/admin/users") {
-			if (method === "GET") return json(200, { users: users.list().map(view) });
+			if (method === "GET") {
+				const list = users.list();
+				// `names=1` (the explorer): usernames and avatars too. Without it the answer never waits for Roblox.
+				if (new URL(req.url).searchParams.get("names") !== "1") return json(200, { users: list.map(view) });
+				const profiles = await robloxProfiles.getMany(list.map((m) => m.userId), 1500);
+				return json(200, {
+					users: list.map((m) => {
+						const found = profiles.get(m.userId);
+						return { ...view(m), name: found?.name ?? null, displayName: found?.displayName ?? null, avatar: found?.avatar ?? null };
+					}),
+				});
+			}
 			if (method !== "POST") return json(405, { error: "GET or POST only" });
-			const body = await accessBody(req, "{ userId, roles, note? }");
+			const body = await accessBody(req, "{ userId or username, roles, note? }");
 			if (body instanceof Response) return body;
 			try {
 				const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
 				grantable(admin, permsOf(roleNames(b.roles)));
-				const made = await users.add(body, actorOf(admin).who);
+				let input: unknown = body;
+				if (b.userId === undefined && b.username !== undefined) {
+					const userId = typeof b.username === "string" ? await robloxProfiles.resolveUsername(b.username.trim()) : undefined;
+					if (userId === undefined) throw new RoleError("no Roblox user with that username was found: check the spelling, or use their UserId", 404);
+					input = { ...b, userId };
+				}
+				const made = await users.add(input, actorOf(admin).who);
 				mirrorLegacyOwners();
 				noteAudit(req, { action: "users.add", details: { userId: made.userId, roles: made.roles } });
 				log(`user ${made.userId} (${made.roles.join(",")}) added by ${actorOf(admin).who}`);
