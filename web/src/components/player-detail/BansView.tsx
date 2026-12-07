@@ -1,8 +1,8 @@
 /**
  * The player's Roblox bans (GET /v1/players/<pid>/bans: Open Cloud user restrictions, read by the backend): the current
  * experience-wide ban on top, then every ban and unban Roblox logged (the whole experience or one place; by a person or a
- * game server script such as the anti-cheat). Owners also see the private reason and who banned; viewers don't.
- * Admins ban and unban here (BanControls).
+ * game server script such as the anti-cheat). Sessions with sensitive:read also see the private reason and who banned; the viewer role doesn't.
+ * Sessions with players:ban ban and unban here (BanControls).
  */
 import type { UseQueryResult } from "@tanstack/react-query";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -12,7 +12,7 @@ import { UserIdLink } from "@/components/Identity";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
-import { useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import { fmtAgo, fmtTime } from "@/lib/format";
 import type { BanLog, BanState, PlayerBans } from "@/lib/types";
 import { BanControls } from "./BanControls";
@@ -50,7 +50,7 @@ export function BanBadge({ bans }: { bans: PlayerBans | undefined }) {
 function Who({ by }: { by: BanLog["by"] }) {
 	if (by.kind === "user") return <UserIdLink uid={by.uid} className="underline-offset-2 hover:underline" />;
 	if (by.kind === "script") return <span>a game server script</span>;
-	if (by.kind === "hidden") return <span className="text-muted-foreground">owners only</span>;
+	if (by.kind === "hidden") return <span className="text-muted-foreground">needs sensitive:read</span>;
 	return <span className="text-muted-foreground">unknown</span>;
 }
 
@@ -132,7 +132,7 @@ function History({ history, owner }: { history: BanLog[]; owner: boolean }) {
 }
 
 export function BansView({ pid, name }: { pid: string; /** The player's Roblox name, when known. */ name?: string | undefined }) {
-	const mayBan = useAuth()?.role === "admin";
+	const mayBan = allows(useAuth(), "players:ban");
 	const q = usePlayerBans(pid);
 	const client = useQueryClient();
 	const refresh = useMutation({
@@ -169,7 +169,7 @@ export function BansView({ pid, name }: { pid: string; /** The player's Roblox n
 							<h3 className="text-xs font-medium text-muted-foreground">History</h3>
 							<History history={b.history ?? []} owner={Boolean(b.owner)} />
 							{b.more ? <p className="text-xs text-muted-foreground">The newest 100; Creator Hub has the rest.</p> : null}
-							{!b.owner ? <p className="text-xs text-muted-foreground">Private reasons and who banned are for owners only.</p> : null}
+							{!b.owner ? <p className="text-xs text-muted-foreground">Private reasons and who banned need a role with sensitive:read.</p> : null}
 						</section>
 					</div>
 				)

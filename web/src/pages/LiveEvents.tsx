@@ -22,7 +22,7 @@ import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import { isReadOnly, useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import { compactJson, fmtAgo, fmtInt, fmtMinutes, fmtNum, fmtPct } from "@/lib/format";
 import {
 	LIFT_ROWS,
@@ -389,7 +389,7 @@ function EventList({ title, events, empty, canEdit, onChanged }: { title: string
 }
 
 export default function LiveEvents() {
-	const canEdit = !isReadOnly(useAuth());
+	const canEdit = allows(useAuth(), "experiments:write");
 	const client = useQueryClient();
 	const [refreshing, setRefreshing] = useState(false);
 	const view = useQuery({ queryKey: LIVE_EVENTS_KEY, queryFn: ({ signal }) => api.liveEvents(false, signal), refetchInterval: 60_000 });

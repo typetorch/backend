@@ -17,7 +17,8 @@ import { DataFolderLocked, isLockConflict } from "../src/duckdb/lock.ts";
 import { openDuckDbStore } from "../src/store/duckdb.ts";
 import { openSqlite } from "../src/fleet/db.ts";
 import { FleetService } from "../src/fleet/service.ts";
-import { AccessStore } from "../src/server/access.ts";
+import { KeyStore } from "../src/server/keys.ts";
+import { RoleStore, UserStore } from "../src/server/roles.ts";
 import { RuntimeSettings } from "../src/server/runtime-settings.ts";
 import { ADMIN, API, bearer, post } from "./harness.ts";
 
@@ -164,7 +165,7 @@ describe("handover (DuckDB held by another process)", () => {
 		expect(app.state).toBe("handover");
 		expect(app.warehouse).toBeUndefined();
 		expect(logs.filter((l) => l.startsWith("handover:"))).toHaveLength(1);
-		expect(logs[0]).toMatch(/lock\.duckdb is held by another process/);
+		expect(logs.find((l) => !l.startsWith("access:"))).toMatch(/lock\.duckdb is held by another process/);
 
 		// The container health check: the plain answer, no state for anyone without the admin token.
 		const plain = await call("/healthz");
@@ -210,20 +211,29 @@ describe("handover (DuckDB held by another process)", () => {
 		expect((await call("/v1/query/overview", post(ADMIN, {}))).status).toBe(200);
 	}, 30_000);
 
-	test("at the takeover, what the previous server saved while both ran applies here too: settings and the owner list", async () => {
+	test("at the takeover, what the previous server saved while both ran applies here too: settings, users, roles and API keys", async () => {
 		const dir = tempDir();
 		const holder = await hold(dir);
-		const { app, logs } = await start(dir);
+		const { app, logs, call } = await start(dir);
 		expect(app.state).toBe("handover");
 		expect(app.settings.get("ipPerMinute")).toBe(6000);
-		expect(app.access.isOwner(4242)).toBe(false);
-		// The previous server takes a Settings page change and an owner list from the CLI meanwhile.
+		const users = async () => ((await (await call("/v1/admin/users", { headers: bearer(ADMIN) })).json()) as { users: { userId: number; roles: string[] }[] }).users;
+		expect((await users()).some((u) => u.userId === 4242)).toBe(false);
+		// The previous server takes a Settings page change, a user, a role and a key meanwhile (the same SQLite file).
 		RuntimeSettings.fromConfig(config(dir)).patch({ ipPerMinute: 7000 }, { who: "admin token", via: "bearer", ip: "127.0.0.1", robloxSession: false, robloxSignIn: false });
-		AccessStore.at(dir).put({ seq: 2, owners: [4242] });
+		const db = await openSqlite(join(dir, "fleet.sqlite"));
+		const roles = await RoleStore.open(db);
+		await roles.create({ name: "deployers", permissions: ["explorer:read"] }, "previous server");
+		await (await UserStore.open(db, roles)).grant(4242, "deployers", "explorer", "previous server");
+		const made = await (await KeyStore.open(db, roles)).create({ name: "made-meanwhile", roles: ["deployers"] }, "previous server", () => undefined);
+		await db.close();
+		// Before the takeover this server doesn't know the key.
+		expect((await call("/v1/fleet/servers", { headers: bearer(made.key) })).status).toBe(401);
 		await holder.release();
 		await until(() => app.state === "ready", 5000, "the handover ends");
 		expect(app.settings.get("ipPerMinute")).toBe(7000);
-		expect(app.access.isOwner(4242)).toBe(true);
+		expect((await users()).find((u) => u.userId === 4242)?.roles).toEqual(["deployers"]);
+		expect((await call("/v1/fleet/servers", { headers: bearer(made.key) })).status).toBe(200);
 		expect(logs.some((l) => l === "handover: picked up what the previous server saved meanwhile (settings: ipPerMinute)")).toBe(true);
 	}, 30_000);
 
@@ -232,7 +242,7 @@ describe("handover (DuckDB held by another process)", () => {
 		const holder = await hold(dir, true);
 		const { app, logs } = await start(dir);
 		expect(app.state).toBe("handover");
-		expect(logs[0]).toMatch(/live\.duckdb is held by another process/);
+		expect(logs.find((l) => !l.startsWith("access:"))).toMatch(/live\.duckdb is held by another process/);
 		await holder.release();
 		await until(() => app.state === "ready", 5000, "the handover ends");
 	}, 30_000);

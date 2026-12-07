@@ -287,7 +287,7 @@ export async function handleFleet(req: Request, url: URL, o: FleetHttpOptions, i
 			}
 			return json(202, { ok: true });
 		}
-		if (!o.isAdmin(req)) return json(401, { error: "admin token required" });
+		if (!o.isAdmin(req)) return json(401, { error: "not signed in: this needs an API key or a session" });
 		const ack = /^alerts\/(\d+)\/ack$/.exec(route);
 		if (req.method === "POST" && ack) {
 			const body = (await readJson(req).catch(() => ({}))) as { by?: unknown };

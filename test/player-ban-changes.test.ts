@@ -4,7 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { BanInputError, parseBan, parseUnban, PlayerBansReader } from "../src/server/player-bans.ts";
-import { ADMIN, API, T0, asJson, bearer, harness, json, post, type Harness } from "./harness.ts";
+import { ADMIN, API, T0, asJson, bearer, harness, json, post, type Harness, setOwners } from "./harness.ts";
 
 const UNIVERSE = 5_550_003;
 const OPEN_CLOUD = "fake-open-cloud-key-for-ban-change-tests";
@@ -60,7 +60,7 @@ describe("ban changes", () => {
 			{ pid: "pTwo", uid: UID2, t: T0 },
 		];
 		expect((await h.call("/v1/identity", post(API, { identities: rows }))).status).toBe(202);
-		expect((await h.call("/v1/access", { method: "PUT", ...json({ seq: 1, owners: [OWNER] }), headers: { ...bearer(ADMIN), "content-type": "application/json" } })).status).toBe(200);
+		expect(await setOwners(h, [OWNER])).toBe(200);
 		owner = { cookie: `tt_session=${h.app.sessions.create({ kind: "roblox", userId: OWNER, name: "Owner" }, "admin")}`, "content-type": "application/json" };
 		viewer = { cookie: `tt_session=${h.app.sessions.create({ kind: "roblox", userId: VIEWER, name: "Viewer" }, "web")}`, "content-type": "application/json" };
 	});
@@ -88,7 +88,7 @@ describe("ban changes", () => {
 		expect(w.headers["x-api-key"]).toBe(OPEN_CLOUD);
 		expect(w.body).toEqual({ gameJoinRestriction: { active: true, duration: "86400s", displayReason: "Cheating", privateReason: SECRET, excludeAltAccounts: true } });
 		const [entry] = await audit("player.ban");
-		expect(entry).toMatchObject({ actor: "admin token", role: "admin", outcome: "ok", status: 200, details: { pid: "pOne", uid: UID, duration: "86400s", alts: false } });
+		expect(entry).toMatchObject({ actor: expect.stringContaining("key admin (from env)"), role: "admin", outcome: "ok", status: 200, details: { pid: "pOne", uid: UID, duration: "86400s", alts: false } });
 		await clean();
 	});
 
@@ -129,7 +129,7 @@ describe("ban changes", () => {
 			const entries = await audit(`player.${kind}`);
 			expect(entries).toHaveLength(7);
 			expect(entries.every((e) => e.outcome === "refused" && e.details.pid === "pOne")).toBe(true);
-			expect(new Set(entries.map((e) => e.actor.replace(/ \([0-9a-z]{10}\)$/, "")))).toEqual(new Set(["api key", "lookup token", `roblox user ${VIEWER} (Viewer)`, "key game-key", "key lookup-key", "key support-key", "key analyst-key"]));
+			expect(new Set(entries.map((e) => e.actor.replace(/ \([0-9a-z]{10}\)$/, "")))).toEqual(new Set(["key fleet (from env)", "key lookup (from env)", `roblox user ${VIEWER} (Viewer)`, "key game-key", "key lookup-key", "key support-key", "key analyst-key"]));
 		}
 		expect(roblox.writes).toHaveLength(0);
 		// An admin key is an admin, as on the other admin routes.

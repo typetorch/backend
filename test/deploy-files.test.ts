@@ -83,13 +83,14 @@ describe("Dockerfile", () => {
 describe("compose.yaml", () => {
 	const text = read("compose.yaml");
 
-	test("one volume on /data, a health check on /healthz, port 8787, the two secrets required", () => {
+	test("one volume on /data, a health check on /healthz, port 8787, no env secret required (each one set is saved as an API key)", () => {
 		expect(text).toContain("typetorch-data:/data");
 		expect(text.match(/^volumes:\n {2}[a-z-]+:/m)).not.toBeNull();
 		expect(text).toContain("/healthz");
 		expect(text).toContain('- "8787"');
-		expect(text).toMatch(/TYPETORCH_API_KEY: \$\{TYPETORCH_API_KEY:\?/);
-		expect(text).toMatch(/TYPETORCH_ADMIN_TOKEN: \$\{TYPETORCH_ADMIN_TOKEN:\?/);
+		expect(text).toMatch(/TYPETORCH_API_KEY: \$\{TYPETORCH_API_KEY:-\}/);
+		expect(text).toMatch(/TYPETORCH_ADMIN_TOKEN: \$\{TYPETORCH_ADMIN_TOKEN:-\}/);
+		expect(text).not.toContain("UNBLESSED");
 		// The port is published only by the local override, so a Coolify host's own 8787 is never taken.
 		expect(text).not.toMatch(/^\s+ports:/m);
 		expect(read("compose.local.yaml")).toContain("127.0.0.1:");

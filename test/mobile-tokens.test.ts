@@ -14,7 +14,7 @@ import { loadConfig } from "../src/server/config.ts";
 import { isPrivateNetworkHost, mobileDevRedirectAllowed, parseMobileDevRedirects } from "../src/server/config.ts";
 import { MOBILE_TOKEN_PATTERN, MobileTokenError, MobileTokens, REUSE_GRACE_MS } from "../src/server/mobile-tokens.ts";
 import { CLIENT_ID, CLIENT_SECRET, FakeRoblox, OWNER, PUBLIC, makeKey } from "./fake-roblox.ts";
-import { ADMIN, API, T0, asJson, bearer, harness, json, type Harness } from "./harness.ts";
+import { ADMIN, API, T0, asJson, bearer, harness, json, setOwners, type Harness } from "./harness.ts";
 
 const VIEWER = 4004;
 const OTHER_VIEWER = 5005;
@@ -33,7 +33,7 @@ describe("mobile app tokens", () => {
 	const env = { ROBLOX_OAUTH_CLIENT_ID: CLIENT_ID, ROBLOX_OAUTH_CLIENT_SECRET: CLIENT_SECRET, TYPETORCH_PUBLIC_URL: PUBLIC, TYPETORCH_WEB_VIEWERS: `${VIEWER},${OTHER_VIEWER}`, TYPETORCH_UNIVERSE_ID: "123456789", TYPETORCH_PARTS: "fleet" };
 	const cookieOf = (res: Response, name: string) => res.headers.getSetCookie().find((c) => c.startsWith(`${name}=`));
 	const check = async (token: string, ip = freshIp()) => h.call("/v1/auth/check", { headers: bearer(token), ip });
-	const putAccess = (seq: number, owners: number[]) => h.call("/v1/access", { method: "PUT", ...json({ seq, owners }), headers: { "content-type": "application/json", ...bearer(ADMIN) } });
+	const putAccess = async (_seq: number, owners: number[]) => ({ status: await setOwners(h, owners) });
 
 	/** The app's PKCE pair. */
 	const pkce = () => {
@@ -103,17 +103,17 @@ describe("mobile app tokens", () => {
 		expect(res.headers.get("cache-control")).toBe("no-store");
 		const body = await asJson(res);
 		expect(body.token).toMatch(MOBILE_TOKEN_PATTERN);
-		expect(body).toMatchObject({ role: "admin", user: { kind: "token" }, expiresAt: new Date(h.now() + 60 * DAY).toISOString() });
+		expect(body).toMatchObject({ role: "admin", user: { kind: "key", name: "admin (from env)" }, expiresAt: new Date(h.now() + 60 * DAY).toISOString() });
 		expect(body.token.startsWith(`ttm_${body.id}_`)).toBe(true);
 		const me = await asJson(await check(body.token));
-		expect(me).toMatchObject({ ok: true, role: "admin", via: "bearer", user: { kind: "token" }, mobile: { id: body.id, expiresAt: body.expiresAt }, game: { universeId: 123456789 } });
+		expect(me).toMatchObject({ ok: true, role: "admin", via: "bearer", user: { kind: "key", name: "admin (from env)" }, mobile: { id: body.id, expiresAt: body.expiresAt }, game: { universeId: 123456789 } });
 		expect((await h.call("/v1/fleet/servers", { headers: bearer(body.token) })).status).toBe(200);
-		// The admin-token-only routes stay the admin token's: not a token made with it.
-		expect((await h.call("/v1/access", { method: "PUT", ...json({ seq: 99, owners: [OWNER] }), headers: { "content-type": "application/json", ...bearer(body.token) } })).status).toBe(403);
+		// The export API takes a Bearer API key, not an app token made with one.
+		expect((await h.call("/v1/admin/export/erased", { headers: bearer(body.token) })).status).toBe(403);
 		// Listed (no hash, no secret), audited without the token.
 		const list = await asJson(await h.call("/v1/auth/mobile/tokens", { headers: bearer(ADMIN) }));
-		expect(list.tokens.find((t: { id: string }) => t.id === body.id)).toMatchObject({ device: "My phone", role: "admin", user: { kind: "token" } });
-		expect(JSON.stringify(list)).not.toContain(body.token.split("_")[2]);
+		expect(list.tokens.find((t: { id: string }) => t.id === body.id)).toMatchObject({ device: "My phone", role: "admin", user: { kind: "key", name: "admin (from env)" } });
+		expect(JSON.stringify(list)).not.toContain(body.token.split("_").slice(2).join("_"));
 		expect(JSON.stringify(list)).not.toMatch(/hash/);
 		const audit = await asJson(await h.call("/v1/admin/audit?action=mobile.*", { headers: bearer(ADMIN) }));
 		expect(audit.entries.some((e: { action: string; details: { mobile?: string } }) => e.action === "mobile.token.mint" && e.details?.mobile === body.id)).toBe(true);
@@ -227,7 +227,7 @@ describe("mobile app tokens", () => {
 	test("an Expo Go sign-in never gets the admin role: an owner gets read-only, and the page says where the code goes", async () => {
 		const dev = await harness({ ...env, TYPETORCH_MOBILE_DEV_REDIRECTS: "on" }, { fetch: roblox.fetch });
 		try {
-			expect((await dev.call("/v1/access", { method: "PUT", ...json({ seq: 1, owners: [OWNER] }), headers: { "content-type": "application/json", ...bearer(ADMIN) } })).status).toBe(200);
+			expect(await setOwners(dev, [OWNER])).toBe(200);
 			const s = await signIn({ on: dev, redirect: "exp://192.168.1.5:8081/--/auth" });
 			expect(s.back.protocol).toBe("exp:");
 			expect(s.html).toContain("read-only");
@@ -375,12 +375,20 @@ describe("mobile app tokens", () => {
 		expect((await check(viewer.token)).status).toBe(401);
 	});
 
-	test("a viewer taken off the list loses its web token", async () => {
+	test("a removed user loses their app token and its push registration at once (before the app calls again)", async () => {
 		const s = await signIn({ sub: OTHER_VIEWER });
-		const { token } = await asJson(await redeem(s.code, s.p.verifier));
+		const answer = await asJson(await redeem(s.code, s.p.verifier));
+		const { token, id } = answer as { token: string; id: string };
 		expect((await check(token)).status).toBe(200);
-		const patch = await h.call("/v1/admin/settings", { method: "PATCH", ...json({ webViewers: [VIEWER] }), headers: { "content-type": "application/json", ...bearer(ADMIN) } });
-		expect(patch.status).toBe(200);
+		const push = await h.call("/v1/mobile/push", { method: "POST", ...json({ token: "ExponentPushToken[removeduser0000000000]", milestones: true }), headers: { "content-type": "application/json", ...bearer(token) }, ip: freshIp() });
+		expect(push.status).toBe(200);
+		expect(await h.app.mobilePush.get(id)).toBeTruthy();
+		const removed = await h.call(`/v1/admin/users/${OTHER_VIEWER}`, { method: "DELETE", headers: bearer(ADMIN) });
+		expect(removed.status).toBe(200);
+		expect((await asJson(removed)).sessionsEnded).toBeGreaterThanOrEqual(1);
+		// Gone already: no push goes to a removed user, whether or not their phone calls again.
+		for (let i = 0; i < 100 && (await h.app.mobilePush.get(id)); i++) await new Promise((r) => setTimeout(r, 10));
+		expect(await h.app.mobilePush.get(id)).toBeFalsy();
 		expect((await check(token)).status).toBe(401);
 	});
 
@@ -444,15 +452,32 @@ describe("mobile app tokens", () => {
 		}
 	});
 
-	test("a named API key never mints a mobile token; a mobile admin token never reaches the export API", async () => {
-		const made = await asJson(await h.call("/v1/admin/keys", { method: "POST", ...json({ name: "mobile-test-admin", role: "admin" }), headers: { "content-type": "application/json", ...bearer(ADMIN) } }));
+	test("any API key that reads mints a token with its roles, which dies with the key; one that can't read gets 403 naming the permission", async () => {
+		const make = async (name: string, role: string) => asJson(await h.call("/v1/admin/keys", { method: "POST", ...json({ name, role }), headers: { "content-type": "application/json", ...bearer(ADMIN) } }));
+		const admin = await make("mobile-test-admin", "admin");
+		const viewer = await make("mobile-test-viewer", "viewer");
+		const game = await make("mobile-test-game", "fleet");
 		const ip = freshIp();
-		const refused = await h.call("/v1/auth/mobile/token", tokenPost({ device: "x" }, bearer(made.key), ip));
+		// A key that can't read: 403 with the permission it lacks, not counted as a wrong token.
+		const refused = await h.call("/v1/auth/mobile/token", tokenPost({ device: "x" }, bearer(game.key), ip));
 		expect(refused.status).toBe(403);
-		// Not counted as a wrong token: the same address still mints with the admin token.
-		const minted = await asJson(await h.call("/v1/auth/mobile/token", tokenPost({ device: "x" }, bearer(ADMIN), ip)));
-		expect(minted.role).toBe("admin");
+		expect(await asJson(refused)).toMatchObject({ need: "explorer:read" });
+		const minted = await asJson(await h.call("/v1/auth/mobile/token", tokenPost({ device: "x" }, bearer(admin.key), ip)));
+		expect(minted).toMatchObject({ role: "admin", user: { kind: "key", id: admin.id, name: "mobile-test-admin" } });
+		expect((await h.call("/v1/admin/settings", { headers: bearer(minted.token) })).status).toBe(200);
+		// The export API takes a Bearer API key, not an app token made with one.
 		expect((await h.call("/v1/admin/export/manifest", { headers: bearer(minted.token) })).status).toBe(403);
+		// A viewer key's token reads, changes nothing; the deprecated role says "web".
+		const read = await asJson(await h.call("/v1/auth/mobile/token", tokenPost({ device: "y" }, bearer(viewer.key), ip)));
+		expect(read).toMatchObject({ role: "web", user: { kind: "key", id: viewer.id } });
+		expect((await h.call("/v1/fleet/servers", { headers: bearer(read.token) })).status).toBe(200);
+		expect((await h.call("/v1/admin/settings", { headers: bearer(read.token) })).status).toBe(403);
+		// Revoking the key ends its token at once.
+		expect((await h.call(`/v1/admin/keys/${admin.id}`, { method: "DELETE", headers: bearer(ADMIN) })).status).toBe(200);
+		const dead = await check(minted.token);
+		expect(dead.status).toBe(401);
+		// An unknown or revoked key: 401.
+		expect((await h.call("/v1/auth/mobile/token", tokenPost({ device: "x" }, bearer(admin.key), freshIp()))).status).toBe(401);
 	});
 
 	test("the token login turned off ends the tokens made with the admin token (like its sessions), and the admin token mints none", async () => {
@@ -466,7 +491,7 @@ describe("mobile app tokens", () => {
 		expect((await asJson(off)).sessionsEnded).toBeGreaterThanOrEqual(1);
 		const dead = await check(byAdmin.token);
 		expect(dead.status).toBe(401);
-		expect(await asJson(dead)).toMatchObject({ code: "mobile_token_dead", reason: "token login turned off" });
+		expect(await asJson(dead)).toMatchObject({ code: "mobile_token_dead", reason: "API key login turned off" });
 		expect((await h.call("/v1/auth/mobile/token", tokenPost({ device: "x" }, bearer(ADMIN)))).status).toBe(403);
 		expect((await check(owner.token)).status).toBe(200);
 		expect((await patch({ tokenLogin: true })).status).toBe(200);
@@ -740,17 +765,17 @@ describe("mobile app tokens: the store's caps", () => {
 		now += 1000;
 		const b = await store.mint({ user, role: "admin", device: "b" });
 		now += 1000;
-		expect(store.resolve(a.token, "x")?.id).toBe(a.record.id);
+		expect(store.resolve(a.token)?.id).toBe(a.record.id);
 		now += 1000;
 		const c = await store.mint({ user, role: "admin", device: "c" });
 		// b was used longest ago (never), a was used just now.
-		expect(store.resolve(b.token, "x")).toBeUndefined();
-		expect(store.resolve(a.token, "x")).toBeDefined();
-		expect(store.resolve(c.token, "x")).toBeDefined();
+		expect(store.resolve(b.token)).toBeUndefined();
+		expect(store.resolve(a.token)).toBeDefined();
+		expect(store.resolve(c.token)).toBeDefined();
 		await store.mint({ user: { kind: "roblox", userId: 2, name: "B" }, role: "web", device: "d" });
 		await expect(store.mint({ user: { kind: "roblox", userId: 3, name: "C" }, role: "web", device: "e" })).rejects.toThrow("too many");
 		// A wrong secret with a right id is refused.
-		expect(store.resolve(`ttm_${a.record.id}_${b64(randomBytes(32))}`, "x")).toBeUndefined();
+		expect(store.resolve(`ttm_${a.record.id}_${b64(randomBytes(32))}`)).toBeUndefined();
 		await db.close();
 	});
 
@@ -761,12 +786,12 @@ describe("mobile app tokens: the store's caps", () => {
 		const other = await MobileTokens.open(db, { days: 60, clock: () => now });
 		const user = { kind: "roblox" as const, userId: 9, name: "N" };
 		const made = await other.mint({ user, role: "web", device: "p" });
-		expect(mine.resolve(made.token, "x")).toBeUndefined();
+		expect(mine.resolve(made.token)).toBeUndefined();
 		await mine.reload();
-		expect(mine.resolve(made.token, "x")?.id).toBe(made.record.id);
+		expect(mine.resolve(made.token)?.id).toBe(made.record.id);
 		await other.revoke(made.record.id, "signed out in the app");
 		await mine.reload();
-		expect(mine.resolve(made.token, "x")).toBeUndefined();
+		expect(mine.resolve(made.token)).toBeUndefined();
 		expect(mine.deadReason(made.token)).toBe("signed out in the app");
 		await db.close();
 	});
@@ -794,14 +819,14 @@ describe("mobile app tokens: the store's caps", () => {
 		const b = (ok[0] as PromiseFulfilledResult<Awaited<ReturnType<MobileTokens["refresh"]>>>).value;
 		expect(b.record.family).toBe(a.record.family);
 		expect(b.record.signedIn).toBe(a.record.signedIn);
-		expect(store.resolve(a.token, "x")).toBeUndefined();
+		expect(store.resolve(a.token)).toBeUndefined();
 		// A mint that fails gives the claim back: the next refresh works.
 		failInsert = true;
 		await expect(store.refresh(b.record.id)).rejects.toThrow("disk full");
 		failInsert = false;
 		now += 1000;
 		const c = await store.refresh(b.record.id);
-		expect(store.resolve(c.token, "x")?.id).toBe(c.record.id);
+		expect(store.resolve(c.token)?.id).toBe(c.record.id);
 		// Revoked while the new token is being made: the new one goes too.
 		now += 1000;
 		const pending = store.refresh(c.record.id);
@@ -821,7 +846,7 @@ describe("mobile app tokens: the store's caps", () => {
 		const user = { kind: "roblox" as const, userId: 9, name: "N" };
 		const parent = await a.mint({ user, role: "web", device: "p" });
 		const b = await MobileTokens.open(db, { days: 60, clock: () => now });
-		expect(b.resolve(parent.token, "x")?.id).toBe(parent.record.id);
+		expect(b.resolve(parent.token)?.id).toBe(parent.record.id);
 		const results = await Promise.allSettled([a.refresh(parent.record.id), b.refresh(parent.record.id)]);
 		const ok = results.filter((r) => r.status === "fulfilled");
 		expect(ok).toHaveLength(1);
@@ -832,8 +857,8 @@ describe("mobile app tokens: the store's caps", () => {
 		expect(live.map((r) => r.id)).toEqual([child.record.id]);
 		expect(await db.first("SELECT revoke_reason FROM mobile_tokens WHERE id = ?", [parent.record.id])).toMatchObject({ revoke_reason: "refreshed" });
 		// Neither process honours the parent any more.
-		expect(a.resolve(parent.token, "x")).toBeUndefined();
-		expect(b.resolve(parent.token, "x")).toBeUndefined();
+		expect(a.resolve(parent.token)).toBeUndefined();
+		expect(b.resolve(parent.token)).toBeUndefined();
 		await db.close();
 	});
 
@@ -855,7 +880,7 @@ describe("mobile app tokens: the store's caps", () => {
 		expect(await db.first("SELECT revoke_reason FROM mobile_tokens WHERE id = ?", [parent.record.id])).toMatchObject({ revoke_reason: "every token revoked on the Settings page" });
 		// Mints after it work.
 		const after = await store.mint({ user, role: "web", device: "r" });
-		expect(store.resolve(after.token, "x")?.id).toBe(after.record.id);
+		expect(store.resolve(after.token)?.id).toBe(after.record.id);
 		await db.close();
 	});
 
@@ -876,7 +901,7 @@ describe("mobile app tokens: the store's caps", () => {
 		await old.close();
 		let db = await openSqlite(path);
 		let store = await MobileTokens.open(db, { days: 60, maxDays: 180, clock: () => now });
-		const rec = store.resolve(legacy, "x");
+		const rec = store.resolve(legacy);
 		expect(rec).toMatchObject({ id: "abcdefghij", family: "abcdefghij", signedIn: T0 - 10 * DAY });
 		const child = await store.refresh("abcdefghij");
 		expect(child.record.expires).toBe(T0 + 60 * DAY);
@@ -885,12 +910,42 @@ describe("mobile app tokens: the store's caps", () => {
 		db = await openSqlite(path);
 		const seen: string[] = [];
 		store = await MobileTokens.open(db, { days: 60, maxDays: 180, clock: () => now, onReuse: (i) => seen.push(`${i.id} ${i.revoked} ${i.user.kind}`) });
-		expect(store.resolve(child.token, "x")?.signedIn).toBe(T0 - 10 * DAY);
+		expect(store.resolve(child.token)?.signedIn).toBe(T0 - 10 * DAY);
 		now += REUSE_GRACE_MS + 1;
 		expect(store.deadReason(legacy)).toBe("refreshed");
-		expect(store.resolve(child.token, "x")).toBeUndefined();
+		expect(store.resolve(child.token)).toBeUndefined();
 		expect(store.deadReason(child.token)).toBe("a refreshed token was used again");
 		expect(seen).toEqual(["abcdefghij 1 roblox"]);
+		await db.close();
+	});
+
+	test("tokens made with the admin token before API keys follow the key saved from it; ones made with another admin token are revoked", async () => {
+		const now = T0;
+		const path = join(dir, "adopt.sqlite");
+		const db = await openSqlite(path);
+		const store0 = await MobileTokens.open(db, { days: 60, clock: () => now });
+		void store0;
+		const tok = (id: string) => `ttm_${id}_${b64(randomBytes(32))}`;
+		const current = tok("aaaaaaaaaa");
+		const other = tok("bbbbbbbbbb");
+		const insert = (id: string, token: string, hash: string) =>
+			db.run("INSERT INTO mobile_tokens (id, hash, user_kind, role, device_name, created_at, expires_at, admin_token_hash) VALUES (?, ?, 'token', 'admin', 'phone', ?, ?, ?)", [id, createHash("sha256").update(token).digest("hex"), T0 - DAY, T0 + 30 * DAY, hash]);
+		await insert("aaaaaaaaaa", current, "hash-of-current");
+		await insert("bbbbbbbbbb", other, "hash-of-old");
+		const store = await MobileTokens.open(db, { days: 60, clock: () => now });
+		expect(await store.adoptAdminTokenRows("hash-of-current", { id: "keyid00001", name: "admin (from env)" })).toEqual({ adopted: 1, revoked: 1 });
+		expect(store.resolve(current)?.user).toEqual({ kind: "key", id: "keyid00001", name: "admin (from env)" });
+		expect(store.resolve(other)).toBeUndefined();
+		expect(store.deadReason(other)).toBe("the admin token changed");
+		// The old column stays (an older build after a rollback still checks it its way).
+		expect((await db.first("SELECT admin_token_hash, user_kind, key_id FROM mobile_tokens WHERE id = 'aaaaaaaaaa'")) as unknown).toEqual({ admin_token_hash: "hash-of-current", user_kind: "key", key_id: "keyid00001" });
+		// Idempotent.
+		expect(await store.adoptAdminTokenRows("hash-of-current", { id: "keyid00001", name: "admin (from env)" })).toEqual({ adopted: 0, revoked: 0 });
+		// Key-owned tokens: one user per key (the per-user cap), listed for their key only.
+		const k1 = { kind: "key" as const, id: "keyid00002", name: "k1" };
+		await store.mint({ user: k1, role: "admin", device: "p" });
+		expect((await store.list({ owner: k1 })).map((t) => t.user)).toEqual([k1]);
+		expect(await store.list({ owner: { kind: "key", id: "keyid00003", name: "k3" } })).toEqual([]);
 		await db.close();
 	});
 });

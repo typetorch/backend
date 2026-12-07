@@ -1,11 +1,12 @@
 /**
  * Plans/31: named API keys with roles, and the per-player support endpoints, through the whole app (test/harness.ts):
- * create / list / revoke / expiry / hash-only storage, scope enforcement (a support key walked over every documented
- * route), the env tokens unchanged, the per-key rate limit, GET /v1/players/by-uid/<uid>/events and /summary, the audit.
+ * create / list / revoke / expiry / hash-only storage, permission enforcement (a support key walked over every
+ * documented route; `role` is an alias of one group since plans/38), the env tokens unchanged, the per-key rate limit, GET /v1/players/by-uid/<uid>/events and /summary, the audit.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { KeyStore, ROLE_SCOPES, scopeOf } from "../src/server/keys.ts";
+import { KeyStore } from "../src/server/keys.ts";
+import { BUILTIN_ROLES, ruleFor } from "../src/server/permissions.ts";
 import { openApiSpec } from "../src/server/openapi.ts";
 import { ADMIN, API, asJson, bearer, harness, post, type Harness } from "./harness.ts";
 
@@ -26,11 +27,11 @@ describe("named API keys", () => {
 	});
 	afterAll(() => h.close());
 
-	test("create: the key once, ttk_<id>_<secret>, the role's scopes; bad input refused", async () => {
+	test("create: the key once, ttk_<id>_<secret>, the role's group and permissions; bad input refused", async () => {
 		const r = await asJson(await h.call("/v1/admin/keys", json("POST", ADMIN, { name: "bot.one", role: "support", expiresDays: 365 })));
 		expect(r.key).toMatch(/^ttk_[0-9a-z]{10}_[A-Za-z0-9_-]{43}$/);
 		expect(r.key.startsWith(`ttk_${r.id}_`)).toBe(true);
-		expect(r).toMatchObject({ name: "bot.one", role: "support", scopes: ["identity:resolve", "players:read"] });
+		expect(r).toMatchObject({ name: "bot.one", role: "support", roles: ["support"], permissions: ["identity:resolve", "players:read"], scopes: ["identity:resolve", "players:read"] });
 		expect(Date.parse(r.expiresAt) - Date.parse(r.createdAt)).toBe(365 * DAY);
 		expect((await h.call("/v1/admin/keys", json("POST", ADMIN, { name: "bot.one", role: "support" }))).status).toBe(409);
 		expect((await h.call("/v1/admin/keys", json("POST", ADMIN, { name: "Bad Name", role: "support" }))).status).toBe(400);
@@ -57,13 +58,16 @@ describe("named API keys", () => {
 		expect(h.logs.join("\n")).not.toContain(made.admin.key);
 	});
 
-	test("the env tokens are listed as built-in keys, not revocable; they work as before", async () => {
-		const list = (await asJson(await h.call("/v1/admin/keys", { headers: bearer(ADMIN) }))).keys as { id: string; role: string; builtIn: boolean }[];
-		expect(list.filter((k) => k.builtIn).map((k) => [k.id, k.role])).toEqual([
-			["env:api", "game"],
-			["env:admin", "admin"],
+	test("the env tokens are listed as ordinary keys saved from env (origin), revocable; they work as before", async () => {
+		const list = (await asJson(await h.call("/v1/admin/keys", { headers: bearer(ADMIN) }))).keys as { id: string; name: string; roles: string[]; builtIn: boolean; origin?: string; about?: string }[];
+		expect(list.filter((k) => k.origin).map((k) => [k.origin, k.name, k.roles])).toEqual([
+			["env:admin", "admin (from env)", ["admin"]],
+			["env:fleet", "fleet (from env)", ["fleet"]],
 		]);
-		expect((await h.call("/v1/admin/keys/env:admin", json("DELETE", ADMIN))).status).toBe(400);
+		expect(list.every((k) => !k.builtIn && /^[a-z0-9]+$/.test(k.id))).toBe(true);
+		expect(list.find((k) => k.origin === "env:fleet")?.about).toContain("game servers");
+		// The old built-in ids are gone (404); the records are revoked like any key (test/env-keys.test.ts).
+		expect((await h.call("/v1/admin/keys/env:admin", json("DELETE", ADMIN))).status).toBe(404);
 		expect((await h.call("/v1/ingest", post(API, { events: [] }))).status).toBe(202);
 		expect((await h.call("/v1/admin/settings", { headers: bearer(ADMIN) })).status).toBe(200);
 		expect((await h.call("/v1/admin/settings", { headers: bearer(API) })).status).toBe(401);
@@ -73,14 +77,15 @@ describe("named API keys", () => {
 		const call = (role: string, path: string, init: RequestInit = {}) => h.call(path, { ...init, headers: { ...((init.headers as Record<string, string>) ?? {}), ...bearer(made[role].key) } });
 		// game
 		expect((await call("game", "/v1/ingest", post(made.game.key, { events: [] }))).status).toBe(202);
-		expect(await asJson(await call("game", "/v1/query/overview", post(made.game.key, {})))).toEqual({ error: "forbidden", need: "analytics:query" });
+		expect(await asJson(await call("game", "/v1/query/overview", post(made.game.key, {})))).toEqual({ error: "forbidden", need: "explorer:read" });
 		// lookup / support: identity resolve
 		for (const role of ["lookup", "support"]) expect((await call(role, "/v1/identity/resolve?uid=1")).status).toBe(200);
 		expect(await asJson(await call("lookup", "/v1/players/by-uid/1/events"))).toEqual({ error: "forbidden", need: "players:read" });
-		// analyst: queries and SQL, nothing else
+		// analyst: the explorer's reads, queries and SQL (plans/38: the analyst group holds explorer:read), no owner reads
 		expect((await call("analyst", "/v1/query/overview", post(made.analyst.key, {}))).status).toBe(200);
 		expect((await call("analyst", "/v1/sql", post(made.analyst.key, { sql: "SELECT 1" }))).status).toBe(200);
-		expect(await asJson(await call("analyst", "/v1/admin/settings"))).toEqual({ error: "forbidden", need: "admin" });
+		expect((await call("analyst", "/v1/fleet/servers")).status).toBe(200);
+		expect(await asJson(await call("analyst", "/v1/admin/settings"))).toEqual({ error: "forbidden", need: "sensitive:read" });
 		expect(await asJson(await call("analyst", "/v1/admin/settings", json("PATCH", made.analyst.key, { ipPerMinute: 8000 })))).toEqual({ error: "forbidden", need: "settings:write" });
 		// admin: everything
 		expect((await call("admin", "/v1/admin/settings")).status).toBe(200);
@@ -88,10 +93,10 @@ describe("named API keys", () => {
 		expect((await call("admin", "/v1/ingest", post(made.admin.key, { events: [] }))).status).toBe(202);
 		// auth check names the key
 		expect(await asJson(await call("support", "/v1/auth/check"))).toMatchObject({ ok: true, role: "support", key: { id: made.support.id, name: "support-key" } });
-		expect(await asJson(await call("analyst", "/v1/auth/check"))).toMatchObject({ ok: true, key: { role: "analyst" }, scopes: ROLE_SCOPES.analyst });
+		expect(await asJson(await call("analyst", "/v1/auth/check"))).toMatchObject({ ok: true, role: "web", key: { role: "analyst", roles: ["analyst"] }, permissions: ["identity:resolve", "explorer:read", "analytics:sql"], roles: ["analyst"] });
 	});
 
-	test("a support key reaches no admin route: every documented route outside its scopes answers 403", async () => {
+	test("a support key reaches no admin route: every documented route outside its permissions answers 403", async () => {
 		const spec = openApiSpec() as { paths: Record<string, Record<string, unknown>> };
 		const extra: [string, string][] = [
 			["GET", "/v1/admin/keys"],
@@ -102,15 +107,15 @@ describe("named API keys", () => {
 			["GET", "/v1/admin/backups"],
 			["POST", "/v1/admin/backups/download"],
 			["GET", "/v1/players/p0001/errors"],
-			["GET", "/"],
 		];
 		const routes: [string, string][] = [...Object.entries(spec.paths).flatMap(([p, ops]) => Object.keys(ops).map((m): [string, string] => [m.toUpperCase(), p.replace(/\{[^}]+\}/g, "x1")])), ...extra];
 		expect(routes.length).toBeGreaterThan(60);
-		const allowed = ROLE_SCOPES.support;
+		const allowed: readonly string[] = BUILTIN_ROLES.find((g) => g.name === "support")?.permissions ?? [];
 		let checked = 0;
 		for (const [method, path] of routes) {
-			if (path === "/healthz" || path === "/v1/auth/check") continue;
-			const need = scopeOf(method, path);
+			const need = ruleFor(method, path)?.permission;
+			// Open routes (docs, sign-in) answer a key like no credential; the mobile app's own routes want an app token (401).
+			if (need === null || need === undefined || path.startsWith("/v1/mobile/")) continue;
 			const res = await h.call(path, { method, headers: { ...bearer(made.support.key), "content-type": "application/json" }, ...(method === "GET" || method === "HEAD" ? {} : { body: "{}" }) });
 			if (allowed.includes(need)) continue;
 			expect([method, path, res.status, need]).toEqual([method, path, 403, need]);
@@ -119,17 +124,17 @@ describe("named API keys", () => {
 		expect(checked).toBeGreaterThan(50);
 	});
 
-	test("an admin key may not replace the owner list or the trust-link keys (the env admin token only)", async () => {
+	test("an admin key is an admin: the owner sync answers 200 and changes nothing; the trust-link keys route is gone (410)", async () => {
 		const owners = await h.call("/v1/access", json("PUT", made.admin.key, { seq: 99, owners: [1] }));
-		expect(owners.status).toBe(403);
-		expect((await asJson(owners)).error).toContain("named API key");
+		expect(owners.status).toBe(200);
+		expect(await asJson(owners)).toMatchObject({ ok: true, ignored: true });
 		const signing = await h.call("/v1/access/keys", json("PUT", made.admin.key, { keys: [] }));
-		expect([403, 404]).toContain(signing.status); // 404 when this harness runs without central
-		const read = await h.call("/v1/access", { headers: bearer(made.admin.key) });
-		expect(read.status).toBe(200);
-		const token = await h.call("/v1/access", json("PUT", ADMIN, { seq: 99, owners: [1] }));
-		expect(token.status).not.toBe(403);
+		expect(signing.status).toBe(410);
+		expect(await asJson(signing)).toEqual({ error: "blessing_removed", message: "Browser blessing was removed; a user's roles decide access." });
+		expect((await h.call("/v1/access", { headers: bearer(made.admin.key) })).status).toBe(200);
+		expect((await h.call("/v1/access", json("PUT", made.analyst.key, { seq: 99, owners: [1] }))).status).toBe(403);
 	});
+
 
 	test("revoke: the key stops (401); expired keys stop; ?all=1 lists revoked ones", async () => {
 		const r = await asJson(await h.call("/v1/admin/keys", json("POST", ADMIN, { name: "short-lived", role: "lookup", expiresDays: 1 })));
@@ -151,14 +156,14 @@ describe("named API keys", () => {
 		expect((await h.call("/v1/admin/keys/zzzzzzzzzz", json("DELETE", ADMIN))).status).toBe(404);
 	});
 
-	test("KeyStore.looksLikeKey and scopeOf", () => {
+	test("KeyStore.looksLikeKey and the route table's permissions", () => {
 		expect(KeyStore.looksLikeKey("ttk_x")).toBe(true);
 		expect(KeyStore.looksLikeKey(API)).toBe(false);
-		expect(scopeOf("POST", "/v1/fleet/heartbeat")).toBe("ingest:write");
-		expect(scopeOf("GET", "/v1/fleet/commands")).toBe("ingest:write");
-		expect(scopeOf("POST", "/v1/notify/opened")).toBe("ingest:write");
-		expect(scopeOf("GET", "/v1/fleet/servers")).toBe("admin");
-		expect(scopeOf("GET", "/v1/players/by-uid/1/summary")).toBe("players:read");
+		expect(ruleFor("POST", "/v1/fleet/heartbeat")?.permission).toBe("ingest:write");
+		expect(ruleFor("GET", "/v1/fleet/commands")?.permission).toBe("ingest:write");
+		expect(ruleFor("POST", "/v1/notify/opened")?.permission).toBe("ingest:write");
+		expect(ruleFor("GET", "/v1/fleet/servers")?.permission).toBe("explorer:read");
+		expect(ruleFor("GET", "/v1/players/by-uid/1/summary")?.permission).toBe("players:read");
 	});
 
 	test("the per-key rate limit: keys.ratePerMinute, then 429 { error: rate_limited } with Retry-After", async () => {

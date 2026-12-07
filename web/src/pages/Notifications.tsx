@@ -28,7 +28,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, ApiError } from "@/lib/api";
-import { isReadOnly, useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import { change } from "@/lib/benchmarks";
 import { describeRange, isoDate, type RangePreset } from "@/lib/filters";
 import { fmtInt, fmtPct, fmtTime } from "@/lib/format";
@@ -154,7 +154,7 @@ function priorRange(range: RangePreset, now = Date.now()): Filters | null {
 export default function Notifications() {
 	const { state } = useFilters();
 	const [params, setParams] = useSearchParams();
-	const readOnly = isReadOnly(useAuth());
+	const readOnly = !allows(useAuth(), "notify:manage");
 	const [kind, setKind] = useParam("kind");
 	const options = kind ? { kind } : {};
 	const funnel = useAnalytics("notify-funnel", options);
@@ -244,12 +244,12 @@ export default function Notifications() {
 						status={live}
 						funnel={funnel.data}
 						counts={optinCounts ?? (optin.data ? { subscribed: optin.data.totals.subscribed, notSubscribed: optin.data.totals.notSubscribed, unknown: 0 } : undefined)}
-						{...(optinCounts ? {} : { countsNote: "Answers learned in this range; the full list is for owners." })}
+						{...(optinCounts ? {} : { countsNote: "Answers learned in this range; the full list needs notify:manage." })}
 						items={items}
 						goTab={goTab}
 						ownerOnly={owner}
 					/>
-					{owner ? null : <p className="text-sm text-muted-foreground">The live queue and the controls are for owners.</p>}
+					{owner ? null : <p className="text-sm text-muted-foreground">The live queue and the controls need notify:manage.</p>}
 				</TabsContent>
 				<TabsContent value="funnel" className="mt-2">
 					<QueryState query={funnel} loadingRows={6} isEmpty={(d) => d.kinds.length === 0} empty="No notification rows in this range. The game asks for notifications with TypeTorch.notifications().want(...).">

@@ -518,7 +518,7 @@ describe("the maps routes", () => {
 		const mall = after.maps.find((m: { name: string }) => m.name === "Mall");
 		expect(mall.offset).toEqual(suggested);
 		expect(mall.alignment.state).toBe("aligned");
-		expect(after.overrides.Mall).toMatchObject({ path: "ReplicatedStorage.assets.maps.Mall", by: "admin token" });
+		expect(after.overrides.Mall).toMatchObject({ path: "ReplicatedStorage.assets.maps.Mall", by: expect.stringMatching(/^key admin \(from env\) \(/) });
 		expect((await h.call("/v1/maps/Mall/override", { method: "DELETE", headers: bearer(ADMIN) })).status).toBe(200);
 		expect((await asJson(await h.call("/v1/maps", { headers: bearer(ADMIN) }))).overrides).toEqual({});
 	});
@@ -536,7 +536,7 @@ describe("the maps routes", () => {
 		expect(map).toMatchObject({ kind: "lobby", offset: [10, -2, 300], override: { offset: [10, -2, 300] }, alignment: { state: "unknown" } });
 		expect(list.overrides).toMatchObject({ [LOBBY]: { offset: [10, -2, 300] }, Lobby: { offset: [1, 1, 1] } });
 		expect((await h.call(lobby, { method: "DELETE", headers: bearer(ADMIN) })).status).toBe(200);
-		expect((await asJson(await h.call("/v1/maps", { headers: bearer(ADMIN) }))).overrides).toEqual({ Lobby: { offset: [1, 1, 1], by: "admin token", at: expect.any(Number) } });
+		expect((await asJson(await h.call("/v1/maps", { headers: bearer(ADMIN) }))).overrides).toEqual({ Lobby: { offset: [1, 1, 1], by: expect.stringMatching(/^key admin \(from env\) \(/), at: expect.any(Number) } });
 		expect((await h.call("/v1/maps/Lobby/override", { method: "DELETE", headers: bearer(ADMIN) })).status).toBe(200);
 	});
 

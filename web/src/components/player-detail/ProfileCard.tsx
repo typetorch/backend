@@ -10,7 +10,7 @@ import { Link } from "react-router";
 import { UserIdLink } from "@/components/Identity";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
-import { isReadOnly, useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import { fmtInt, fmtMinutes, fmtTime } from "@/lib/format";
 import type { PlayerBans, PlayerProfile, PlayerStatsResult } from "@/lib/types";
 import { BanBadge } from "./BansView";
@@ -66,7 +66,7 @@ export function ProfileCard({
 	const title = p?.displayName ?? p?.name ?? (uid !== undefined ? `UserId ${uid}` : "Player");
 	const t = stats?.totals;
 	// The player's notifications (consent, sends, intents) are an owner route: the read-only role doesn't get the link.
-	const owner = !isReadOnly(useAuth());
+	const owner = allows(useAuth(), "sensitive:read");
 	const value = (v: ReactNode) => (statsLoading ? <Skeleton className="mt-1 h-4 w-16" /> : v);
 	return (
 		<div className="space-y-4">

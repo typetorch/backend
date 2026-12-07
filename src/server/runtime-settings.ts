@@ -23,14 +23,13 @@ import { isHttpsUrl, parseUserIds, type ServerConfig } from "./config.ts";
 import { staticUrlProblem } from "./safe-fetch.ts";
 import { checkDropRules, DROP_RULES_MAX, type ErrorDropRule } from "../errors/drop-rules.ts";
 import { ipAllowed, parseIpRules, type IpRule } from "./ipfilter.ts";
+import type { Permission } from "./permissions.ts";
 
 export const RUNTIME_SETTINGS_FILE = "runtime-settings.json";
 /** Audit entries kept (newest first). */
 export const AUDIT_MAX = 50;
 /** Addresses and ranges in the admin allow list. */
 export const ALLOW_LIST_MAX = 64;
-/** Roblox UserIds in the viewer list (the read-only `web` role). */
-export const VIEWERS_MAX = 200;
 /** PATCH bodies are small. */
 export const SETTINGS_BODY_MAX = 16 * 1024;
 
@@ -49,8 +48,6 @@ export interface RuntimeValues {
 	/** [] = any address may reach the admin side. */
 	adminAllowIps: string[];
 	tokenLogin: boolean;
-	/** Roblox UserIds who sign in as read-only viewers (the `web` role); owners (the access list) are admins regardless. */
-	webViewers: number[];
 	ipPerMinute: number;
 	jobPerMinute: number;
 	/** Plans/35 D: raw/incoming bytes over which ingest answers busy (503); 0 = off. */
@@ -115,7 +112,6 @@ export type SettingDef =
 	| (BaseDef & { kind: "choice"; options: readonly string[] })
 	| (BaseDef & { kind: "levels"; options: readonly string[] })
 	| (BaseDef & { kind: "ips"; maxEntries: number })
-	| (BaseDef & { kind: "users"; maxEntries: number })
 	| (BaseDef & { kind: "switch" })
 	| (BaseDef & { kind: "number"; min: number; max: number; unit: string; zero?: string })
 	| (BaseDef & { kind: "alertRules" })
@@ -130,8 +126,7 @@ export const SETTINGS: readonly SettingDef[] = [
 	{ key: "alertWebhookLevels", env: "TYPETORCH_ALERT_WEBHOOK_LEVELS", group: "alerts", kind: "levels", options: ALERT_LEVELS, label: "Alert levels sent", help: "Which alert levels go to the webhook." },
 	{ key: "backendAlerts", env: BACKEND_ALERTS_ENV, group: "backendAlerts", kind: "alertRules", label: "Backend alert rules", help: "Alerts the backend raises from its own data (errors, players online, ingest, its own health, disk)." },
 	{ key: "adminAllowIps", env: "TYPETORCH_ADMIN_ALLOW_IPS", group: "access", kind: "ips", maxEntries: ALLOW_LIST_MAX, label: "Admin allow list", help: "Addresses and CIDR ranges that may reach the explorer and admin routes; empty = any address. Game routes stay open." },
-	{ key: "tokenLogin", env: "TYPETORCH_TOKEN_LOGIN", group: "access", kind: "switch", label: "Admin token login", help: "The explorer's paste-the-token login. The CLI's Bearer token works either way." },
-	{ key: "webViewers", env: "TYPETORCH_WEB_VIEWERS", group: "access", kind: "users", maxEntries: VIEWERS_MAX, label: "Viewers (read-only)", help: "Roblox UserIds who may sign in with Roblox and see everything but change nothing (the web role). Owners from the access list are admins either way." },
+	{ key: "tokenLogin", env: "TYPETORCH_TOKEN_LOGIN", group: "access", kind: "switch", label: "API key login", help: "Signing in to the explorer and the mobile app by pasting an API key (any key that reads). Keys used as a Bearer (the CLI, scripts) work either way." },
 	{ key: "ipPerMinute", env: "TYPETORCH_IP_PER_MINUTE", group: "limits", kind: "number", min: 100, max: 1_000_000, unit: "requests / min", label: "Ingest per address", help: "Game requests per address per minute (servers share egress addresses)." },
 	{ key: "jobPerMinute", env: "TYPETORCH_JOB_PER_MINUTE", group: "limits", kind: "number", min: 10, max: 100_000, unit: "requests / min", label: "Ingest per server", help: "Ingest batches per game server (JobId) per minute." },
 	{ key: "busyBytes", env: "TYPETORCH_BUSY_BYTES", group: "limits", kind: "number", min: 1024 * 1024, max: 1024 ** 4, zero: "off", unit: "bytes", label: "Busy: raw backlog", help: "Ingest answers 503 busy (with Retry-After, before reading the body) while the raw files waiting for the loader hold more than this. Game servers keep the batch and retry later. 0 = off." },
@@ -174,7 +169,6 @@ export const ENV_ONLY = [
 	"HOST",
 	"TYPETORCH_CENTRAL_LOGIN",
 	"TYPETORCH_CENTRAL_LOGIN_ISSUER",
-	"TYPETORCH_CENTRAL_LOGIN_UNBLESSED",
 	"TYPETORCH_CENTRAL_LOGIN_KIDS",
 	"TYPETORCH_CENTRAL_LOGIN_LABEL",
 	"TYPETORCH_ROBLOX_BROKER_CLIENT_ID",
@@ -184,6 +178,27 @@ export const ENV_ONLY = [
 ] as const;
 
 const BY_KEY = new Map<string, SettingDef>(SETTINGS.map((d) => [d.key, d]));
+
+/**
+ * The permission a PATCH needs per setting (S1): settings:write alone never changes who gets in, push notifications or
+ * how long data is kept. access:manage: the sign-in settings (token login, admin allow list) and the API key settings
+ * (rate per key, what support keys read); notify:manage: notify.*; data:manage: the retention settings (except the error
+ * drop rules, which the Errors page edits); settings:write: the rest (alerts, ingest limits, drop rules).
+ */
+export function settingPermission(key: RuntimeKey): Permission {
+	const def = BY_KEY.get(key);
+	if (!def) return "settings:write";
+	if (def.group === "access" || def.group === "keys") return "access:manage";
+	if (def.group === "notify") return "notify:manage";
+	if (def.group === "retention" && def.key !== "errorDropRules") return "data:manage";
+	return "settings:write";
+}
+
+/** The setting names a PATCH body touches (`notify.kinds.<kind>.enabled` counts as notify.kinds); unknown names as given. */
+export function touchedSettings(body: unknown): string[] {
+	if (!isRecord(body)) return [];
+	return [...new Set(Object.keys(body).map((k) => (NOTIFY_KIND_KEY.test(k) ? "notify.kinds" : k)))];
+}
 
 /** A refused change: 400 = the value is wrong, 409 = a guard (or the feature is off). The message never holds a secret. */
 export class SettingsError extends Error {
@@ -306,16 +321,6 @@ export function checkSetting(def: SettingDef, raw: unknown, base?: unknown): Run
 		}
 		case "ips":
 			return parseAllowList(def, raw);
-		case "users": {
-			if (typeof raw === "string" ? raw.length > 8192 : !Array.isArray(raw)) {
-				throw new SettingsError(`${def.key} is a list of Roblox UserIds (an array of numbers, or one string separated by commas), [] for none`, 400, def.key);
-			}
-			try {
-				return parseUserIds(raw as string | unknown[], def.maxEntries);
-			} catch (error) {
-				throw new SettingsError(`${def.key}: ${(error as Error).message}`, 400, def.key);
-			}
-		}
 		case "switch":
 			if (typeof raw !== "boolean") throw new SettingsError(`${def.key} is true or false`, 400, def.key);
 			return raw;
@@ -375,7 +380,6 @@ export function envValues(config: ServerConfig): RuntimeValues {
 		alertWebhookLevels: ALERT_LEVELS.filter((l) => config.alertWebhookLevels.has(l)),
 		adminAllowIps: config.adminAllowIps?.map((r) => r.text) ?? [],
 		tokenLogin: config.tokenLogin,
-		webViewers: [...config.webViewers],
 		ipPerMinute: config.ipPerMinute,
 		jobPerMinute: config.jobPerMinute,
 		busyBytes: config.busyBytes,
@@ -424,6 +428,8 @@ export class RuntimeSettings {
 	private readonly fallbackSource: Record<RuntimeKey, "env" | "default">;
 	private readonly clock: () => number;
 	private readonly log: (line: string) => void;
+	private legacyViewerIds: number[] = [];
+	private legacyViewersInFile = false;
 
 	constructor(options: RuntimeSettingsOptions) {
 		this.file = options.file;
@@ -455,6 +461,8 @@ export class RuntimeSettings {
 		const before = SETTINGS.map((d) => JSON.stringify(this.get(d.key)));
 		this.stored = {};
 		this.auditList = [];
+		this.legacyViewerIds = [];
+		this.legacyViewersInFile = false;
 		this.load();
 		this.refresh();
 		return SETTINGS.filter((d, i) => JSON.stringify(this.get(d.key)) !== before[i]).map((d) => d.key);
@@ -474,9 +482,22 @@ export class RuntimeSettings {
 		return this.allowRules;
 	}
 
-	/** Whether this Roblox user is on the viewer list (the read-only web role). */
-	isViewer(userId: number): boolean {
-		return this.get("webViewers").includes(userId);
+	/** The old Viewers list still in the file (plans/38 moves it into users once; app.ts migrateLegacyAccess); undefined when it has none. */
+	legacyViewers(): number[] | undefined {
+		return this.legacyViewersInFile ? [...this.legacyViewerIds] : undefined;
+	}
+
+	/** Takes the old Viewers list out of the file, after the migration (the audit list and the other values stay). */
+	dropLegacyViewers(): void {
+		if (!this.legacyViewerIds.length && !this.legacyViewersInFile) return;
+		this.legacyViewerIds = [];
+		this.legacyViewersInFile = false;
+		if (!this.enabled) return;
+		try {
+			this.write(this.stored, this.auditList);
+		} catch (error) {
+			this.log(`runtime settings: could not take the old Viewers list out of ${RUNTIME_SETTINGS_FILE} (${(error as NodeJS.ErrnoException).code ?? (error as Error).name}); it is ignored either way`);
+		}
 	}
 
 	/** Keys saved from the dashboard (names only: for the startup line). */
@@ -501,7 +522,7 @@ export class RuntimeSettings {
 				source: this.source(def.key),
 				...(def.kind === "choice" || def.kind === "levels" ? { options: [...def.options] } : {}),
 				...(def.kind === "number" ? { min: def.min, max: def.max, unit: def.unit, ...(def.zero ? { zero: def.zero } : {}) } : {}),
-				...(def.kind === "ips" || def.kind === "users" || def.kind === "kindSwitches" || def.kind === "names" ? { maxEntries: def.maxEntries } : {}),
+				...(def.kind === "ips" || def.kind === "kindSwitches" || def.kind === "names" ? { maxEntries: def.maxEntries } : {}),
 				...(def.kind === "alertRules" ? { rules: rulesMeta() } : {}),
 			};
 			if (def.kind === "secret") return { ...meta, set: this.get(def.key) !== "", fallbackSet: this.fallback[def.key] !== "" };
@@ -546,18 +567,18 @@ export class RuntimeSettings {
 				);
 			}
 		}
-		// Guard: the token login goes off only when Roblox sign-in works and the caller is using it right now.
+		// Guard: the API key login goes off only when Roblox sign-in works and the caller is using it right now.
 		const wasOn = this.get("tokenLogin");
 		if (wasOn && !after("tokenLogin")) {
 			if (!ctx.robloxSignIn) {
 				throw new SettingsError(
-					"refused: turning the token login off needs Sign in with Roblox (ROBLOX_OAUTH_CLIENT_ID, ROBLOX_OAUTH_CLIENT_SECRET and TYPETORCH_PUBLIC_URL on Coolify), or nobody could sign in to the explorer",
+					"refused: turning the API key login off needs Sign in with Roblox (ROBLOX_OAUTH_CLIENT_ID, ROBLOX_OAUTH_CLIENT_SECRET and TYPETORCH_PUBLIC_URL on Coolify), or nobody could sign in to the explorer",
 					409,
 					"tokenLogin",
 					"token-login",
 				);
 			}
-			if (!ctx.robloxSession) throw new SettingsError("refused: sign in with Roblox first, then turn the token login off from that session", 409, "tokenLogin", "token-login");
+			if (!ctx.robloxSession) throw new SettingsError("refused: sign in with Roblox first, then turn the API key login off from that session", 409, "tokenLogin", "token-login");
 		}
 
 		const changed = SETTINGS.map((d) => d.key).filter((k) => Object.hasOwn(this.stored, k) !== Object.hasOwn(next, k) || JSON.stringify(this.stored[k]) !== JSON.stringify(next[k]));
@@ -617,6 +638,16 @@ export class RuntimeSettings {
 		if (!isRecord(parsed)) return;
 		const values = isRecord(parsed.values) ? parsed.values : {};
 		for (const [name, raw] of Object.entries(values)) {
+			if (name === "webViewers") {
+				// The old Viewers list (plans/38): read once for the migration into users, never a setting again.
+				this.legacyViewersInFile = true;
+				try {
+					this.legacyViewerIds = parseUserIds(Array.isArray(raw) || typeof raw === "string" ? (raw as string | unknown[]) : [], 1000);
+				} catch {
+					this.legacyViewerIds = [];
+				}
+				continue;
+			}
 			const def = BY_KEY.get(name);
 			if (!def) {
 				this.log(`runtime settings: ignored the stored ${safeName(name)} (not a setting)`);

@@ -10,13 +10,13 @@
 import { useMemo } from "react";
 import { PageHeader } from "@/components/common";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { isReadOnly, useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import { colorFor, isPlaced, LIVE_DELAY_MS, type LiveDot, playersAt, renderTime } from "@/lib/live-map";
 import { type LiveServer, useLiveMap, useTicker } from "@/lib/live-streams";
 import { LiveMap, type LiveGroup } from "./live/LiveMap";
 import { JobLink } from "./server/shared";
 
-export const LIVE_READ_ONLY_TEXT = "The live map shows players' names and positions: owners only.";
+export const LIVE_READ_ONLY_TEXT = "The live map shows players' names and positions: it needs a role with fleet:debug.";
 
 /** Every server's dots at the page's clock `now`, coloured per server (exported for the tests). */
 export function liveDots(servers: readonly LiveServer[], now: number): LiveDot[] {
@@ -33,7 +33,7 @@ export function liveDots(servers: readonly LiveServer[], now: number): LiveDot[]
 }
 
 export default function LivePage() {
-	const readOnly = isReadOnly(useAuth());
+	const readOnly = !allows(useAuth(), "fleet:debug");
 	const live = useLiveMap(!readOnly);
 	const now = useTicker(live.servers.length > 0);
 	const dots = useMemo(() => liveDots(live.servers, now), [live.servers, now]);
@@ -62,7 +62,7 @@ export default function LivePage() {
 			/>
 			{readOnly ? (
 				<Alert>
-					<AlertTitle>Owners only</AlertTitle>
+					<AlertTitle>Needs fleet:debug</AlertTitle>
 					<AlertDescription>{LIVE_READ_ONLY_TEXT}</AlertDescription>
 				</Alert>
 			) : (

@@ -11,7 +11,7 @@ import { QueryState } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { api } from "@/lib/api";
-import { isReadOnly, useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import { FeedbackList } from "@/pages/feedback/shared";
 import { PlayerView as NotifyPlayerView } from "@/pages/notifications/PlayerPanel";
 import { describeRange } from "@/lib/filters";
@@ -85,7 +85,7 @@ export function PlayerDetail({ pid }: { pid: string }) {
 	const profile = useQuery({ queryKey: ["player-profile", pid], queryFn: ({ signal }) => api.playerProfile(pid, signal), retry: false, staleTime: 5 * 60_000 });
 	const bans = usePlayerBans(pid);
 	// Notifications are an owner route: the read-only role doesn't get the button.
-	const owner = !isReadOnly(useAuth());
+	const owner = allows(useAuth(), "sensitive:read");
 	const p = profile.data;
 	const robloxName = p?.name ? (p.displayName && p.displayName !== p.name ? `${p.displayName} (@${p.name})` : `@${p.name}`) : undefined;
 	const buttons = VIEW_BUTTONS.filter((b) => b.id !== "notifications" || owner);

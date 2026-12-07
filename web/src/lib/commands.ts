@@ -12,15 +12,18 @@ import { CalendarRange, FilterX, Link2, LogOut, Monitor, RefreshCw, SunMoon, Use
 import { useEffect } from "react";
 import { DEFAULT_RANGE, FILTER_KEYS, RANGE_LABELS, RANGE_PRESETS, type FilterState } from "./filters";
 import { canSee, NAV, NAV_GROUPS } from "./nav";
+import { can } from "./permissions";
 import { anchorOf, SECTION_PAGES, SECTIONS } from "./sections";
 import type { Theme } from "./theme";
-import type { AuthInfo } from "./types";
+import type { AuthInfo, Permission } from "./types";
 
 export interface CommandContext {
 	pathname: string;
 	/** The current query string ("?range=7d&pid=..." or ""). */
 	search: string;
 	role?: AuthInfo["role"];
+	/** Plans/38: what the session may do (absent from an older backend: the role decides). */
+	permissions?: Permission[];
 	/** Signed in with the session cookie (so Sign out means something; a proxy's Bearer token can't sign out). */
 	cookieSession: boolean;
 	/** The current page shows the shared filter bar. */
@@ -186,7 +189,7 @@ export function builtinCommands(): Command[] {
 		group: "Pages",
 		icon: item.icon,
 		keywords: ["go", "open", "page", item.path, groupOf.get(item.path) ?? ""].filter(Boolean),
-		when: (ctx) => canSee(item, ctx.role ? { role: ctx.role } : null),
+		when: (ctx) => canSee(item, ctx.role ? { role: ctx.role, ...(ctx.permissions ? { permissions: ctx.permissions } : {}) } : null),
 		run: (ctx) => ctx.navigate(withFilters(item.path, ctx.search)),
 	}));
 	// Every page's sections, tabs and chart views (lib/sections.ts): open the page there and scroll to it.
@@ -202,7 +205,11 @@ export function builtinCommands(): Command[] {
 			searchOnly: true,
 			weight: 0.6,
 			keywords: [item?.label ?? "", ...(s.keywords ?? [])].filter(Boolean),
-			when: (ctx) => (!item || canSee(item, ctx.role ? { role: ctx.role } : null)) && (!s.ownerOnly || ctx.role === "admin"),
+			when: (ctx) => {
+				const auth = ctx.role ? { role: ctx.role, ...(ctx.permissions ? { permissions: ctx.permissions } : {}) } : null;
+				if (item && !canSee(item, auth)) return false;
+				return s.permission ? can(auth, s.permission) : !s.ownerOnly || ctx.role === "admin";
+			},
 			run: (ctx) => ctx.navigate(`${withFilters(s.path, ctx.search, s.params)}${anchor ? `#${anchor}` : ""}`),
 		};
 	});

@@ -16,7 +16,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import { isReadOnly, useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import { fmtInt, fmtTime } from "@/lib/format";
 import { useFilters, useParam } from "@/lib/hooks";
 import { SAVED_QUERY_CHARTS, type SavedQuery, type SavedQueryChart, type SqlResult } from "@/lib/types";
@@ -250,7 +250,7 @@ function SavedBar({
 }
 
 function AdHocSql() {
-	const readOnly = isReadOnly(useAuth());
+	const readOnly = !allows(useAuth(), "queries:write");
 	const [savedParam, setSaved] = useParam("saved");
 	const list = useQuery({ queryKey: ["saved-queries"], queryFn: ({ signal }) => api.savedQueries(signal), retry: false, staleTime: 30_000 });
 	const selected = list.data?.find((q) => String(q.id) === savedParam);

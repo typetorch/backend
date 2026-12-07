@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { HealthBadge } from "@/components/HealthReasons";
 import { CountryCode, countryCounts, GeoCredit, hasLocation, isIpEstimate, LocationLabel, locationText, networkText, placeText, type CountryCount } from "@/components/ServerLocation";
 import { api } from "@/lib/api";
-import { isReadOnly, useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import { fmtAgo, fmtDuration, fmtInt, fmtNum, fmtTime, plural, shortId } from "@/lib/format";
 import { useParam } from "@/lib/hooks";
 import type { FleetAlert, FleetReportResult, FleetReports, FleetServer, FleetServers, GameColumn, GoneServer, ServerBudget } from "@/lib/types";
@@ -378,7 +378,7 @@ export function serverColumns(readOnly: boolean, game: readonly GameColumn[] = [
 }
 
 function Servers({ data }: { data: FleetServers }) {
-	const readOnly = isReadOnly(useAuth());
+	const readOnly = !allows(useAuth(), "sensitive:read");
 	// Plans/34: the game's columns (backends before it answer 404: none).
 	const declared = useQuery({ queryKey: ["fleet", "columns"], queryFn: ({ signal }) => api.fleetColumns(signal), retry: false, staleTime: 30_000, refetchInterval: 60_000 });
 	const game = declared.data ?? NO_GAME_COLUMNS;

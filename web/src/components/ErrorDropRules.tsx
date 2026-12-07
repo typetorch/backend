@@ -2,7 +2,7 @@
  * The Errors page's drop rules (backend: src/errors/drop-rules.ts, runtime setting `errorDropRules`): filter expressions
  * whose matching error logs are dropped when they arrive, never stored. The list shows each rule's drops since the
  * server started; the editor previews, as you type, which stored error kinds a rule would have caught. Saving goes
- * through PATCH /v1/admin/settings (owners); viewers see the list read-only.
+ * through PATCH /v1/admin/settings (settings:write); users with the viewer role see the list read-only.
  */
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";

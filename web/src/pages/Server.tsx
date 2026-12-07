@@ -23,7 +23,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
-import { isReadOnly, useAuth } from "@/lib/auth";
+import { allows, useAuth } from "@/lib/auth";
 import { fmtAgo, fmtDuration, fmtInt, fmtTime, shortId } from "@/lib/format";
 import { useParam } from "@/lib/hooks";
 import { useServerStreams } from "@/lib/live-streams";
@@ -66,7 +66,7 @@ export const CONNECTING_TEXT = "Connecting: the server picks this up at its next
 /** Plans/25 "Instant wake": the backend sent the server a wake message (the watch reply's `wake`). */
 export const WAKING_TEXT = "Waking server...";
 /** The read-only web role: no debug session (the backend refuses its watches and commands). */
-export const READ_ONLY_TEXT = "Read-only session: remote debug needs an owner.";
+export const READ_ONLY_TEXT = "Read-only session: remote debug needs fleet:debug.";
 
 /** How the session looks from here: the backend's view, the last watch reply, and whether an answer came lately. */
 export function sessionState(
@@ -229,7 +229,7 @@ function ServerView({ job }: { job: string }) {
 	const live = d?.state === "live";
 	// The read-only web role sees the server (its heartbeats, the audit) but opens no debug session: a watch wakes the
 	// server and a fetch runs a command on it, and the backend refuses both to that role.
-	const readOnly = isReadOnly(useAuth());
+	const readOnly = !allows(useAuth(), "fleet:debug");
 	const watch = useServerWatch(job, live && !readOnly);
 	const [answeredAt, setAnsweredAt] = useState<number | undefined>();
 	const onAnswer = useCallback(() => setAnsweredAt(Date.now()), []);

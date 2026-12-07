@@ -7,7 +7,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { FLEET_AUDIT_BODY_MAX, FLEET_AUDIT_PER_JOB_MINUTE, FLEET_AUDIT_PER_KEY_MINUTE, FLEET_AUDIT_TEXT, parseFleetAudit } from "../src/fleet/audit.ts";
 import { AUDIT_DETAILS_MAX } from "../src/server/audit.ts";
-import { ADMIN, API, T0, asJson, bearer, harness, type Harness } from "./harness.ts";
+import { ADMIN, API, T0, asJson, bearer, harness, type Harness, setOwners } from "./harness.ts";
 
 const OWNER = 4004;
 const VIEWER = 5005;
@@ -49,7 +49,8 @@ describe("POST /v1/fleet/audit", () => {
 	const entries = async (query = "?action=fleet.run_luau"): Promise<Entry[]> => (await asJson(await h.call(`/v1/admin/audit${query}`, { headers: bearer(ADMIN) }))).entries as Entry[];
 
 	beforeAll(async () => {
-		h = await harness({ TYPETORCH_PARTS: "fleet", TYPETORCH_OWNERS: String(OWNER), TYPETORCH_WEB_VIEWERS: String(VIEWER) });
+		h = await harness({ TYPETORCH_PARTS: "fleet", TYPETORCH_WEB_VIEWERS: String(VIEWER) });
+		expect(await setOwners(h, [OWNER])).toBe(200);
 		web = { cookie: `tt_session=${h.app.sessions.create({ kind: "roblox", userId: VIEWER, name: "Viewer" }, "web")}` };
 		owner = { cookie: `tt_session=${h.app.sessions.create({ kind: "roblox", userId: OWNER, name: "Owner" }, "admin")}` };
 		for (const role of ["game", "lookup", "admin"]) {
@@ -81,7 +82,7 @@ describe("POST /v1/fleet/audit", () => {
 		const got = await entries();
 		expect(got.length).toBe(before + 3);
 		// The actor is the key, never the claimed user.
-		expect(got[0]).toMatchObject({ actor: "api key", actorKind: "api-key", role: "game", via: "bearer", userId: null });
+		expect(got[0]).toMatchObject({ actor: expect.stringContaining("key fleet (from env)"), actorKind: "api-key", role: "game", via: "bearer", userId: null });
 		expect(got[1]?.actor).toBe(`key game-key (${keys.game?.id})`);
 		expect((await h.call("/v1/fleet/audit", { headers: bearer(API) })).status).toBe(405);
 	});

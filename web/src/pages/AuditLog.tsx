@@ -1,7 +1,7 @@
 /**
- * The audit log (owners only; the backend README's "Audit log"): who did what on the admin side, newest first. Sign-ins
+ * The audit log (sensitive:read; the backend README's "Audit log"): who did what on the admin side, newest first. Sign-ins
  * (and failed ones, with the address), sign-outs, lockouts, settings changes with their old and new values (the webhook
- * only as set / not set), owner and viewer changes, trusted browsers, alert acks, erasure, backups, remote debug and
+ * only as set / not set), API key, role and user changes, trusted browsers, alert acks, erasure, backups, remote debug and
  * release starts. Filters by actor, action and outcome (kept in the URL, so a link opens the same view); older entries
  * a page at a time. The backend redacts secrets before anything is stored.
  */
@@ -24,7 +24,7 @@ const OUTCOMES: AuditEntry["outcome"][] = ["ok", "failed", "refused"];
 /** "a -> b" for a value in a change. */
 const shown = (v: unknown) => (Array.isArray(v) ? v.join(", ") || "none" : typeof v === "string" ? v || '""' : JSON.stringify(v));
 
-/** One line about what an entry changed: the settings with old -> new, owners added and removed, else its details. */
+/** One line about what an entry changed: the settings with old -> new, the CLI's owner sync (access.owners), else its details. */
 export function auditSummary(e: Pick<AuditEntry, "action" | "details">): string {
 	const d = e.details ?? {};
 	if (e.action === "settings.change" && Array.isArray(d.changes)) {
@@ -126,7 +126,7 @@ export default function AuditLog() {
 		<div className="space-y-4">
 			<PageHeader
 				title="Audit log"
-				description={`Who did what on the admin side: sign-ins, settings, owners and viewers, trusted browsers, alert acks, erasure, backups.${keepDays ? ` Kept ${fmtInt(keepDays)} days.` : ""} Secrets are never recorded.`}
+				description={`Who did what on the admin side: sign-ins, settings, API keys, roles and users, trusted browsers, alert acks, erasure, backups.${keepDays ? ` Kept ${fmtInt(keepDays)} days.` : ""} Secrets are never recorded.`}
 			/>
 			<div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
 				<FilterSelect label="Actor" value={filters.actor} options={(facets?.actors ?? []).map((a) => ({ value: a.actor, label: `${a.actor} (${fmtInt(a.entries)})` }))} onChange={(v) => setFilter("actor", v)} />

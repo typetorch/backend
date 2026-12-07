@@ -8,6 +8,7 @@
  * sections.test.ts fails when a page path, a title or an anchor is not in the code any more.
  */
 import { NAV } from "./nav";
+import type { Permission } from "./types";
 
 export interface PageSection {
 	/** The page (a nav item's path). */
@@ -22,6 +23,8 @@ export interface PageSection {
 	keywords?: string[];
 	/** Only owner / admin sessions see it (a tab the viewer role doesn't get). */
 	ownerOnly?: boolean;
+	/** Plans/38: only sessions holding this permission see it (wins over `ownerOnly`). */
+	permission?: Permission;
 }
 
 /** "Planned, by why" -> "planned-by-why". */
@@ -49,7 +52,7 @@ export const SECTIONS: PageSection[] = [
 		{ title: "New players", keywords: ["chart", "daily", "new users"] },
 		{ title: "Sessions", keywords: ["chart", "daily"] },
 		{ title: "Playtime (hours)", keywords: ["chart", "daily"] },
-		{ title: "Storage", keywords: ["disk", "duckdb", "space"], ownerOnly: true },
+		{ title: "Storage", keywords: ["disk", "duckdb", "space"], ownerOnly: true, permission: "sensitive:read" },
 	]),
 	...page("/players", [{ title: "Churn risk", keywords: ["leaving", "at risk", "churn"] }]),
 	...page("/flow", [
@@ -80,18 +83,18 @@ export const SECTIONS: PageSection[] = [
 		{ title: "From prompt to back in game", params: NOTIFY("funnel"), keywords: ["funnel", "open rate"] },
 		{ title: "Sends and opens", params: NOTIFY("funnel") },
 		{ title: "Opt-in prompt by spot", params: NOTIFY("funnel"), keywords: ["optin", "consent"] },
-		tab("Notifications: Inbox", NOTIFY("inbox"), { ownerOnly: true }),
-		tab("Notifications: Subscribers", NOTIFY("subscribers"), { ownerOnly: true }),
-		{ title: "Who can get notifications", params: NOTIFY("subscribers"), ownerOnly: true, keywords: ["subscribers", "opted in"] },
+		tab("Notifications: Inbox", NOTIFY("inbox"), { ownerOnly: true, permission: "sensitive:read" }),
+		tab("Notifications: Subscribers", NOTIFY("subscribers"), { ownerOnly: true, permission: "sensitive:read" }),
+		{ title: "Who can get notifications", params: NOTIFY("subscribers"), ownerOnly: true, permission: "sensitive:read", keywords: ["subscribers", "opted in"] },
 		tab("Notifications: Kinds", NOTIFY("kinds")),
 		tab("Notifications: Queue & errors", NOTIFY("queue")),
 		{ title: "Failures", params: NOTIFY("queue"), keywords: ["notification errors"] },
 		{ title: "Planned, by why", params: NOTIFY("queue") },
 		{ title: "Skipped, by why", params: NOTIFY("queue") },
 		{ title: "Queue history", params: NOTIFY("queue") },
-		tab("Notifications: Settings", NOTIFY("settings"), { ownerOnly: true }),
-		{ title: "Sending", params: NOTIFY("settings"), ownerOnly: true, keywords: ["pause", "dry run"] },
-		{ title: "Send a test", params: NOTIFY("settings"), ownerOnly: true, keywords: ["test notification"] },
+		tab("Notifications: Settings", NOTIFY("settings"), { ownerOnly: true, permission: "notify:manage" }),
+		{ title: "Sending", params: NOTIFY("settings"), ownerOnly: true, permission: "notify:manage", keywords: ["pause", "dry run"] },
+		{ title: "Send a test", params: NOTIFY("settings"), ownerOnly: true, permission: "notify:manage", keywords: ["test notification"] },
 	]),
 	...page("/feedback", [{ title: "Trend", keywords: ["feedback trend", "rating"] }]),
 	...page("/first-session", [
@@ -185,18 +188,23 @@ export const SECTIONS: PageSection[] = [
 	]),
 	...page("/query", [tab("Named query", { tab: "named" }), tab("SQL", { tab: "sql" }, { keywords: ["duckdb", "raw"] })]),
 	...page("/settings", [
-		{ title: "Alerts", keywords: ["webhook", "settings"] },
-		{ title: "Backend alerts" },
-		{ title: "Access", keywords: ["owners", "sign in"] },
-		{ title: "Rate limits" },
-		{ title: "Retention and error budgets", keywords: ["keep days"] },
-		{ title: "API keys", keywords: ["tokens"] },
-		{ title: "Notifications", anchor: "notifications", keywords: ["notification settings"] },
-		{ title: "Recent changes", keywords: ["settings history"] },
-		{ title: "Backups and disk", keywords: ["backup"] },
-		{ title: "Sign in with typetorch.dev", keywords: ["central login"] },
-		{ title: "Migration" },
-		{ title: "Mobile app sessions", keywords: ["devices"] },
+		tab("Users", { tab: "users" }, { permission: "access:manage", keywords: ["access", "add user"] }),
+		tab("Roles", { tab: "roles" }, { permission: "access:manage", keywords: ["access", "permissions"] }),
+		tab("API keys", { tab: "keys" }, { permission: "access:manage", keywords: ["access", "tokens", "regenerate"] }),
+		tab("Sign-in", { tab: "signin" }, { keywords: ["api key login", "token login", "typetorch.dev", "central login"] }),
+		{ title: "Where from", params: { tab: "signin" }, permission: "sensitive:read", keywords: ["allow list", "allowed addresses", "ip"] },
+		{ title: "App sign-ins", params: { tab: "signin" }, permission: "access:manage", keywords: ["devices", "phones", "mobile app sessions"] },
+		tab("Server config", { tab: "server" }, { permission: "sensitive:read" }),
+		{ title: "Traffic limits", params: { tab: "server" }, permission: "sensitive:read", keywords: ["rate limits"] },
+		{ title: "How long data is kept", params: { tab: "server" }, permission: "sensitive:read", keywords: ["keep days", "retention"] },
+		{ title: "Advanced limits", params: { tab: "server" }, permission: "sensitive:read", keywords: ["error budgets", "busy"] },
+		{ title: "Environment variables", params: { tab: "server" }, permission: "sensitive:read", keywords: ["env", "coolify"] },
+		tab("Alerts", { tab: "alerts" }, { permission: "sensitive:read", keywords: ["webhook", "settings"] }),
+		{ title: "Alert me about", params: { tab: "alerts" }, permission: "sensitive:read", keywords: ["backend alerts", "alert rules"] },
+		tab("Notification settings", { tab: "notify" }, { permission: "sensitive:read", keywords: ["dry run"] }),
+		tab("Backups", { tab: "backups" }, { permission: "data:manage", keywords: ["disk", "download"] }),
+		{ title: "Move from another server", params: { tab: "backups" }, permission: "data:manage", keywords: ["migration"] },
+		tab("Activity", { tab: "activity" }, { permission: "sensitive:read", keywords: ["recent changes", "settings history"] }),
 	]),
 	...page("/backend", [
 		{ title: "Requests per second", keywords: ["rps"] },

@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { openSqlite } from "../src/fleet/db.ts";
 import { PINNED_MAX, SAVED_QUERIES_MAX, SavedQueryError, SavedQueryStore, parseSavedQuery } from "../src/server/saved-queries.ts";
-import { ADMIN, API, T0, asJson, bearer, harness, type Harness } from "./harness.ts";
+import { ADMIN, API, T0, asJson, bearer, harness, type Harness, setOwners } from "./harness.ts";
 
 const XT = { "x-typetorch": "1" };
 const JSON_TYPE = { "content-type": "application/json" };
@@ -70,7 +70,7 @@ describe("the routes and roles", () => {
 	beforeAll(async () => {
 		h = await harness({ TYPETORCH_WEB_VIEWERS: String(VIEWER) });
 		web = { cookie: `tt_session=${h.app.sessions.create({ kind: "roblox", userId: VIEWER, name: "ViewerName" }, "web")}` };
-		expect((await h.call("/v1/access", send("PUT", { seq: 1, owners: [77] }))).status).toBe(200);
+		expect(await setOwners(h, [77])).toBe(200);
 		ownerCookie = { cookie: `tt_session=${h.app.sessions.create({ kind: "roblox", userId: 77, name: "OwnerName" }, "admin")}` };
 	});
 	afterAll(() => h.close());
@@ -80,7 +80,7 @@ describe("the routes and roles", () => {
 		expect(created.status).toBe(201);
 		const { query } = await asJson(created);
 		expect(typeof query.id).toBe("number");
-		expect(query).toMatchObject({ name: "Top events", chart: "bar", pinned: false, createdBy: "admin token", updatedBy: "admin token", createdAt: new Date(T0).toISOString() });
+		expect(query).toMatchObject({ name: "Top events", chart: "bar", pinned: false, createdBy: expect.stringMatching(/^key admin \(from env\) \(/), updatedBy: expect.stringMatching(/^key admin \(from env\) \(/), createdAt: new Date(T0).toISOString() });
 		expect(JSON.stringify(query)).not.toContain(ADMIN);
 		expect(await asJson(await h.call(`/v1/saved-queries/${query.id}`, { headers: bearer(ADMIN) }))).toEqual({ query });
 
@@ -88,7 +88,7 @@ describe("the routes and roles", () => {
 		h.setNow(T0 + 60_000);
 		const edit = await h.call(`/v1/saved-queries/${query.id}`, send("PATCH", { pinned: true, chart: null }, { ...ownerCookie, ...XT, origin: "http://backend.test" }));
 		expect(edit.status).toBe(200);
-		expect((await asJson(edit)).query).toMatchObject({ pinned: true, chart: null, createdBy: "admin token", updatedBy: "roblox user 77 (OwnerName)", updatedAt: new Date(T0 + 60_000).toISOString() });
+		expect((await asJson(edit)).query).toMatchObject({ pinned: true, chart: null, createdBy: expect.stringMatching(/^key admin \(from env\) \(/), updatedBy: "roblox user 77 (OwnerName)", updatedAt: new Date(T0 + 60_000).toISOString() });
 		// Without the header, or from another site, a cookie can't change anything.
 		expect((await h.call(`/v1/saved-queries/${query.id}`, send("PATCH", { pinned: false }, ownerCookie))).status).toBe(403);
 		expect((await h.call(`/v1/saved-queries/${query.id}`, send("PATCH", { pinned: false }, { ...ownerCookie, ...XT, origin: "https://evil.example" }))).status).toBe(403);

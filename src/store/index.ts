@@ -28,7 +28,7 @@ export async function createStore(config: StoreConfig): Promise<Store> {
 /**
  * A store config from environment variables (names only; values are never printed):
  *   TYPETORCH_BACKEND_URL + TYPETORCH_ADMIN_TOKEN                     -> the TypeTorch backend (DuckDB)
- *   (TT_ANALYTICS_URL and TT_ANALYTICS_ADMIN_TOKEN still work for one release, with a warning on stderr)
+ *   (TT_ANALYTICS_URL and TT_ANALYTICS_ADMIN_TOKEN are no longer read: set alone they are an error naming the new name)
  *   CLOUDFLARE_ACCOUNT_ID + TT_BASIN_BUCKET + TT_BASIN_SQL_TOKEN      -> Basin (WRANGLER_BASIN_SQL_AUTH_TOKEN works too)
  * Optional: TT_BASIN_NAMESPACE. `backend` picks one when both are set.
  */

@@ -38,7 +38,8 @@ describe("openapi", () => {
 		expect(spec.paths["/v1/ingest"]?.post?.security).toEqual([{ apiKey: [] }]);
 		expect(spec.paths["/v1/identity/resolve"]?.get?.security).toEqual([{ adminToken: [] }, { session: [] }, { mobileToken: [] }, { lookupToken: [] }]);
 		expect(spec.paths["/v1/auth/mobile/refresh"]?.post?.security).toEqual([{ mobileToken: [] }]);
-		expect(spec.paths["/v1/access"]?.put?.security).toEqual([{ adminToken: [] }]);
+		expect(spec.paths["/v1/access"]?.put?.security).toEqual([{ adminToken: [] }, { session: [] }, { mobileToken: [] }]);
+		expect(spec.paths["/auth/bless"]?.post?.security ?? []).toEqual([]);
 		const query = spec.paths["/v1/query/{name}"]?.post as unknown as { parameters: { schema: { enum: string[] } }[] };
 		expect(query.parameters[0]?.schema.enum).toEqual(QUERY_NAMES);
 	});

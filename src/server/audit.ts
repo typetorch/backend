@@ -144,9 +144,8 @@ function safeName(raw: string): string {
 	return /^Roblox user \d+$/.test(raw) ? "" : raw.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 32);
 }
 
-/** The actor behind a session user: the admin token, or a Roblox UserId with its name (and whether typetorch.dev signed it in). */
+/** The actor behind a session user: an API key, or a Roblox UserId with its name (and whether typetorch.dev signed it in). */
 export function actorOfUser(user: SessionUser): AuditActor {
-	if (user.kind === "token") return { kind: "token", label: "admin token" };
 	if (user.kind === "key") return { kind: "api-key", label: `key ${user.name} (${user.id})` };
 	const name = safeName(user.name);
 	const kind = user.login === "typetorch.dev" ? "typetorch.dev" : "roblox";

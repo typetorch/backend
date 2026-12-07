@@ -81,7 +81,7 @@ export function planLocalRun(o: { gameDir?: string; env: Record<string, string |
 		TYPETORCH_TRUST_PROXY: "1",
 	};
 	// Old names in the shell would only add warnings; this run is configured by what is set below.
-	for (const name of Object.keys(serverEnv)) if (/^TT_(ANALYTICS|FLEET|SERVER)_/.test(name) || name === "TYPETORCH_FLEET_TOKEN" || name === "TYPETORCH_FLEET_INGEST_TOKEN") delete serverEnv[name];
+	for (const name of Object.keys(serverEnv)) if (/^TT_(ANALYTICS|FLEET|SERVER)_/.test(name) || name === "TYPETORCH_FLEET_TOKEN" || name === "TYPETORCH_FLEET_INGEST_TOKEN" || name === "TYPETORCH_FLEET_KEY" || name === "TYPETORCH_FLEET_KEY_PREVIOUS") delete serverEnv[name];
 	if (key) serverEnv.TYPETORCH_API_KEY = key;
 	else delete serverEnv.TYPETORCH_API_KEY;
 	if (admin) serverEnv.TYPETORCH_ADMIN_TOKEN = admin;

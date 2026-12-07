@@ -1,10 +1,11 @@
 /**
  * The backend alert rules on the Settings page (the backendAlerts runtime setting): a master switch, the repeat window and
- * the hourly cap, then each rule with its on/off, level and thresholds, and what it saw on the backend's last run (GET
+ * the hourly cap, then a row per rule with its switch and main threshold (the level and the rest under More), and what it saw on the backend's last run (GET
  * /v1/admin/alert-rules). The draft keeps typed numbers as text; `alertRulesChange` turns it into the value to save, or
  * says what blocks it.
  */
 import { useQuery } from "@tanstack/react-query";
+import { Switch } from "@/components/settings/parts";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -22,7 +23,6 @@ export interface AlertRulesDraft {
 
 const LEVELS: AlertLevelName[] = ["critical", "warning", "info"];
 const PICKED = "data-[state=on]:bg-primary data-[state=on]:text-primary-foreground";
-const GROUP_TITLES: Record<AlertRuleDef["group"], string> = { errors: "Errors", players: "Players online", ingest: "Analytics ingest", backend: "Backend health", disk: "Disk" };
 
 /** Why a typed threshold can't be saved, or null. */
 export function paramProblem(param: AlertParamDef, text: number | string): string | null {
@@ -58,35 +58,14 @@ export function alertRulesChange(meta: AlertRulesMeta, draft: AlertRulesDraft): 
 	return { value };
 }
 
-const STATE_BADGE: Record<AlertRulesStatus["rules"][number]["state"], { text: string; variant: "destructive" | "secondary" | "outline" }> = {
-	firing: { text: "Firing", variant: "destructive" },
-	ok: { text: "OK", variant: "secondary" },
-	waiting: { text: "Waiting", variant: "outline" },
-	off: { text: "Off", variant: "outline" },
-	unavailable: { text: "Unavailable", variant: "outline" },
-};
-
-function OnOff({ id, on, disabled, label, onChange }: { id?: string; on: boolean; disabled: boolean; label: string; onChange(on: boolean): void }) {
-	return (
-		<ToggleGroup id={id} type="single" variant="outline" size="sm" spacing={0} value={on ? "on" : "off"} disabled={disabled} onValueChange={(v) => v && onChange(v === "on")} aria-label={label}>
-			<ToggleGroupItem value="on" className={PICKED}>
-				On
-			</ToggleGroupItem>
-			<ToggleGroupItem value="off" className={PICKED}>
-				Off
-			</ToggleGroupItem>
-		</ToggleGroup>
-	);
-}
-
-function NumberField({ param, value, disabled, label, onChange }: { param: AlertParamDef; value: number | string; disabled: boolean; label: string; onChange(text: string): void }) {
+function NumberField({ param, value, short = false, disabled, label, onChange }: { param: AlertParamDef; value: number | string; short?: boolean; disabled: boolean; label: string; onChange(text: string): void }) {
 	const problem = paramProblem(param, value);
 	return (
-		<label className="flex flex-wrap items-center gap-1.5 text-xs" title={`${param.env}: ${fmtInt(param.min)} to ${fmtInt(param.max)}${param.zero ? `, 0 = ${param.zero}` : ""}`}>
-			<span className="text-muted-foreground">{param.label}</span>
+		<label className="flex flex-wrap items-center gap-1.5 text-xs" title={`${param.label} (${param.env}): ${fmtInt(param.min)} to ${fmtInt(param.max)}${param.zero ? `, 0 = ${param.zero}` : ""}`}>
+			{short ? null : <span className="text-muted-foreground">{param.label}</span>}
 			<Input
 				inputMode="numeric"
-				className="h-7 w-24 tabular-nums"
+				className="h-7 w-20 text-right tabular-nums"
 				aria-label={label}
 				aria-invalid={problem ? true : undefined}
 				value={String(value)}
@@ -98,49 +77,54 @@ function NumberField({ param, value, disabled, label, onChange }: { param: Alert
 	);
 }
 
-function RuleBlock({ rule, draft, status, disabled, onChange }: { rule: AlertRuleDef; draft: AlertRulesDraft["rules"][string]; status?: AlertRulesStatus["rules"][number] | undefined; disabled: boolean; onChange(next: AlertRulesDraft["rules"][string]): void }) {
-	const badge = status ? STATE_BADGE[status.state] : null;
+function Rule({ rule, draft, status, disabled, onChange }: { rule: AlertRuleDef; draft: AlertRulesDraft["rules"][string]; status?: AlertRulesStatus["rules"][number] | undefined; disabled: boolean; onChange(next: AlertRulesDraft["rules"][string]): void }) {
+	const field = (p: AlertParamDef, short: boolean) => (
+		<NumberField key={p.key} param={p} short={short} value={draft.params[p.key] ?? ""} disabled={disabled} label={`${rule.label}: ${p.label}`} onChange={(text) => onChange({ ...draft, params: { ...draft.params, [p.key]: text } })} />
+	);
+	const [first, ...others] = rule.params;
+	const bad = status?.state === "firing" || status?.state === "unavailable";
 	return (
-		<div className="space-y-2 rounded-md border p-3" data-rule={rule.id}>
-			<div className="flex flex-wrap items-center gap-2">
-				<span className="text-sm font-medium">{rule.label}</span>
-				{badge ? (
-					<Badge variant={badge.variant} title={status?.note}>
-						{badge.text}
-					</Badge>
-				) : null}
-				{rule.needs.includes("analytics") ? <Badge variant="outline">needs analytics</Badge> : null}
-				<span className="font-mono text-[11px] text-muted-foreground break-all">{rule.env}</span>
+		<div className="border-b py-2.5" data-rule={rule.id}>
+			<div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+				<div className="min-w-0 flex-1 basis-56">
+					<span className="text-sm font-medium" title={rule.env}>
+						{rule.label}
+					</span>
+					{bad ? (
+						<Badge className="ml-2" variant={status.state === "firing" ? "destructive" : "outline"} title={status.note}>
+							{status.state === "firing" ? "Firing" : "Unavailable"}
+						</Badge>
+					) : null}
+					<p className="text-xs text-muted-foreground">{rule.help}</p>
+				</div>
+				<div className="flex items-center gap-3">
+					{first && draft.on ? field(first, true) : null}
+					<Switch on={draft.on} disabled={disabled} label={rule.label} onChange={(on) => onChange({ ...draft, on })} />
+				</div>
 			</div>
-			<p className="text-xs text-muted-foreground">{rule.help}</p>
-			<div className="flex flex-wrap items-center gap-2">
-				<OnOff on={draft.on} disabled={disabled} label={`${rule.label} on or off`} onChange={(on) => onChange({ ...draft, on })} />
-				<ToggleGroup type="single" variant="outline" size="sm" spacing={0} value={draft.level} disabled={disabled} onValueChange={(v) => v && onChange({ ...draft, level: v as AlertLevelName })} aria-label={`${rule.label} level`}>
-					{LEVELS.map((l) => (
-						<ToggleGroupItem key={l} value={l} className={PICKED}>
-							{l}
-						</ToggleGroupItem>
-					))}
-				</ToggleGroup>
-			</div>
-			<div className="flex flex-wrap gap-x-4 gap-y-2">
-				{rule.params.map((p) => (
-					<NumberField
-						key={p.key}
-						param={p}
-						value={draft.params[p.key] ?? ""}
-						disabled={disabled}
-						label={`${rule.label}: ${p.label}`}
-						onChange={(text) => onChange({ ...draft, params: { ...draft.params, [p.key]: text } })}
-					/>
-				))}
-			</div>
-			{status && status.state !== "off" ? (
-				<p className="text-xs text-muted-foreground">
-					Last run: {status.note}
-					{status.lastRaisedAt ? `; last raised ${fmtAgo(status.lastRaisedAt)}` : ""}
-				</p>
-			) : null}
+			<details>
+				<summary className="w-fit cursor-pointer text-xs text-muted-foreground" aria-label={`More about ${rule.label}`}>
+					More
+				</summary>
+				<div className="space-y-2 pt-2">
+					<div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+						<ToggleGroup type="single" variant="outline" size="sm" spacing={0} value={draft.level} disabled={disabled} onValueChange={(v) => v && onChange({ ...draft, level: v as AlertLevelName })} aria-label={`${rule.label} level`}>
+							{LEVELS.map((l) => (
+								<ToggleGroupItem key={l} value={l} className={PICKED}>
+									{l}
+								</ToggleGroupItem>
+							))}
+						</ToggleGroup>
+						{others.map((p) => field(p, false))}
+					</div>
+					{status && status.state !== "off" ? (
+						<p className="text-xs text-muted-foreground">
+							Last run: {status.note}
+							{status.lastRaisedAt ? `; last raised ${fmtAgo(status.lastRaisedAt)}` : ""}
+						</p>
+					) : null}
+				</div>
+			</details>
 		</div>
 	);
 }
@@ -148,42 +132,35 @@ function RuleBlock({ rule, draft, status, disabled, onChange }: { rule: AlertRul
 export function BackendAlertRules({ meta, value, disabled, onChange }: { meta: AlertRulesMeta; value: AlertRulesDraft; disabled: boolean; onChange(next: AlertRulesDraft): void }) {
 	const status = useQuery({ queryKey: ["alert-rules"], queryFn: ({ signal }) => api.alertRules(signal), refetchInterval: 60_000, retry: false });
 	const byId = new Map((status.data?.rules ?? []).map((r) => [r.id, r]));
-	const groups = [...new Set(meta.rules.map((r) => r.group))];
 	return (
-		<div className="space-y-3">
-			<div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-				<OnOff id="setting-backendAlerts" on={value.on} disabled={disabled} label="Backend alerts on or off" onChange={(on) => onChange({ ...value, on })} />
-				{meta.general.map((g) => (
-					<NumberField
-						key={g.key}
-						param={g}
-						value={(value as unknown as Record<string, number | string>)[g.key] ?? ""}
-						disabled={disabled}
-						label={g.label}
-						onChange={(text) => onChange({ ...value, [g.key]: text })}
-					/>
-				))}
-			</div>
-			{status.data ? (
-				<p className="text-xs text-muted-foreground" role="status">
-					{status.data.lastRunAt ? `Checked ${fmtAgo(status.data.lastRunAt)} (every ${status.data.tickSeconds} s)` : "Not checked yet"}: {plural(status.data.raised, "alert")} raised
-					{status.data.throttled ? `, ${fmtInt(status.data.throttled)} over the hourly cap` : ""} since the start.
-				</p>
-			) : status.isError ? (
-				<p className="text-xs text-muted-foreground">The rules' state is not available here (backend alerts need the fleet part).</p>
-			) : null}
-			{groups.map((group) => (
-				<div key={group} className="space-y-2">
-					<div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{GROUP_TITLES[group]}</div>
-					{meta.rules
-						.filter((r) => r.group === group)
-						.map((rule) => {
-							const draft = value.rules[rule.id];
-							if (!draft) return null;
-							return <RuleBlock key={rule.id} rule={rule} draft={draft} status={byId.get(rule.id)} disabled={disabled} onChange={(next) => onChange({ ...value, rules: { ...value.rules, [rule.id]: next } })} />;
-						})}
+		<>
+			<div className="space-y-2 border-b py-3">
+				<div className="flex items-center justify-between gap-4">
+					<div className="min-w-0">
+						<div className="text-sm font-medium">All of these</div>
+						{status.data ? (
+							<p className="text-xs text-muted-foreground" role="status">
+								{status.data.lastRunAt ? `Checked ${fmtAgo(status.data.lastRunAt)}` : "Not checked yet"}. {plural(status.data.raised, "alert")} raised{status.data.throttled ? `, ${fmtInt(status.data.throttled)} over the hourly cap` : ""} since the start.
+							</p>
+						) : status.isError ? (
+							<p className="text-xs text-muted-foreground">The rules' state is not available here (they need the fleet part).</p>
+						) : null}
+					</div>
+					<Switch id="setting-backendAlerts" on={value.on} disabled={disabled} label="All alert rules" onChange={(on) => onChange({ ...value, on })} />
 				</div>
-			))}
-		</div>
+				<div className="flex flex-wrap gap-x-4 gap-y-2">
+					{meta.general.map((g) => (
+						<NumberField key={g.key} param={g} value={(value as unknown as Record<string, number | string>)[g.key] ?? ""} disabled={disabled} label={g.label} onChange={(text) => onChange({ ...value, [g.key]: text })} />
+					))}
+				</div>
+			</div>
+			<div className={value.on ? undefined : "opacity-60"}>
+				{meta.rules.map((rule) => {
+					const draft = value.rules[rule.id];
+					if (!draft) return null;
+					return <Rule key={rule.id} rule={rule} draft={draft} status={byId.get(rule.id)} disabled={disabled} onChange={(next) => onChange({ ...value, rules: { ...value.rules, [rule.id]: next } })} />;
+				})}
+			</div>
+		</>
 	);
 }

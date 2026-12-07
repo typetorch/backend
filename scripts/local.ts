@@ -111,7 +111,7 @@ else {
 	if (!(await answers(local))) throw new Error(`the backend didn't answer on ${local}`);
 	log(`backend running on ${local}`);
 }
-if (existsSync(join(root, "web", "dist", "index.html"))) log(`explorer: ${plan.publicUrl}  (sign in with the admin token from ${plan.file})`);
+if (existsSync(join(root, "web", "dist", "index.html"))) log(`explorer: ${plan.publicUrl}  (sign in with the API key TYPETORCH_ADMIN_TOKEN from ${plan.file})`);
 else log(yellow(`explorer not built, so ${plan.publicUrl} shows nothing yet: bun run web:build (once; needs web/ dependencies: bun run web:install)`));
 
 // 2. The quick tunnel.

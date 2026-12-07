@@ -913,7 +913,7 @@ export interface BanLog {
 	durationSeconds: number | null;
 	displayReason: string | null;
 	excludeAltAccounts: boolean;
-	/** Viewers get "hidden". */
+	/** A session without sensitive:read gets "hidden". */
 	by: { kind: "user"; uid: number } | { kind: "script" } | { kind: "unknown" } | { kind: "hidden" };
 	privateReason?: string | null;
 }
@@ -2383,29 +2383,51 @@ export interface DiskStatus {
 
 // Sign-in (GET /v1/auth/check) -----------------------------------------------------------------------------------------
 
-/** Who is signed in: the admin token, or a Roblox owner or viewer. */
-export type AuthUser = { kind: "token" } | { kind: "roblox"; userId: number; name: string; displayName?: string; avatar?: string; login?: "typetorch.dev" };
+/**
+ * Who is signed in: a Roblox user or an API key (plans/38). The env admin token is saved as the API key "admin (from env)",
+ * so signing in with it gives a key user too.
+ */
+export type AuthUser = { kind: "roblox"; userId: number; name: string; displayName?: string; avatar?: string; login?: "typetorch.dev" } | { kind: "key"; id: string; name: string };
 
-/** "admin" reads and manages; "web" is read-only (a Roblox viewer); "game" is the API key (no explorer). */
-export type AuthRole = "admin" | "web" | "game";
+/** "admin" holds every permission; "web" reads (and maybe more, see permissions); "game" is the fleet key (no explorer). */
+export type AuthRole = "admin" | "web" | "game" | "lookup";
+
+/** A permission (backend src/server/permissions.ts): `area:action`. */
+export type Permission =
+	| "ingest:write"
+	| "identity:resolve"
+	| "players:read"
+	| "players:ban"
+	| "explorer:read"
+	| "analytics:sql"
+	| "sensitive:read"
+	| "settings:write"
+	| "experiments:write"
+	| "notify:manage"
+	| "maps:manage"
+	| "queries:write"
+	| "fleet:debug"
+	| "data:manage"
+	| "access:manage";
 
 export interface AuthInfo {
 	ok: true;
 	role: AuthRole;
+	/** What this caller may do (plans/38). Absent from an older backend: the role decides then. */
+	permissions?: Permission[];
+	/** The caller's roles (plans/38). */
+	roles?: string[];
 	/** "cookie" = an explorer session; "bearer" = a token in the request (the dev proxy adds one). */
 	via: "bearer" | "cookie";
 	user?: AuthUser;
 	version?: string;
 	/** The TypeTorch Dashboard (the typetorch.dev broker's origin), while Sign in with typetorch.dev is on. */
 	dashboard?: string;
-	/** An owner signed in with typetorch.dev on a browser that was never trusted: read-only until it is (never for viewers). */
-	untrustedOwner?: boolean;
-	/** With untrustedOwner: whether the admin token can trust this browser here (POST /auth/device); else the CLI's bless. */
-	trustWithToken?: boolean;
 }
 
 /** Which logins the backend offers (the body of a 401 from the auth check). */
 export interface LoginOptions {
+	/** API key login (runtime setting `tokenLogin`, env TYPETORCH_TOKEN_LOGIN). */
 	token: boolean;
 	roblox: boolean;
 	/** Sign in with typetorch.dev (on unless the backend sets TYPETORCH_CENTRAL_LOGIN=off). */
@@ -2414,22 +2436,11 @@ export interface LoginOptions {
 	dashboard?: string;
 }
 
-/** A browser blessed for full admin through typetorch.dev (GET /v1/admin/devices). */
-export interface BlessedDevice {
-	id: string;
-	created: string;
-	used: string;
-	via: "admin token" | "signing key";
-	agent?: string;
-	/** This browser. */
-	current?: boolean;
-}
-
 /** A mobile app token (GET /v1/auth/mobile/tokens): who, which role, which device; never the token itself. */
 export interface MobileTokenView {
 	id: string;
 	device: string;
-	user: { kind: "token" } | { kind: "roblox"; userId: number; name: string; login?: "typetorch.dev" };
+	user: { kind: "key"; id: string; name: string } | { kind: "roblox"; userId: number; name: string; login?: "typetorch.dev" };
 	role: "admin" | "web";
 	createdAt: string;
 	expiresAt: string;
@@ -2450,9 +2461,6 @@ export interface CentralLoginInfo {
 	on: boolean;
 	issuer?: string;
 	fingerprint?: string;
-	/** TYPETORCH_CENTRAL_LOGIN_UNBLESSED: admin (the default: no trusted browser needed), web (read-only) or refuse. */
-	unblessed?: "admin" | "web" | "refuse";
-	blessKeys?: number;
 }
 
 // Error logs (GET /v1/errors) ------------------------------------------------------------------------------------------
@@ -2588,7 +2596,7 @@ export interface SavedQueryInput {
 
 /** "dashboard" = saved on the Settings page; "env" = the environment; "default" = neither (the built-in default). */
 export type SettingSource = "env" | "dashboard" | "default";
-export type SettingKind = "secret" | "choice" | "levels" | "ips" | "users" | "switch" | "number" | "alertRules" | "kindSwitches" | "names" | "dropRules";
+export type SettingKind = "secret" | "choice" | "levels" | "ips" | "switch" | "number" | "alertRules" | "kindSwitches" | "names" | "dropRules";
 
 /** One error drop rule (backend src/errors/drop-rules.ts). */
 export interface ErrorDropRule {
@@ -2725,10 +2733,13 @@ export interface SettingsView {
 	robloxSignIn: boolean;
 	/** Sign in with typetorch.dev (missing on backends before it). */
 	centralLogin?: CentralLoginInfo;
-	/** On a save: the keys that changed, and browser token sessions ended (token login turned off). */
+	/** On a save: the keys that changed, and browser sessions made with an API key that ended (API key login turned off). */
 	changed?: string[];
 	sessionsEnded?: number;
 }
+
+/** PATCH /v1/admin/settings: the full view, or only what changed for a caller without sensitive:read. */
+export type SettingsSaved = SettingsView | { settings?: undefined; changed: string[]; sessionsEnded?: number };
 
 export interface TestAlertResult {
 	ok: boolean;
@@ -3011,8 +3022,12 @@ export interface MigrateStartInput {
 export interface AuditEntry {
 	id: number;
 	at: string;
-	/** "admin token", "roblox user <id> (<name>)", "typetorch.dev user <id> (<name>)", "api key", "anonymous", "server (scheduled)". */
+	/**
+	 * "key <name> (<id>)" (e.g. "key admin (from env) (<id>)"), "roblox user <id> (<name>)", "typetorch.dev user <id> (<name>)",
+	 * "anonymous", "server (scheduled)"; old entries may say "admin token".
+	 */
 	actor: string;
+	/** "token": old entries only (the admin token before it became an API key). */
 	actorKind: "token" | "roblox" | "typetorch.dev" | "api-key" | "roblox-webhook" | "anonymous" | "system";
 	userId: number | null;
 	role: "admin" | "web" | "game" | "none";
@@ -3127,4 +3142,93 @@ export interface ExplainResult {
 	change: number;
 	relative: number | null;
 	dimensions: { dimension: ExplainDimension; segments: ExplainSegment[]; total: number }[];
+}
+
+// Access: API keys, roles, users (plans/38) ---------------------------------------------------------------------------
+
+/**
+ * A key (GET /v1/admin/keys): never its secret or hash. Keys saved from the environment's tokens ("admin (from env)", ...)
+ * are listed like any other, carry `origin`, and are revocable (revoking locks that env value out).
+ */
+export interface AccessKey {
+	id: string;
+	name: string;
+	roles: string[];
+	permissions: Permission[];
+	/** The old role (plans/31), kept for older clients; "none" when no old role fits. */
+	role: string;
+	createdAt: string;
+	createdBy: string;
+	expiresAt: string | null;
+	lastUsedAt: string | null;
+	revokedAt: string | null;
+	/** Always false now (env keys are ordinary keys with `origin`); kept for older backends. */
+	builtIn: boolean;
+	/** Set on a key saved from an environment token. */
+	origin?: "env:admin" | "env:fleet" | "env:fleet-previous" | "env:lookup";
+	/** What the key is, in plain words (env keys). */
+	about?: string;
+	/** The old value of a regenerated key: the new key's id. It stops at `expiresAt`. */
+	replacedBy?: string;
+}
+
+/** POST /v1/admin/keys: the key itself, shown once. */
+export interface CreatedKey {
+	id: string;
+	key: string;
+	name: string;
+	roles: string[];
+	permissions: Permission[];
+	createdAt: string;
+	expiresAt: string | null;
+}
+
+/** POST /v1/admin/keys/<id>/regenerate: the new key, shown once, and the one it replaces. */
+export interface RegeneratedKey extends CreatedKey {
+	/** `env`: the environment variable that still holds the old value. */
+	replaced: { id: string; name: string; stopsAt: string; origin?: string; env?: string };
+	note?: string;
+}
+
+export interface AccessRole {
+	name: string;
+	description: string;
+	permissions: Permission[];
+	builtIn: boolean;
+	/** false for the fixed built-in roles (admin, fleet); the other built-ins have an editable permission set. */
+	editable: boolean;
+	/** Active keys and users in it. */
+	keys: number;
+	users: number;
+	createdAt: string | null;
+	createdBy: string | null;
+	updatedAt: string | null;
+}
+
+export interface PermissionInfo {
+	name: Permission;
+	description: string;
+}
+
+/** GET /v1/admin/roles. */
+export interface RoleList {
+	roles: AccessRole[];
+	permissions: PermissionInfo[];
+}
+
+/** Where a user row came from: added in the explorer (or the CLI's `users add`), the CLI's owner sync, or migrated once. */
+export type AccessUserSource = "explorer" | "cli" | "migrated";
+
+export interface AccessUser {
+	userId: number;
+	/** From Roblox; null when not known, missing on an older backend. */
+	name?: string | null;
+	displayName?: string | null;
+	avatar?: string | null;
+	roles: string[];
+	permissions: Permission[];
+	source: AccessUserSource;
+	note: string;
+	addedAt: string | null;
+	addedBy: string | null;
 }
