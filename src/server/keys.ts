@@ -485,9 +485,9 @@ export class KeyStore {
 		// The old value's end for an older build too (rollback): its expires_at.
 		const legacy = this.legacyOf({ ...row, access_expires_at: ends });
 		await this.db.transaction((tx) => {
-			// Only a key nobody revoked or regenerated meanwhile (another request, or the other server of a rolling deploy).
-			const done = tx.run("UPDATE api_keys SET replaced_by = ?, revoked_at = ?, access_expires_at = ?, role = ?, expires_at = ? WHERE id = ? AND revoked_at IS NULL AND replaced_by IS NULL", [made.id, revoked, ends, legacy.role, legacy.expires_at, id]);
-			if (done.changes !== 1) throw new KeyError("this key was just revoked or regenerated: list the keys again", 409);
+			// Only a key nobody changed, revoked or regenerated meanwhile (another request, or the other server of a rolling deploy).
+			const done = tx.run("UPDATE api_keys SET replaced_by = ?, revoked_at = ?, access_expires_at = ?, role = ?, expires_at = ? WHERE id = ? AND revoked_at IS NULL AND replaced_by IS NULL AND roles IS ?", [made.id, revoked, ends, legacy.role, legacy.expires_at, id, made.roles]);
+			if (done.changes !== 1) throw new KeyError("this key was just changed, revoked or regenerated: list the keys again", 409);
 			tx.run("INSERT INTO api_keys (id, name, role, hash, created_at, created_by, expires_at, last_used_at, revoked_at, roles, access_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)", [
 				made.id,
 				made.name,
@@ -501,9 +501,10 @@ export class KeyStore {
 			]);
 		});
 		row.replaced_by = made.id;
-		row.revoked_at = revoked;
+		// A revoke that ran meanwhile stays.
+		row.revoked_at ??= revoked;
 		row.access_expires_at = ends;
-		Object.assign(row, legacy);
+		Object.assign(row, this.legacyOf(row));
 		this.rows.set(made.id, made);
 		return { key, info: this.info(made), old: this.info(row), stopsAt: iso(revoked ?? ends) as string };
 	}
@@ -518,9 +519,10 @@ export class KeyStore {
 		return name;
 	}
 
-	/** The keys, newest first (revoked ones with `all`); never a hash or a secret. */
+	/** The keys, newest first (revoked ones, and old values that stopped working, with `all`); never a hash or a secret. */
 	list(all: boolean): KeyInfo[] {
-		const rows = [...this.rows.values()].filter((r) => all || r.revoked_at === null).sort((a, b) => b.created_at - a.created_at);
+		const now = this.clock();
+		const rows = [...this.rows.values()].filter((r) => all || (r.revoked_at === null && (r.replaced_by === null || this.active(r, now)))).sort((a, b) => b.created_at - a.created_at);
 		return rows.map((r) => this.info(r));
 	}
 

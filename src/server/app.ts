@@ -3777,7 +3777,12 @@ ${goesTo}
 			if (method === "PATCH") {
 				const body = await accessBody(req, "{ roles }");
 				if (body instanceof Response) return body;
-				const { before, after } = await keys.update(id, body, (names) => grantable(admin, permsOf(names)));
+				const { before, after } = await keys.update(id, body, (names) => {
+					const next = permsOf(names);
+					grantable(admin, next);
+					// A caller on a regenerated key's old value, which stops soon, isn't a way in.
+					if (current?.permissions.includes("access:manage") && !next.has("access:manage") && !adminKeepsAWayIn({ key: id })) throw new RoleError(NO_WAY_IN, 409);
+				});
 				const ended = await endLostAccess();
 				noteAudit(req, { action, details: { id, name: after.name, before: before.roles, after: after.roles, ...(ended ? { sessionsEnded: ended } : {}) } });
 				log(`api key ${id} roles ${before.roles.join(",")} -> ${after.roles.join(",")} by ${actorOf(admin).who}`);
@@ -3896,6 +3901,7 @@ ${goesTo}
 					const next = permsOf(roleNames(b.roles));
 					grantable(admin, next);
 					if (ownUserId(admin) === userId && current && permsOf(current.roles).has("access:manage") && !next.has("access:manage")) throw new RoleError("you can't take your own access:manage away: ask another admin", 403);
+					if (current && permsOf(current.roles).has("access:manage") && !next.has("access:manage") && !adminKeepsAWayIn({ user: userId })) throw new RoleError(NO_WAY_IN, 409);
 				}
 				const { before, after } = await users.update(userId, body);
 				const ended = await endLostAccess();
