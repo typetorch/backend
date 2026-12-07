@@ -15,6 +15,7 @@ import { useParam } from "@/lib/hooks";
 import type { FleetAlert, FleetReportResult, FleetReports, FleetServer, FleetServers, GameColumn, GoneServer, ServerBudget } from "@/lib/types";
 // Plans/25: every JobId here links to its server page (/servers/<JobId>).
 import { alertBundle } from "./server/history";
+import { RobloxStatus, useRobloxServerStatus } from "./server/RobloxObservability";
 import { JobLink } from "./server/shared";
 
 type StreamState = "connecting" | "live" | "retrying";
@@ -585,12 +586,28 @@ export const GONE_COLUMNS: DataColumn<GoneServer>[] = [
 ];
 
 /** Plans/25 offline history: servers that closed or were lost (kept 30 days), so their pages stay reachable. */
-function RecentlyGone({ servers }: { servers: GoneServer[] }) {
+export function RecentlyGone({ servers }: { servers: GoneServer[] }) {
+	// Roblox's own word for how each ended (the backend's optional Roblox sync): a column once there is one.
+	const roblox = useRobloxServerStatus(servers.map((s) => s.job));
+	const byJob = roblox.data?.servers;
+	const columns = useMemo(() => {
+		if (!byJob || !Object.keys(byJob).length) return GONE_COLUMNS;
+		const column: DataColumn<GoneServer> = {
+			id: "roblox",
+			header: "Roblox",
+			type: "enum",
+			title: "How Roblox says the server ended (crashed, out of memory, shut down...), and its players' client crashes",
+			accessor: (s) => byJob[s.job]?.status ?? null,
+			cell: (s) => <RobloxStatus status={byJob[s.job]} />,
+			className: "whitespace-nowrap",
+		};
+		return [...GONE_COLUMNS.slice(0, 2), column, ...GONE_COLUMNS.slice(2)];
+	}, [byJob]);
 	return (
 		<DataTable
 			id="fleet-gone"
 			label="Recently gone servers"
-			columns={GONE_COLUMNS}
+			columns={columns}
 			data={servers}
 			rowId={(s) => s.job}
 			defaultSort={[{ id: "goneAt", desc: true }]}

@@ -2770,6 +2770,59 @@ export interface RobloxServerLogs {
 	cached: boolean;
 }
 
+/** Roblox Observability (the backend's Roblox server and session sync, with the Open Cloud key). */
+export interface RobloxObservabilityState {
+	configured: boolean;
+	/** The last sync's problem (e.g. the key lacks universe:read), or null. */
+	error: string | null;
+	lastSyncAt: string | null;
+	servers: number;
+	sessions: number;
+	matched: number;
+}
+
+/** One Roblox play session the sync stored (Roblox doesn't name the player: `sid` is our matched session, if any). */
+export interface RobloxSession {
+	id: string;
+	sid: string | null;
+	job: string;
+	placeId: number | null;
+	/** How sure the match to our session is: sure, likely (a clear gap to the next candidate) or unsure. */
+	confidence: "sure" | "likely" | "unsure" | null;
+	startedAt: string | null;
+	stoppedAt: string | null;
+	durationMs: number | null;
+	/** Crashed, Ended or Active. */
+	exitReason: string | null;
+	platform: string | null;
+	os: string | null;
+	minFps: number | null;
+	memoryMb: number | null;
+	memoryPct: number | null;
+	deviceRamMb: number | null;
+}
+
+/** Roblox's own status of a gone server (crashed, out_of_memory, developer_restarted, shut_down...). */
+export interface RobloxServerStatus {
+	job: string;
+	status: string | null;
+	terminatedAt: string | null;
+	memoryMb: number | null;
+	frameRate: number | null;
+	region: string | null;
+	sessions: number;
+	crashed: number;
+}
+
+export interface RobloxClientLogs {
+	sessionId: string;
+	jobId: string;
+	placeId: number;
+	logs: RobloxServerLog[];
+	nextPageToken: string | null;
+	cached: boolean;
+}
+
 /** GET /v1/roblox/analytics/acquisition: Creator Hub's acquisition numbers from Roblox's Analytics Query API (cached 1 h). */
 export interface RobloxAcquisitionPeriod {
 	from: string;

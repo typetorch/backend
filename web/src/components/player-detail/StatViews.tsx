@@ -2,17 +2,19 @@
  * The player detail's Spending, Playtime and Sessions views: a few numbers, the line over the date range (or the same
  * numbers as a table), and the purchases or sessions themselves. All from one `player-stats` answer.
  */
-import type { ReactNode } from "react";
+import { type ReactNode, useMemo, useState } from "react";
 import { Link, useLocation } from "react-router";
 import { EmptyState } from "@/components/common";
 import { ProductId, ProductKind, productKindLabel } from "@/components/ProductId";
 import { JobLink } from "@/pages/server/shared";
+import { RobloxClientLogsSheet, robloxSessionColumns, useRobloxSessions } from "@/pages/server/RobloxObservability";
+import { allows, useAuth } from "@/lib/auth";
 import { DataTable, type DataColumn } from "@/components/data-table";
 import { Badge } from "@/components/ui/badge";
 import { replayHref } from "@/lib/commands";
 import { fmtInt, fmtMinutes, fmtNum, fmtTime, shortId } from "@/lib/format";
 import { productLabel } from "@/lib/products";
-import type { PlayerPurchase, PlayerSessionRow, PlayerStatsResult } from "@/lib/types";
+import type { PlayerPurchase, PlayerSessionRow, PlayerStatsResult, RobloxSession } from "@/lib/types";
 import { SeriesView, ShowToggle, useBucketColumns, type Metric, type Show } from "./SeriesView";
 
 const robux = (v: number) => `${fmtInt(v)} Robux`;
@@ -174,6 +176,14 @@ export function SessionsView({ stats, show, onShow, onSession }: ViewProps & { o
 	const t = stats.totals;
 	const bucket = per(stats);
 	const columns = useBucketColumns(bucket, SESSIONS_COLUMNS);
+	// Roblox's numbers per session (the backend's optional Roblox session sync): columns only once there are some.
+	const roblox = useRobloxSessions(stats.sessions.map((s) => s.sid));
+	const canReadLogs = allows(useAuth(), "sensitive:read");
+	const [log, setLog] = useState<RobloxSession | null>(null);
+	const sessionColumns = useMemo(
+		() => (roblox.any ? [...SESSION_COLUMNS.slice(0, -2), ...robloxSessionColumns<PlayerSessionRow>((s) => roblox.bySid.get(s.sid), canReadLogs ? setLog : null), ...SESSION_COLUMNS.slice(-2)] : SESSION_COLUMNS),
+		[roblox.any, roblox.bySid, canReadLogs],
+	);
 	return (
 		<div className="space-y-4">
 			<Numbers
@@ -194,7 +204,7 @@ export function SessionsView({ stats, show, onShow, onSession }: ViewProps & { o
 					<DataTable
 						id="player-sessions"
 						label="Sessions"
-						columns={SESSION_COLUMNS}
+						columns={sessionColumns}
 						data={stats.sessions}
 						rowId={(s) => s.sid}
 						density="compact"
@@ -203,7 +213,9 @@ export function SessionsView({ stats, show, onShow, onSession }: ViewProps & { o
 					/>
 					<p className="text-xs text-muted-foreground">
 						{stats.sessionsTruncated ? `Showing the newest ${fmtInt(stats.sessions.length)} sessions. ` : ""}Click a session for its events and graph.
+						{roblox.any ? " Min FPS, Memory and Exit come from Roblox, matched to the session by server, start time and device." : ""}
 					</p>
+					<RobloxClientLogsSheet session={log} onClose={() => setLog(null)} />
 				</>
 			) : (
 				<EmptyState>No sessions in this range.</EmptyState>

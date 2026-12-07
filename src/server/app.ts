@@ -28,6 +28,12 @@
  *   GET  /v1/place                  the game's name, live players and icon (TYPETORCH_UNIVERSE_ID, else the fleet's PlaceId; cached 60 s)
  *   GET  /v1/roblox/products        game pass / developer product names, prices and icons (?gamepass=1,2&product=3; <= 50 ids; cached 1 h)
  *   GET  /v1/roblox/servers/<job>/logs?severity=a,b&search=&order=asc&pageToken=&placeId=&placeVersion=
+ *   GET  /v1/roblox/observability                     Roblox Observability: whether the sync runs, its last problem, counts
+ *   POST /v1/roblox/observability/sync                one sync now (settings:write)
+ *   GET  /v1/roblox/servers/status?jobs=a,b           Roblox's stored status of gone servers (crashed, out_of_memory, ...)
+ *   GET  /v1/roblox/servers/<job>/sessions            Roblox's play sessions on one server (FPS, memory, exit reason)
+ *   GET  /v1/roblox/sessions?sids=a,b                 the Roblox sessions matched to our sessions
+ *   GET  /v1/roblox/sessions/<id>/logs?severity=&search=&order=&pageToken=   one session's client logs (sensitive:read)
  *                                   the errors and warnings Roblox kept for one game server (Open Cloud server management;
  *                                   OPENCLOUD_API_KEY with universe:read and TYPETORCH_UNIVERSE_ID; the place and version
  *                                   come from the server's heartbeats, the query can name them; cached 20 s)
@@ -177,6 +183,8 @@ import { RobloxPlace } from "./roblox-place.ts";
 import { MAX_PRODUCT_IDS, parseIdList, RobloxProducts } from "./roblox-products.ts";
 import { BAN_BODY_MAX, BanInputError, forViewer, parseBan, parseUnban, PlayerBansError, PlayerBansReader } from "./player-bans.ts";
 import { RobloxServers, RobloxServersError, SEARCH_MAX, SEVERITY_PATTERN } from "./roblox-servers.ts";
+import { RobloxObservability } from "./roblox-observability.ts";
+import type { JobSessionsResult } from "../queries/job-sessions.ts";
 import { ACQUISITION_DAYS, OFF_MESSAGE as ANALYTICS_OFF, RobloxAnalytics, RobloxAnalyticsError } from "./roblox-analytics.ts";
 import { RobloxProfiles, USERNAME_SEARCH } from "./roblox-profiles.ts";
 import { ENV_ONLY, RuntimeSettings, SETTINGS, SETTINGS_BODY_MAX, SettingsError, settingPermission, touchedSettings, type SettingsActor } from "./runtime-settings.ts";
@@ -471,7 +479,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		clock,
 		log,
 		keepDays: () => runtime.get("auditKeepDays"),
-		secrets: () => [config.adminToken, ...config.apiKeys, config.queue?.secretAccessKey, config.lookupToken, config.robloxOAuth?.clientSecret, config.webhookSecret, config.openCloudKey, config.notifyApiKey, config.notifyKey, config.alertWebhookUrl, runtime.get("alertWebhookUrl"), ...madeKeys, config.basinRead?.token, ...(migration?.secrets() ?? [])],
+		secrets: () => [config.adminToken, ...config.apiKeys, config.queue?.secretAccessKey, config.lookupToken, config.robloxOAuth?.clientSecret, config.webhookSecret, config.openCloudKey, config.notifyApiKey, config.observabilityKey, config.notifyKey, config.alertWebhookUrl, runtime.get("alertWebhookUrl"), ...madeKeys, config.basinRead?.token, ...(migration?.secrets() ?? [])],
 	});
 	// The mobile app's push registrations (server/mobile-push.ts): one per mobile app token, gone with it.
 	const mobilePush = await MobilePush.open(sqlite, {
@@ -1030,12 +1038,28 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	// Roblox's logs for one game server (server/roblox-servers.ts: Open Cloud with OPENCLOUD_API_KEY, short caches, a cap
 	// under Roblox's 100 calls a minute), and a per-IP cap on the requests.
 	const robloxServers = new RobloxServers({
-		...(config.openCloudKey ? { apiKey: config.openCloudKey } : {}),
+		...(config.observabilityKey ? { apiKey: config.observabilityKey } : {}),
 		...(config.universeId ? { universeId: config.universeId } : {}),
 		clock,
 		...(options.fetch ? { fetch: options.fetch } : {}),
 	});
 	const serversLimiter = new RateLimiter(PROFILE_PER_MINUTE, clock);
+	// Roblox Observability (server/roblox-observability.ts): with the Open Cloud key, a sync stores Roblox's status of each
+	// gone server and its play sessions (client FPS, memory, crashes), matched to ours. Off without the key.
+	const robloxObservability = await RobloxObservability.open(sqlite, {
+		...(config.observabilityKey ? { apiKey: config.observabilityKey } : {}),
+		...(config.universeId ? { universeId: config.universeId } : {}),
+		clock,
+		log,
+		...(options.fetch ? { fetch: options.fetch } : {}),
+		takeServerCall: () => robloxServers.take(),
+		ourSessions: async (jobs, from, to) => {
+			const w = config.parts.has("analytics") ? warehouse : undefined;
+			if (!w) return [];
+			const r = (await w.query("job-sessions", { from: new Date(from).toISOString(), to: new Date(to).toISOString() }, { jobs })) as JobSessionsResult;
+			return r.rows;
+		},
+	});
 	// One player's Roblox bans (server/player-bans.ts: Open Cloud user restrictions, cached a minute); admins ban and unban.
 	const playerBans = new PlayerBansReader({
 		...(config.openCloudKey ? { apiKey: config.openCloudKey } : {}),
@@ -1965,6 +1989,85 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		}
 	}
 
+	// Roblox Observability routes ----------------------------------------------------------------------------------------
+
+	const JOB_ID = /^[A-Za-z0-9-]{1,64}$/;
+	const SESSION_ID = /^[A-Za-z0-9_-]{1,64}$/;
+	/** A comma-separated id list from the query: 1 to `max` ids matching `pattern`, or a 400. */
+	function idList(url: URL, name: string, pattern: RegExp, max: number): string[] | Response {
+		const raw = url.searchParams.get(name) ?? "";
+		const ids = [...new Set(raw.split(",").filter((s) => s !== ""))];
+		if (!ids.length || ids.length > max || !ids.every((id) => pattern.test(id))) return json(400, { error: `${name}: 1 to ${max} comma-separated ids` });
+		return ids;
+	}
+
+	/** GET /v1/roblox/observability: whether the sync runs, its last problem, and what it stored. */
+	async function observabilityState(): Promise<Response> {
+		return json(200, await robloxObservability.state());
+	}
+
+	/** POST /v1/roblox/observability/sync (settings:write): one sync now (the timer runs one every 5 minutes). */
+	async function observabilitySync(): Promise<Response> {
+		if (!robloxObservability.configured) return json(409, { error: "Roblox Observability is off: set OPENCLOUD_OBSERVABILITY_KEY (a personal key; or OPENCLOUD_API_KEY) and TYPETORCH_UNIVERSE_ID" });
+		if (!fleet) return json(409, { error: "the fleet part is off: there are no servers to sync" });
+		const done = await robloxObservability.sync();
+		return json(200, { ...done, state: await robloxObservability.state() });
+	}
+
+	/** GET /v1/roblox/servers/status?jobs=a,b (up to 200): Roblox's stored status of each server the sync saw. */
+	async function robloxServerStatus(url: URL): Promise<Response> {
+		const jobs = idList(url, "jobs", JOB_ID, 200);
+		if (jobs instanceof Response) return jobs;
+		return json(200, { configured: robloxObservability.configured, servers: await robloxObservability.serversFor(jobs) });
+	}
+
+	/** GET /v1/roblox/sessions?sids=a,b (up to 200 of our session ids): the matched Roblox sessions of each. */
+	async function robloxSessions(url: URL): Promise<Response> {
+		const sids = idList(url, "sids", SESSION_ID, 200);
+		if (sids instanceof Response) return sids;
+		return json(200, { configured: robloxObservability.configured, sessions: await robloxObservability.sessionsFor(sids) });
+	}
+
+	/** GET /v1/roblox/servers/<job>/sessions: Roblox's sessions on one server, matched or not (no pids). */
+	async function robloxServerSessions(job: string): Promise<Response> {
+		if (!JOB_ID.test(job)) return json(400, { error: "bad JobId" });
+		const sessions = await robloxObservability.sessionsOnServer(job);
+		return json(200, { configured: robloxObservability.configured, jobId: job, sessions });
+	}
+
+	/**
+	 * GET /v1/roblox/sessions/<roblox session id>/logs (sensitive:read: the lines are the client's own output, free text
+	 * that may name players): one page of the session's client logs, read from Roblox when asked. The session must be one
+	 * the sync stored (its server and place come from there).
+	 */
+	async function robloxClientLogs(id: string, url: URL, ip: string): Promise<Response> {
+		const allowed = new Set(["severity", "search", "order", "pageToken"]);
+		for (const key of url.searchParams.keys()) {
+			if (!allowed.has(key)) return json(400, { error: `unknown parameter ${JSON.stringify(key.slice(0, 40))}` });
+			if (url.searchParams.getAll(key).length > 1) return json(400, { error: `one ${key}` });
+		}
+		if (!/^[A-Za-z0-9-]{1,64}$/.test(id)) return json(400, { error: "bad session id" });
+		const severity = (url.searchParams.get("severity") ?? "").split(",").filter((s) => s !== "");
+		if (severity.length > 8 || !severity.every((s) => SEVERITY_PATTERN.test(s))) return json(400, { error: "severity: up to 8 comma-separated words" });
+		const search = url.searchParams.get("search") ?? "";
+		if (search.length > SEARCH_MAX) return json(400, { error: `search: at most ${SEARCH_MAX} characters` });
+		const order = url.searchParams.get("order");
+		if (order !== null && order !== "asc" && order !== "desc") return json(400, { error: "order: asc or desc" });
+		const pageToken = url.searchParams.get("pageToken") ?? "";
+		if (pageToken.length > 2048 || /[^\x21-\x7e]/.test(pageToken)) return json(400, { error: "bad pageToken" });
+		if (!robloxServers.configured) return json(409, { error: "Roblox server management is off: set OPENCLOUD_API_KEY (scope universe:read) and TYPETORCH_UNIVERSE_ID" });
+		const session = await robloxObservability.session(id);
+		if (!session) return json(404, { error: "no such Roblox session (the sync stores sessions a few minutes after their server closed)" });
+		if (!session.placeId) return json(409, { error: "the session's place isn't known" });
+		if (!serversLimiter.take(ip)) return tooMany(serversLimiter.retryAfter(ip));
+		try {
+			const page = await robloxServers.clientLogs({ sessionId: id, jobId: session.job, placeId: session.placeId, severity, search, ascending: order === "asc", ...(pageToken ? { pageToken } : {}) });
+			return json(200, { sessionId: id, jobId: session.job, placeId: session.placeId, ...page });
+		} catch (error) {
+			return robloxServersFailure(error);
+		}
+	}
+
 	function robloxServersFailure(error: unknown): Response {
 		if (error instanceof RobloxServersError) return error.status === 429 ? tooMany(60) : json(error.status, { error: error.message });
 		return json(502, { error: "Roblox server management failed" });
@@ -2349,6 +2452,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			for (const uid of new Set((await identities.uids(pids)).values())) await eraseUserKeyed(uid);
 			await identities.deletePids(pids);
 			await errors.erasePids(pids);
+			await robloxObservability.erasePids(pids);
 			void w.rewriteErased().catch((e) => log(`erasure rewrite failed: ${(e as Error).message}`));
 			logErasure(w.layout.erasure, { source: "admin", pids: pids.length, liveRows });
 			// Counts only: the pids themselves are player data.
@@ -2404,6 +2508,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		await identities.deleteUid(request.userId);
 		await identities.deletePids(pids);
 		await errors.erasePids(pids);
+		await robloxObservability.erasePids(pids);
 		void w.rewriteErased().catch((e) => log(`erasure rewrite failed: ${(e as Error).message}`));
 		logErasure(w.layout.erasure, { source: "webhook", notification: request.notificationId, outcome: "erased", pids: pids.length, liveRows });
 		webhook("erased", { pids: pids.length, liveRows });
@@ -4540,6 +4645,14 @@ ${goesTo}
 			if (path === "/v1/roblox/products") return method === "GET" ? productInfo(url, ip) : json(405, { error: "GET only" });
 			if (path === "/v1/roblox/analytics/acquisition") return method === "GET" ? acquisition(url, ip) : json(405, { error: "GET only" });
 			if (path === "/v1/roblox/demographics") return method === "GET" ? robloxDemographics(url, ip) : json(405, { error: "GET only" });
+			if (path === "/v1/roblox/observability") return method === "GET" ? observabilityState() : json(405, { error: "GET only" });
+			if (path === "/v1/roblox/observability/sync") return method === "POST" ? observabilitySync() : json(405, { error: "POST only" });
+			if (path === "/v1/roblox/servers/status") return method === "GET" ? robloxServerStatus(url) : json(405, { error: "GET only" });
+			if (path === "/v1/roblox/sessions") return method === "GET" ? robloxSessions(url) : json(405, { error: "GET only" });
+			const serverSessions = /^\/v1\/roblox\/servers\/([^/]+)\/sessions$/.exec(path);
+			if (serverSessions) return method === "GET" ? robloxServerSessions(serverSessions[1] as string) : json(405, { error: "GET only" });
+			const clientLogs = /^\/v1\/roblox\/sessions\/([^/]+)\/logs$/.exec(path);
+			if (clientLogs) return method === "GET" ? robloxClientLogs(clientLogs[1] as string, url, ip) : json(405, { error: "GET only" });
 			const logs = /^\/v1\/roblox\/servers\/([^/]+)\/logs$/.exec(path);
 			if (logs) return method === "GET" ? serverLogs(logs[1] as string, url, ip) : json(405, { error: "GET only" });
 			if (path === "/v1/experiments") return method === "GET" ? experimentOverrides() : json(405, { error: "GET only" });
@@ -4795,6 +4908,7 @@ ${goesTo}
 		if (warehouse) startWarehouseJobs(warehouse);
 		const jobs = [
 			setInterval(() => void errors.prune().catch((e) => log(`error log prune failed: ${(e as Error).message}`)), 10 * 60_000),
+			setInterval(() => void robloxObservability.prune().catch((e) => log(`roblox observability prune failed: ${(e as Error).message}`)), 10 * 60_000),
 			setInterval(() => void audit.prune().catch((e) => log(`audit log prune failed: ${(e as Error).message}`)), 10 * 60_000),
 			setInterval(() => void mobileTokens.prune().catch((e) => log(`mobile token prune failed: ${(e as Error).message}`)), 10 * 60_000),
 			// Push registrations of tokens that died elsewhere, and Expo's receipts (DeviceNotRegistered removes one).
@@ -4805,6 +4919,7 @@ ${goesTo}
 		if (config.backupHours > 0) jobs.push(setInterval(() => void backupTick(), BACKUP_CHECK_MS));
 		jobs.push(setInterval(() => void diskTick(), BACKUP_CHECK_MS));
 		void diskTick();
+		if (fleet && robloxObservability.configured) jobs.push(setInterval(() => void robloxObservability.sync().catch((e) => log(`roblox observability sync failed: ${(e as Error).message}`)), 5 * 60_000));
 		if (fleet) jobs.push(setInterval(() => void fleet.sweep().catch((e) => log(`fleet sweep failed: ${(e as Error).message}`)), 10_000));
 		if (liveDebug) jobs.push(setInterval(() => liveDebug?.sweep(), 10_000));
 		// Plans/29: the planner every 30 s, the sender every second, the kv sweep every minute, the prune every 10 minutes.

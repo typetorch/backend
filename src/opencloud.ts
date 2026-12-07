@@ -180,6 +180,78 @@ export async function listGameServerLogs(
 	return next ? { logs, nextPageToken: next } : { logs };
 }
 
+/**
+ * One page of a place version's game servers, live and shut down:
+ * `GET /server-management/v1/universes/{u}/places/{p}/versions/{v}/game-servers`. `filter` is CEL over the server's
+ * fields (e.g. `jobId in ["a", "b"]`). Page size 1-100. The servers come back as Roblox sent them (`jobId`, `status`,
+ * `terminationTime`, `memoryUsageBytes`, `frameRate`, `serverRegion`, ...).
+ */
+export async function listGameServers(
+	options: OpenCloudOptions & { universeId: number; placeId: number; placeVersion: number; pageToken?: string; maxPageSize?: number; filter?: string },
+): Promise<{ servers: Record<string, unknown>[]; nextPageToken?: string }> {
+	const params = new URLSearchParams({ maxPageSize: String(Math.min(100, Math.max(1, options.maxPageSize ?? 100))) });
+	if (options.pageToken) params.set("pageToken", options.pageToken);
+	if (options.filter) params.set("filter", options.filter);
+	const base = `/server-management/v1/universes/${options.universeId}/places/${options.placeId}/versions/${options.placeVersion}/game-servers`;
+	const response = await call(options, "GET", `${base}?${params.toString()}`);
+	if (response.status < 200 || response.status >= 300) fail("GET", base, response.status, response.text, SERVER_MANAGEMENT_READ_SCOPE);
+	const body = record(response.body);
+	const servers = (Array.isArray(body.gameServers) ? body.gameServers : []).filter((e): e is Record<string, unknown> => typeof e === "object" && e !== null && !Array.isArray(e));
+	const next = typeof body.nextPageToken === "string" && body.nextPageToken ? body.nextPageToken : undefined;
+	return next ? { servers, nextPageToken: next } : { servers };
+}
+
+/**
+ * One page of one player session's client logs (Output, Info, Warning, Error as the client printed them):
+ * `GET /server-management/v1/universes/{u}/places/{p}/game-servers/{jobId}/client-sessions/{sessionId}/logs`. Same
+ * `filter` and `orderBy` as the game server logs. The entries come back as Roblox sent them.
+ */
+export async function listClientLogs(
+	options: OpenCloudOptions & { universeId: number; placeId: number; jobId: string; sessionId: string; pageToken?: string; maxPageSize?: number; filter?: string; orderBy?: string },
+): Promise<{ logs: Record<string, unknown>[]; nextPageToken?: string }> {
+	const params = new URLSearchParams({ maxPageSize: String(Math.min(100, Math.max(1, options.maxPageSize ?? 50))) });
+	if (options.pageToken) params.set("pageToken", options.pageToken);
+	if (options.filter) params.set("filter", options.filter);
+	if (options.orderBy) params.set("orderBy", options.orderBy);
+	const base = `/server-management/v1/universes/${options.universeId}/places/${options.placeId}/game-servers/${encodeURIComponent(options.jobId)}/client-sessions/${encodeURIComponent(options.sessionId)}/logs`;
+	const response = await call(options, "GET", `${base}?${params.toString()}`);
+	if (response.status < 200 || response.status >= 300) fail("GET", base, response.status, response.text, SERVER_MANAGEMENT_READ_SCOPE);
+	const body = record(response.body);
+	const logs = (Array.isArray(body.clientLogs) ? body.clientLogs : []).filter((e): e is Record<string, unknown> => typeof e === "object" && e !== null && !Array.isArray(e));
+	const next = typeof body.nextPageToken === "string" && body.nextPageToken ? body.nextPageToken : undefined;
+	return next ? { logs, nextPageToken: next } : { logs };
+}
+
+/** What a play session query may filter on (all optional, ANDed; lists hold at most 100 values). */
+export interface PlaySessionQuery {
+	/** Bounds on the session's start (ISO); at most 31 days apart and not before 31 days ago. */
+	startTime?: string;
+	endTime?: string;
+	jobIds?: string[];
+	placeIds?: number[];
+	playSessionIds?: string[];
+}
+
+/**
+ * Play sessions (experimental): `POST /universe-session-metadata-service/v1/universes/{u}/play-sessions/query`. At most
+ * 500 sessions, the most recently started first, no paging; `totalCount` is exact up to 10,000, so a caller whose
+ * `totalCount` is larger than what came back must narrow the query. The response doesn't name the player. Not retried by
+ * `call` (a POST), so it is retried here once on 429 / 5xx: the query only reads.
+ */
+export async function queryPlaySessions(options: OpenCloudOptions & { universeId: number; query: PlaySessionQuery }): Promise<{ sessions: Record<string, unknown>[]; totalCount: number }> {
+	const path = `/universe-session-metadata-service/v1/universes/${options.universeId}/play-sessions/query`;
+	let response = await call(options, "POST", path, options.query);
+	if ((response.status === 429 || response.status >= 500) && (options.attempts ?? 2) > 1) {
+		await new Promise((done) => setTimeout(done, 1000));
+		response = await call(options, "POST", path, options.query);
+	}
+	if (response.status < 200 || response.status >= 300) fail("POST", path, response.status, response.text, SERVER_MANAGEMENT_READ_SCOPE);
+	const body = record(response.body);
+	const sessions = (Array.isArray(body.playSessions) ? body.playSessions : []).filter((e): e is Record<string, unknown> => typeof e === "object" && e !== null && !Array.isArray(e));
+	const total = typeof body.totalCount === "number" ? body.totalCount : Number(body.totalCount);
+	return { sessions, totalCount: Number.isFinite(total) ? total : sessions.length };
+}
+
 // Analytics Query API (v1) ---------------------------------------------------------------------------------------------
 
 /** The scope every analytics query needs (API system `universe-analytics`). */
