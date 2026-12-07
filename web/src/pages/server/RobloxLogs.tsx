@@ -35,9 +35,10 @@ export function fieldsText(fields: Record<string, string | number | boolean>): s
 		.join("  ");
 }
 
-type Row = RobloxServerLog & { n: number };
+export type RobloxLogRow = RobloxServerLog & { n: number };
+type Row = RobloxLogRow;
 
-const COLUMNS: DataColumn<Row>[] = [
+export const ROBLOX_LOG_COLUMNS: DataColumn<Row>[] = [
 	{ id: "time", header: "When (UTC)", type: "date", accessor: (e) => e.time, cell: (e) => (e.time ? fmtTime(e.time) : "–"), className: "font-mono text-xs tabular-nums whitespace-nowrap" },
 	{ id: "severity", header: "Severity", type: "enum", accessor: (e) => e.severity ?? "unknown", cell: (e) => <Tone tone={severityTone(e.severity)}>{e.severity ?? "unknown"}</Tone> },
 	{ id: "count", header: "Count", type: "number", accessor: (e) => e.count, cell: (e) => (e.count === null ? "–" : fmtInt(e.count)), className: "tabular-nums" },
@@ -131,7 +132,7 @@ export function RobloxLogs({ job, placeVersion }: { job: string; placeVersion?: 
 					<DataTable
 						id="roblox-logs"
 						label="Roblox logs"
-						columns={COLUMNS}
+						columns={ROBLOX_LOG_COLUMNS}
 						data={rows}
 						rowId={(e) => String(e.n)}
 						pageSize={100}

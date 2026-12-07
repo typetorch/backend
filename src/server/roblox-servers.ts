@@ -11,7 +11,7 @@
  * `logsTtlMs` (20 s), one lookup per query at a time, and at most `perMinute` (default 60) leave the server.
  * Over that, an older answer is served when there is one, else RobloxServersError 429.
  */
-import { listGameServerLogs, OpenCloudError } from "../opencloud.ts";
+import { listClientLogs, listGameServerLogs, OpenCloudError } from "../opencloud.ts";
 import { RateLimiter } from "./http.ts";
 
 export interface GameServerLog {
@@ -92,6 +92,14 @@ export class RobloxServers {
 		this.limiter = new RateLimiter(o.perMinute ?? 60, this.clock);
 	}
 
+	/**
+	 * Takes one call from the shared budget (Roblox's 100 a minute per key owner covers every server management call):
+	 * the Roblox session sync (roblox-observability.ts) asks here before each server list call.
+	 */
+	take(): boolean {
+		return this.limiter.take("roblox");
+	}
+
 	/** Logs need the key and the universe. */
 	get configured(): boolean {
 		return Boolean(this.o.apiKey && this.o.universeId);
@@ -108,6 +116,29 @@ export class RobloxServers {
 				placeId: q.placeId,
 				placeVersion: q.placeVersion,
 				jobId: q.jobId,
+				maxPageSize: q.pageSize ?? 50,
+				orderBy,
+				...(filter ? { filter } : {}),
+				...(q.pageToken ? { pageToken: q.pageToken } : {}),
+			});
+			return { logs: page.logs.map(readLog), nextPageToken: page.nextPageToken ?? null };
+		});
+	}
+
+	/**
+	 * One page of one player session's client logs (Roblox's play session id, the server it ran on and its place: the
+	 * session sync stores all three), newest first unless `ascending`. Same filters, cache and budget as the server logs.
+	 */
+	async clientLogs(q: Omit<LogsQuery, "placeVersion"> & { sessionId: string }): Promise<{ logs: GameServerLog[]; nextPageToken: string | null; cached: boolean }> {
+		const filter = logFilter(q);
+		const orderBy = q.ascending ? "message_timestamp" : "message_timestamp desc";
+		const key = `client ${JSON.stringify([q.sessionId, q.jobId, q.placeId, q.pageToken ?? "", filter, orderBy, q.pageSize ?? 50])}`;
+		return this.cached(key, this.o.logsTtlMs ?? 20_000, async () => {
+			const page = await listClientLogs({
+				...this.cloud(),
+				placeId: q.placeId,
+				jobId: q.jobId,
+				sessionId: q.sessionId,
 				maxPageSize: q.pageSize ?? 50,
 				orderBy,
 				...(filter ? { filter } : {}),
@@ -241,7 +272,7 @@ const LOG_MESSAGE = ["message", "messageText", "text", "content", "logMessage"];
 const LOG_COUNT = ["count", "occurrences", "occurrenceCount", "repeatCount", "aggregatedCount"];
 const LOG_STACK = ["stackTrace", "stack", "traceback"];
 /** Every log carries these; the explorer already knows them from the server it asked about. */
-const LOG_KNOWN = ["universeId", "placeId", "jobId", "placeVersion"];
+const LOG_KNOWN = ["universeId", "placeId", "jobId", "placeVersion", "sessionId"];
 
 export function readLog(r: Record<string, unknown>): GameServerLog {
 	const used = new Set(LOG_KNOWN);

@@ -45,7 +45,7 @@ is the same command.
 - [Cloudflare Basin setup](#cloudflare-basin-setup)
 - [The analytics part (DuckDB)](#the-analytics-part-duckdb)
 - [The fleet API (SQLite)](#the-fleet-api-sqlite) ([game server addresses and locations](#game-server-addresses-and-locations))
-- [Remote debug](#remote-debug) (read a live game server from the explorer; [debug bundles and offline history](#debug-bundles-and-offline-history); [Roblox server logs](#roblox-server-logs))
+- [Remote debug](#remote-debug) (read a live game server from the explorer; [debug bundles and offline history](#debug-bundles-and-offline-history); [Roblox server logs](#roblox-server-logs); [Roblox Observability](#roblox-observability-servers-and-sessions))
 - [Experience notifications](#experience-notifications) (intents from the game, the planner, the sender, signed launch data)
 - [Live events](#live-events) (scheduled live value changes, signed by the CLI; each event's lift report)
 - [Maps](#maps) (map geometry exported from the place, no Studio: the 2D minimap and the 3D map, with textures)
@@ -2791,6 +2791,41 @@ API (beta: [Observability](https://create.roblox.com/docs/cloud/reference/featur
   at most 60 calls a minute leave the backend (an older answer is served past that), and each address
   may ask 120 times a minute. A refused key is a 502 naming the scope; a filter Roblox refuses is a 400. The route
   answers 409 while the key or the universe isn't set.
+
+### Roblox Observability (servers and sessions)
+
+Optional, with the same key as the server logs (`OPENCLOUD_API_KEY` with **universe:read** on the game, and
+`TYPETORCH_UNIVERSE_ID`); without it nothing changes. Every 5 minutes a sync takes the game servers that closed or were
+lost in the last 2 days (at least 5 minutes ago: Roblox is a few minutes behind) and stores in the fleet SQLite file:
+
+- **Roblox's status of each server** (`GameServers_ListGameServers`, beta): how it ended (`crashed`, `out_of_memory`,
+  `developer_restarted`, `shut_down`...), when, its memory, frame rate and region. The Fleet page's Recently gone table
+  gets a **Roblox** column, and the server page a **Roblox sessions** section.
+- **Roblox's play sessions on it** (`PlaySession_QueryPlaySessions`, experimental): the client's lowest FPS, the most
+  memory it used, the device's RAM, platform, OS and how the session ended (`Crashed`, `Ended`). Roblox doesn't say whose
+  session it is (and the game can't read its Roblox session id), so each is matched to one of our sessions on the same
+  server: our first event there may come up to 3 minutes after Roblox's start (loading) or a minute before, and the device
+  must agree. Closest starts pair first, one to one. `sure` = no other candidate on either side; `likely` = the next one
+  was 20 s or more further off; `unsure` = two players with the same device joined within seconds. The match needs the
+  analytics part (our sessions come from the events); on a fleet-only backend the sessions are stored unmatched.
+- The player page's **Sessions** table gets Min FPS, Memory, Device RAM, Exit and Match columns once there is data, and
+  a **Client log** button: the session's client output, read from Roblox when opened (`GameServers_ListClientLogs`,
+  beta; `sensitive:read`, since the lines are free text that may name players).
+
+Limits: play session queries return at most 500 sessions with no paging (a batch of servers over that is split in half
+until each fits; one server over 500 keeps what came, marked truncated), reach back 31 days, and Roblox allows 50 a
+minute (the sync uses at most 40). The server list calls share the server logs' budget. A key without the scope is
+noted (`GET /v1/roblox/observability` answers `error`), and the sync waits an hour before trying again. Rows are kept
+90 days; an erasure takes the player off their matched sessions (the Roblox numbers stay, about nobody).
+
+| Route | Permission | What |
+|---|---|---|
+| `GET /v1/roblox/observability` | `explorer:read` | `{ configured, error, lastSyncAt, servers, sessions, matched }` |
+| `POST /v1/roblox/observability/sync` | `settings:write` | one sync now |
+| `GET /v1/roblox/servers/status?jobs=a,b` | `explorer:read` | Roblox's status per JobId (up to 200), with session and crash counts |
+| `GET /v1/roblox/servers/<job>/sessions` | `explorer:read` | Roblox's sessions on a server, matched or not (no pids) |
+| `GET /v1/roblox/sessions?sids=a,b` | `explorer:read` | the Roblox sessions matched to our sessions (up to 200 sids) |
+| `GET /v1/roblox/sessions/<id>/logs?severity=&search=&order=&pageToken=` | `sensitive:read` | one session's client logs |
 
 ### Roblox acquisition numbers
 

@@ -54,6 +54,10 @@ import type {
 	DropPreview,
 	RobloxProductInfo,
 	RobloxServerLogs,
+	RobloxClientLogs,
+	RobloxObservabilityState,
+	RobloxServerStatus,
+	RobloxSession,
 	BanChanged,
 	BanRequest,
 	PlayerBans,
@@ -277,6 +281,19 @@ export function createApi(options: ApiOptions = {}) {
 		robloxDemographics: (params: { from?: string; to?: string; dev?: string; players?: string; country?: string }, signal?: AbortSignal) => get<RobloxDemographics>(`/v1/roblox/demographics${qs(params)}`, signal),
 		robloxServerLogs: (job: string, params: { search?: string; order?: "asc" | "desc"; pageToken?: string; placeId?: number; placeVersion?: number } = {}, signal?: AbortSignal) =>
 			get<RobloxServerLogs>(`/v1/roblox/servers/${encodeURIComponent(job)}/logs${qs(params)}`, signal),
+		/** Roblox Observability: whether the backend's Roblox server and session sync runs, and its last problem. */
+		robloxObservability: (signal?: AbortSignal) => get<RobloxObservabilityState>("/v1/roblox/observability", signal),
+		/** The Roblox play sessions matched to our sessions (up to 200 sids). */
+		robloxSessions: (sids: string[], signal?: AbortSignal) =>
+			get<{ configured: boolean; sessions: Record<string, RobloxSession[]> }>(`/v1/roblox/sessions${qs({ sids: sids.join(",") })}`, signal),
+		/** Roblox's play sessions on one server, matched or not. */
+		robloxServerSessions: (job: string, signal?: AbortSignal) => get<{ configured: boolean; jobId: string; sessions: RobloxSession[] }>(`/v1/roblox/servers/${encodeURIComponent(job)}/sessions`, signal),
+		/** Roblox's stored status of gone servers (up to 200 JobIds). */
+		robloxServerStatus: (jobs: string[], signal?: AbortSignal) =>
+			get<{ configured: boolean; servers: Record<string, RobloxServerStatus> }>(`/v1/roblox/servers/status${qs({ jobs: jobs.join(",") })}`, signal),
+		/** One Roblox play session's client logs (sensitive:read). */
+		robloxClientLogs: (id: string, params: { search?: string; order?: "asc" | "desc"; pageToken?: string } = {}, signal?: AbortSignal) =>
+			get<RobloxClientLogs>(`/v1/roblox/sessions/${encodeURIComponent(id)}/logs${qs(params)}`, signal),
 		fleetServers: (branch?: string, signal?: AbortSignal) => get<FleetServers>(`/v1/fleet/servers${qs({ branch })}`, signal),
 		fleetAlerts: (params: { since?: number; level?: string; unacked?: boolean; limit?: number } = {}, signal?: AbortSignal) =>
 			get<{ alerts: FleetAlert[] }>(`/v1/fleet/alerts${qs(params)}`, signal).then((r) => r.alerts),

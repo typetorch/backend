@@ -18,6 +18,7 @@ const OPTIONS: Partial<Record<QueryName, object>> = {
 	"player-events": { pids: ["p0003", "p0015"], names: ["join", "leave", "enter", "personal_best"] },
 	"player-summary": { pids: ["p0003", "p0015"], names: ["join", "leave", "enter", "ac_flag"] },
 	"notify-player": { pids: ["p0003"] },
+	"job-sessions": { jobs: ["job-1", "job-2"] },
 	"player-graph": { pid: "p0003", facet: "zone" },
 	// A payer (two purchases in the default range), so the spending statements return rows.
 	"player-stats": { pid: "p0015" },
