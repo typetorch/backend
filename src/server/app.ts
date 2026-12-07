@@ -479,7 +479,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		clock,
 		log,
 		keepDays: () => runtime.get("auditKeepDays"),
-		secrets: () => [config.adminToken, ...config.apiKeys, config.queue?.secretAccessKey, config.lookupToken, config.robloxOAuth?.clientSecret, config.webhookSecret, config.openCloudKey, config.notifyApiKey, config.notifyKey, config.alertWebhookUrl, runtime.get("alertWebhookUrl"), ...madeKeys, config.basinRead?.token, ...(migration?.secrets() ?? [])],
+		secrets: () => [config.adminToken, ...config.apiKeys, config.queue?.secretAccessKey, config.lookupToken, config.robloxOAuth?.clientSecret, config.webhookSecret, config.openCloudKey, config.notifyApiKey, config.observabilityKey, config.notifyKey, config.alertWebhookUrl, runtime.get("alertWebhookUrl"), ...madeKeys, config.basinRead?.token, ...(migration?.secrets() ?? [])],
 	});
 	// The mobile app's push registrations (server/mobile-push.ts): one per mobile app token, gone with it.
 	const mobilePush = await MobilePush.open(sqlite, {
@@ -1038,7 +1038,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	// Roblox's logs for one game server (server/roblox-servers.ts: Open Cloud with OPENCLOUD_API_KEY, short caches, a cap
 	// under Roblox's 100 calls a minute), and a per-IP cap on the requests.
 	const robloxServers = new RobloxServers({
-		...(config.openCloudKey ? { apiKey: config.openCloudKey } : {}),
+		...(config.observabilityKey ? { apiKey: config.observabilityKey } : {}),
 		...(config.universeId ? { universeId: config.universeId } : {}),
 		clock,
 		...(options.fetch ? { fetch: options.fetch } : {}),
@@ -1047,7 +1047,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	// Roblox Observability (server/roblox-observability.ts): with the Open Cloud key, a sync stores Roblox's status of each
 	// gone server and its play sessions (client FPS, memory, crashes), matched to ours. Off without the key.
 	const robloxObservability = await RobloxObservability.open(sqlite, {
-		...(config.openCloudKey ? { apiKey: config.openCloudKey } : {}),
+		...(config.observabilityKey ? { apiKey: config.observabilityKey } : {}),
 		...(config.universeId ? { universeId: config.universeId } : {}),
 		clock,
 		log,
@@ -2008,7 +2008,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 
 	/** POST /v1/roblox/observability/sync (settings:write): one sync now (the timer runs one every 5 minutes). */
 	async function observabilitySync(): Promise<Response> {
-		if (!robloxObservability.configured) return json(409, { error: "Roblox Observability is off: set OPENCLOUD_API_KEY (scope universe:read) and TYPETORCH_UNIVERSE_ID" });
+		if (!robloxObservability.configured) return json(409, { error: "Roblox Observability is off: set OPENCLOUD_OBSERVABILITY_KEY (a personal key; or OPENCLOUD_API_KEY) and TYPETORCH_UNIVERSE_ID" });
 		if (!fleet) return json(409, { error: "the fleet part is off: there are no servers to sync" });
 		const done = await robloxObservability.sync();
 		return json(200, { ...done, state: await robloxObservability.state() });

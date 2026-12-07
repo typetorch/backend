@@ -15,6 +15,7 @@ import { useParam } from "@/lib/hooks";
 import type { FleetAlert, FleetReportResult, FleetReports, FleetServer, FleetServers, GameColumn, GoneServer, ServerBudget } from "@/lib/types";
 // Plans/25: every JobId here links to its server page (/servers/<JobId>).
 import { alertBundle } from "./server/history";
+import { RobloxStatus, useRobloxServerStatus } from "./server/RobloxObservability";
 import { JobLink } from "./server/shared";
 
 type StreamState = "connecting" | "live" | "retrying";
@@ -585,7 +586,7 @@ export const GONE_COLUMNS: DataColumn<GoneServer>[] = [
 ];
 
 /** Plans/25 offline history: servers that closed or were lost (kept 30 days), so their pages stay reachable. */
-function RecentlyGone({ servers }: { servers: GoneServer[] }) {
+export function RecentlyGone({ servers }: { servers: GoneServer[] }) {
 	// Roblox's own word for how each ended (the backend's optional Roblox sync): a column once there is one.
 	const roblox = useRobloxServerStatus(servers.map((s) => s.job));
 	const byJob = roblox.data?.servers;

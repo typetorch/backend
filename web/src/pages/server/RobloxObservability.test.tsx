@@ -5,7 +5,9 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { api } from "@/lib/api";
 import { AuthProvider } from "@/lib/auth";
-import type { AuthInfo, RobloxSession } from "@/lib/types";
+import type { AuthInfo, PlayerStatsResult, RobloxSession } from "@/lib/types";
+import { SessionsView } from "@/components/player-detail/StatViews";
+import { RecentlyGone } from "../Fleet";
 import { RobloxSessionsSection, RobloxStatus } from "./RobloxObservability";
 
 beforeAll(() => {
@@ -99,5 +101,56 @@ describe("RobloxStatus", () => {
 		expect(container.textContent).toBe("–");
 		rerender(<RobloxStatus status={{ job: JOB, status: "developer_restarted", terminatedAt: null, memoryMb: null, frameRate: null, region: null, sessions: 0, crashed: 0 }} />);
 		expect(container.textContent).toBe("developer restarted");
+	});
+});
+
+describe("Fleet > Recently gone", () => {
+	const gone = (job: string) => ({ job, serverType: "public", branch: "prod", artifact: "a1", players: 0, maxPlayers: 60, startedAt: "2026-10-09T08:00:00Z", lastSeen: "2026-10-09T11:59:00Z", appliedSeq: 5, generation: 1, health: "ok", lastError: null, kernel: "0.5.7", experiment: false, closedAt: "2026-10-09T12:00:00Z", lostAt: null, state: "closed" as const });
+	it("gets a Roblox column once the backend has a status", async () => {
+		const spy = vi.spyOn(api, "robloxServerStatus").mockResolvedValue({ configured: true, servers: { [JOB]: { job: JOB, status: "crashed", terminatedAt: null, memoryMb: null, frameRate: null, region: null, sessions: 3, crashed: 2 } } });
+		wrap(<RecentlyGone servers={[gone(JOB), gone("job-other")]} />);
+		expect(await screen.findByText(/crashed · 2 client crashes/)).toBeTruthy();
+		expect(screen.getByRole("columnheader", { name: /Roblox/ })).toBeTruthy();
+		expect(spy).toHaveBeenCalledWith([JOB, "job-other"], expect.anything());
+	});
+	it("no column without one", async () => {
+		const spy = vi.spyOn(api, "robloxServerStatus").mockResolvedValue({ configured: false, servers: {} });
+		wrap(<RecentlyGone servers={[gone(JOB)]} />);
+		await vi.waitFor(() => expect(spy).toHaveBeenCalled());
+		expect(screen.queryByRole("columnheader", { name: /Roblox/ })).toBeNull();
+	});
+});
+
+describe("player Sessions table", () => {
+	const stats: PlayerStatsResult = {
+		pid: "p1",
+		window: { from: "2026-10-03T00:00:00.000Z", to: "2026-10-09T12:00:00.000Z", bucket: "day", bucketMs: 86_400_000, days: 7, clamped: false },
+		totals: { sessions: 2, events: 12, playtimeMinutes: 15, avgSessionMinutes: 7.5, medianSessionMinutes: 7.5, playtimePerDayMinutes: 2.1, activeDays: 2, robux: 0, purchases: 0, firstSeen: null, lastSeen: null },
+		series: [],
+		sessions: [
+			{ sid: "s1", start: "2026-10-08T10:15:00.000Z", end: "2026-10-08T10:20:00.000Z", minutes: 5, events: 4, firstSession: false, dev: "phone", art: "a2", job: JOB },
+			{ sid: "s2", start: "2026-10-03T10:00:00.000Z", end: "2026-10-03T10:10:00.000Z", minutes: 10, events: 8, firstSession: true, dev: "phone", art: "a1", job: JOB },
+		],
+		sessionsTruncated: false,
+		purchases: [],
+		purchasesTruncated: false,
+	};
+	it("gets Roblox's FPS, memory, exit and match per session, and the client log button for an owner", async () => {
+		const spy = vi.spyOn(api, "robloxSessions").mockResolvedValue({ configured: true, sessions: { s1: [session({ sid: "s1", exitReason: "Crashed", minFps: 7, confidence: "unsure" })] } });
+		vi.spyOn(api, "robloxClientLogs").mockResolvedValue({ sessionId: "x", jobId: JOB, placeId: 1, logs: [], nextPageToken: null, cached: false });
+		wrap(<SessionsView stats={stats} show="chart" onShow={() => {}} onSession={() => {}} />);
+		const table = await screen.findByRole("table", { name: "Sessions" });
+		expect(await within(table).findByText("crashed")).toBeTruthy();
+		expect(within(table).getByText("unsure")).toBeTruthy();
+		expect(within(table).getByText("7")).toBeTruthy();
+		expect(spy).toHaveBeenCalledWith(["s1", "s2"], expect.anything());
+		fireEvent.click(within(table).getByRole("button", { name: /Roblox client log of session/ }));
+		expect(await screen.findByText("Roblox has no client log lines for this session.")).toBeTruthy();
+	});
+	it("unchanged without Roblox data", async () => {
+		const spy = vi.spyOn(api, "robloxSessions").mockResolvedValue({ configured: false, sessions: {} });
+		wrap(<SessionsView stats={stats} show="chart" onShow={() => {}} onSession={() => {}} />, VIEWER);
+		await vi.waitFor(() => expect(spy).toHaveBeenCalled());
+		expect(screen.queryByRole("columnheader", { name: /Min FPS/ })).toBeNull();
 	});
 });

@@ -199,6 +199,30 @@ describe("the sync and its routes", () => {
 	});
 });
 
+describe("OPENCLOUD_OBSERVABILITY_KEY", () => {
+	test("a personal key for Roblox's servers and sessions; the group key keeps the rest", async () => {
+		const keys: string[] = [];
+		const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+			keys.push(new Headers(init?.headers).get("x-api-key") ?? "");
+			return /\/game-servers$/.test(new URL(String(input)).pathname) ? Response.json({ gameServers: [] }) : Response.json({ playSessions: [], totalCount: 0 });
+		}) as typeof fetch;
+		const h = await harness({ TYPETORCH_UNIVERSE_ID: String(UNIVERSE), OPENCLOUD_API_KEY: "group-key-for-tests-0001", OPENCLOUD_OBSERVABILITY_KEY: "personal-key-for-tests-0001" }, { fetch: fetchFn });
+		try {
+			h.setNow(T0);
+			expect((await h.call("/v1/fleet/heartbeat", post(API, { j: JOB, p: PLACE, pv: 412, n: 0 }))).status).toBe(202);
+			h.setNow(T0 + 60_000);
+			expect((await h.call("/v1/fleet/closing", post(API, { j: JOB }))).status).toBe(202);
+			for (let i = 0; i < 50 && !(await asJson(await h.call("/v1/fleet/servers?gone=1", { headers: bearer(ADMIN) }))).servers.length; i++) await new Promise((r) => setTimeout(r, 10));
+			h.setNow(T0 + 20 * 60_000);
+			expect((await h.call("/v1/roblox/observability/sync", { method: "POST", headers: bearer(ADMIN) })).status).toBe(200);
+			expect(keys.length).toBeGreaterThan(0);
+			expect(new Set(keys)).toEqual(new Set(["personal-key-for-tests-0001"]));
+		} finally {
+			await h.close();
+		}
+	});
+});
+
 describe("the sync without the scope, and over 500 sessions", () => {
 	async function store(fetchFn: typeof fetch, clock: () => number) {
 		const db = await openSqlite(":memory:");

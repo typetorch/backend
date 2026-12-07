@@ -1,6 +1,7 @@
 /**
  * Roblox Observability, optional: what Roblox itself knows about our game servers and player sessions, collected with
- * the backend's Open Cloud key (OPENCLOUD_API_KEY with `universe:read` on TYPETORCH_UNIVERSE_ID). Off without the key;
+ * the backend's Open Cloud key (OPENCLOUD_OBSERVABILITY_KEY, else OPENCLOUD_API_KEY, on TYPETORCH_UNIVERSE_ID). Roblox
+ * serves these to user-owned keys only: a group key gets 403. Off without the key;
  * when the key lacks the scope, the sync notes it and tries again later, and nothing else changes.
  *
  * A sync every few minutes takes game servers that closed or were lost a few minutes ago (Roblox is a few minutes
@@ -384,7 +385,7 @@ export class RobloxObservability {
 			if (status === 401 || status === 403) {
 				// The key lacks the scope: nothing is marked tried, the sync waits.
 				this.pausedUntil = now + SCOPE_RETRY_MS;
-				this.lastError = `the Open Cloud key can't read Roblox's servers and sessions: give it the universe:read scope on the game (${message})`;
+				this.lastError = `the Open Cloud key can't read Roblox's servers and sessions: Roblox serves them to a personal (user-owned) key with the game's server management and play session permissions, not a group key; set OPENCLOUD_OBSERVABILITY_KEY (${message})`;
 				this.o.log?.(`roblox observability: ${this.lastError}`);
 				this.lastSyncAt = now;
 				return done;

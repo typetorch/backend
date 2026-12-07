@@ -17,7 +17,7 @@ import { fmtInt, fmtTime } from "@/lib/format";
 import type { RobloxServerLog } from "@/lib/types";
 import { MEMORY_ONLY, Tone } from "./shared";
 
-export const ROBLOX_LOGS_OFF_TEXT = "Roblox's server logs need OPENCLOUD_API_KEY (with universe:read on the game) and TYPETORCH_UNIVERSE_ID on the backend.";
+export const ROBLOX_LOGS_OFF_TEXT = "Roblox's server logs need OPENCLOUD_OBSERVABILITY_KEY (a personal Open Cloud key that can read the game's servers; group keys can't) or OPENCLOUD_API_KEY, and TYPETORCH_UNIVERSE_ID on the backend.";
 export const ROBLOX_LOGS_DESCRIPTION = "Errors and warnings Roblox kept for this server, newest first (about 3 minutes behind; Roblox folds repeats into a count).";
 
 /** Roblox spells severities its own way: anything with "err" is an error, "warn" a warning. */

@@ -134,6 +134,7 @@ See [Runtime settings](#runtime-settings-the-settings-page).
 | `TYPETORCH_ROBLOX_BROKER_DISCOVERY` | no | Not needed: Roblox's discovery document is always pinned, by default to Roblox's own (`https://apis.roblox.com/oauth/.well-known/openid-configuration`), so the broker can never choose whose keys sign the Roblox ID token; a broker publishing another URL refuses every typetorch.dev login (logged once). Set it only to trust another discovery URL (a fake Roblox). A local (loopback) issuer may publish its own without a pin. |
 | `ROBLOX_WEBHOOK_SECRET` | no | The secret on Roblox's "Right to erasure" webhook. |
 | `OPENCLOUD_API_KEY` | no | An Open Cloud key with `universe-datastores.objects:read` (and `:list` for backfill, `:delete` with `TYPETORCH_ERASURE_DELETE_LINK=1`) for erasure and the identity backfill.; with `universe-messaging-service:publish` on the game's universe (and `TYPETORCH_UNIVERSE_ID`) it also sends remote debug's [instant wake](#instant-wake); with `universe:read` (and `TYPETORCH_UNIVERSE_ID`) the explorer shows Roblox's [server logs](#roblox-server-logs) per JobId; with `universe.analytics:read` (and `TYPETORCH_UNIVERSE_ID`) the Roblox page shows Roblox's own [play-through rate and impressions](#roblox-acquisition-numbers); with `universe.place.luau-execution-session:read` and `:write` the Maps page exports maps from the place, and with `asset:read` it says when an export is out of date; with `universe-datastores.objects:read` the Live events page checks what servers have; with `universe.user-restriction:read` (and `TYPETORCH_UNIVERSE_ID`) the player pages show the player's Roblox bans (current and history), and with `universe.user-restriction:write` admins can ban and unban there. One table per feature: [Open Cloud key scopes](https://www.typetorch.dev/guides/backend-operations#open-cloud-key-scopes) |
+| `OPENCLOUD_OBSERVABILITY_KEY` | no | The key for Roblox's [server logs](#roblox-server-logs) and [Roblox Observability](#roblox-observability-servers-and-sessions) (servers, play sessions, client logs), when `OPENCLOUD_API_KEY` can't read them. Roblox serves these to **personal (user-owned) keys** only: a group key gets 403 "Scope not authorized", and the Creator Hub's key editor doesn't offer them for a group key. Make a personal key with the game's server management and play session permissions (its owner must be able to edit the game). Default: `OPENCLOUD_API_KEY`. |
 | `TYPETORCH_UNIVERSE_ID` | no | The game's universe id (erasure ignores other games' requests; the instant wake publishes to it). |
 | `TYPETORCH_ALERT_WEBHOOK_URL` | no | A Discord, Slack or JSON webhook for critical alerts (https to a public host; the server won't start with another scheme, a private / loopback / link-local address or a local name). Also settable on the Settings page. Each send resolves the name and refuses private addresses, checks every redirect again (at most 3), and stops after 5 s. |
 
@@ -2776,7 +2777,8 @@ redeploy. If `OPENCLOUD_API_KEY` is already set for erasure, add the messaging-s
 
 Roblox keeps each game server's errors and warnings and serves them per JobId through Open Cloud's server management
 API (beta: [Observability](https://create.roblox.com/docs/cloud/reference/features/observability),
-`GameServers_ListGameServerLogs`). With `OPENCLOUD_API_KEY` given the **universe:read** scope on the game and
+`GameServers_ListGameServerLogs`). With `OPENCLOUD_OBSERVABILITY_KEY` (or `OPENCLOUD_API_KEY`) able to read them (the
+reference names the **universe:read** scope; Roblox serves it to personal keys only, not group keys) and
 `TYPETORCH_UNIVERSE_ID`, the backend reads them for the server page's **Roblox logs** section.
 
 - Roblox files a server's logs under its place and **place version**. Kernels that send `pv` (game.PlaceVersion) in the
@@ -2794,8 +2796,10 @@ API (beta: [Observability](https://create.roblox.com/docs/cloud/reference/featur
 
 ### Roblox Observability (servers and sessions)
 
-Optional, with the same key as the server logs (`OPENCLOUD_API_KEY` with **universe:read** on the game, and
-`TYPETORCH_UNIVERSE_ID`); without it nothing changes. Every 5 minutes a sync takes the game servers that closed or were
+Optional, with the same key as the server logs (`OPENCLOUD_OBSERVABILITY_KEY`, else `OPENCLOUD_API_KEY`, and
+`TYPETORCH_UNIVERSE_ID`); without it nothing changes. Roblox serves these APIs to **personal (user-owned) keys** only: a
+group key gets 403 "Scope not authorized" (the reference names `universe:read`; Roblox's play session guide asks for the
+QueryPlaySessions operation of the `universe-session-metadata-service` system, which a group key's editor doesn't list). Every 5 minutes a sync takes the game servers that closed or were
 lost in the last 2 days (at least 5 minutes ago: Roblox is a few minutes behind) and stores in the fleet SQLite file:
 
 - **Roblox's status of each server** (`GameServers_ListGameServers`, beta): how it ended (`crashed`, `out_of_memory`,

@@ -256,6 +256,12 @@ export interface ServerConfig {
 	notifyKey?: string;
 	/** OPENCLOUD_NOTIFY_KEY ?? OPENCLOUD_API_KEY: the Open Cloud key the sends use (user-notifications scope). Never logged. */
 	notifyApiKey?: string;
+	/**
+	 * OPENCLOUD_OBSERVABILITY_KEY ?? OPENCLOUD_API_KEY: the key for Roblox's server logs, servers, play sessions and client
+	 * logs. Roblox serves those to user-owned keys only (a group key gets 403), so a game whose main key is a group key
+	 * sets a personal key here. Never logged.
+	 */
+	observabilityKey?: string;
 	alertWebhookUrl?: string;
 	alertWebhookFormat?: "discord" | "slack" | "json";
 	alertWebhookLevels: Set<"critical" | "warning" | "info">;
@@ -723,6 +729,12 @@ export function loadConfig(argv: string[] = process.argv.slice(2), realEnv: Reco
 		if (apiKeys.includes(notifyApiKey) || notifyApiKey === adminToken) throw new Error("OPENCLOUD_NOTIFY_KEY must be an Open Cloud API key, not TYPETORCH_API_KEY or TYPETORCH_ADMIN_TOKEN");
 		if (/^[\x21-\x7e]{16,4096}$/.test(notifyApiKey)) config.notifyApiKey = notifyApiKey;
 		else warnings.push("OPENCLOUD_NOTIFY_KEY / OPENCLOUD_API_KEY doesn't look like an Open Cloud API key: notifications only dry-run");
+	}
+	const observabilityKey = env.OPENCLOUD_OBSERVABILITY_KEY || env.OPENCLOUD_API_KEY;
+	if (observabilityKey) {
+		if (apiKeys.includes(observabilityKey) || observabilityKey === adminToken) throw new Error("OPENCLOUD_OBSERVABILITY_KEY must be an Open Cloud API key, not TYPETORCH_API_KEY or TYPETORCH_ADMIN_TOKEN");
+		if (/^[\x21-\x7e]{16,4096}$/.test(observabilityKey)) config.observabilityKey = observabilityKey;
+		else warnings.push("OPENCLOUD_OBSERVABILITY_KEY / OPENCLOUD_API_KEY doesn't look like an Open Cloud API key: Roblox's server logs and sessions are off");
 	}
 	if (env.TYPETORCH_NOTIFY_KEY) {
 		if (!/^[A-Za-z0-9_-]{43}$/.test(env.TYPETORCH_NOTIFY_KEY)) throw new Error("TYPETORCH_NOTIFY_KEY must be 43 characters of base64url (typetorch notify key rotate makes one)");
