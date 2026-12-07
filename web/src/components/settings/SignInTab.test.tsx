@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { CentralLoginSection } from "@/components/CentralLoginSection";
 import { LoginPage } from "@/components/LoginPage";
+import { CentralLoginRow } from "@/components/settings/SignInTab";
 import { loginErrorText, loginOptionsOf } from "@/lib/auth";
 
 afterEach(() => {
@@ -33,18 +33,18 @@ describe("Sign in with typetorch.dev on the login page", () => {
 	});
 });
 
-describe("the Settings section", () => {
+describe("the Settings row", () => {
 	it("off: one read-only line", () => {
-		render(<CentralLoginSection info={{ on: false }} />);
+		render(<CentralLoginRow info={{ on: false }} />);
 		expect(screen.getByText("Off")).toBeTruthy();
 		expect(document.querySelector('[data-central-login="off"]')).toBeTruthy();
 	});
 
-	it("on: the issuer, the fingerprint and how access is decided; no trusted browsers", () => {
-		render(<CentralLoginSection info={{ on: true, issuer: "https://dash.typetorch.dev", fingerprint: FP }} />);
+	it("on: the issuer, the fingerprint; no trusted browsers", () => {
+		render(<CentralLoginRow info={{ on: true, issuer: "https://dash.typetorch.dev", fingerprint: FP }} />);
 		expect(screen.getByText(FP)).toBeTruthy();
-		expect(screen.getByText(/through https:\/\/dash\.typetorch\.dev/)).toBeTruthy();
-		expect(screen.getByText(/what their roles give them/)).toBeTruthy();
+		expect(screen.getByTitle("https://dash.typetorch.dev")).toBeTruthy();
+		expect(screen.getByText("On")).toBeTruthy();
 		expect(screen.queryByText(/trust/i)).toBeNull();
 	});
 });

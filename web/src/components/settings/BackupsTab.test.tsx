@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError, createApi } from "@/lib/api";
 import type { BackupsStatus } from "@/lib/types";
-import { BackupCard } from "./BackupCard";
+import { BackupsTab } from "./BackupsTab";
 
 afterEach(() => {
 	cleanup();
@@ -23,21 +23,22 @@ const status: BackupsStatus = {
 };
 
 function mount() {
+	vi.spyOn(api, "migrateStatus").mockRejectedValue(new ApiError(404, "not found", "/v1/admin/migrate"));
 	const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 	render(
 		<QueryClientProvider client={client}>
-			<BackupCard />
+			<BackupsTab />
 		</QueryClientProvider>,
 	);
 }
 
-describe("BackupCard", () => {
+describe("Backups tab", () => {
 	it("shows the schedule and the local backups; Back up now and Download call the backend", async () => {
 		vi.spyOn(api, "backups").mockResolvedValue(status);
 		const now = vi.spyOn(api, "backupNow").mockResolvedValue(status);
 		const download = vi.spyOn(api, "downloadBackup").mockRejectedValue(new ApiError(429, "rate limited", "/v1/admin/backups/download"));
 		mount();
-		expect(await screen.findByText("typetorch-backup-20261027T120000Z")).toBeTruthy();
+		expect(await screen.findByTitle("typetorch-backup-20261027T120000Z")).toBeTruthy();
 		expect(screen.getByText(/Every 24 hours, keeping the newest 3/)).toBeTruthy();
 		expect(screen.getByText(/Disk: .* free/)).toBeTruthy();
 		expect(screen.queryByRole("alert")).toBeNull();

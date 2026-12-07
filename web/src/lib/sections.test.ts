@@ -104,6 +104,6 @@ describe("sections in the command palette", () => {
 				.map((c) => c.title);
 		expect(titles("admin")).toContain("Send a test");
 		expect(titles("web")).not.toContain("Send a test");
-		expect(rankCommands(commands, "rate limits", context({ role: "web" })).flatMap((g) => g.commands).map((c) => c.title)).not.toContain("Rate limits");
+		expect(rankCommands(commands, "rate limits", context({ role: "web" })).flatMap((g) => g.commands).map((c) => c.title)).not.toContain("Traffic limits");
 	});
 });

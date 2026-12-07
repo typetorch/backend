@@ -58,7 +58,7 @@
  *   POST /v1/notify/user/reset-rev { uid }   (owners) clear one player's intent / prefs revs (security audit 2026-12-06)
  *   GET|PUT /v1/notify/config, GET /v1/notify/status | user | recent | users, PUT /v1/notify/keys, POST /v1/notify/test | send   (owners;
  *                                   experience notifications, plans/29: the pushed config, the queue, the signing keys, sends)
- *   GET|POST /v1/admin/keys, PATCH|DELETE /v1/admin/keys/<id>   keys in groups (plans/31, plans/38, server/keys.ts; the secret only in the POST answer)
+ *   GET|POST /v1/admin/keys, PATCH|DELETE /v1/admin/keys/<id>, POST /v1/admin/keys/<id>/regenerate   keys in groups (plans/31, plans/38, server/keys.ts; the secret only in the POST answers)
  *   GET  /v1/players/by-uid/<uid>/events | summary   one player's support rows (plans/31; a `players:read` key or an admin;
  *                                   pids from identities, the event names in `players.supportEvents` unless admin; audited)
  *
@@ -143,7 +143,7 @@ import { validateSettings } from "../settings.ts";
 import { BatchShapeError, validateBatch } from "../validate.ts";
 import { PACKAGE } from "../version.ts";
 import { AccessStore } from "./access.ts";
-import { ENV_KEYS, KeyError, KeyStore, type CallerKey, type EnvOrigin } from "./keys.ts";
+import { ENV_KEYS, KEEP_OLD_MAX_HOURS, KeyError, KeyStore, type CallerKey, type EnvOrigin } from "./keys.ts";
 import { metaGet, metaSet, parseUserId, RoleError, RoleStore, UserStore, type UserInfo } from "./roles.ts";
 import { can, isPermission, legacyRole, PERMISSION_INFO, PERMISSIONS, pathRules, ROUTES, ruleFor, READ_ONLY_PERMISSIONS, type Permission, type RouteRule } from "./permissions.ts";
 import { NAMES_MAX } from "../queries/player-support.ts";
@@ -753,7 +753,11 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			const env = ENV_KEYS[r.origin].env;
 			if (r.state === "saved") log(`access: ${env} saved as API key ${r.id} (${ENV_KEYS[r.origin].name})`);
 			else if (r.state === "revoked") log(`warning: ${env} is API key ${r.id}, which was revoked: that value no longer works. Set a new random value and restart to make a new key (or remove it)`);
-			else if (r.state === "rotated") log(`access: API key ${r.id} (${ENV_KEYS[r.origin].name}) revoked: ${env} holds another value now`);
+			else if (r.state === "replaced") {
+				const old = keys.get(r.id);
+				const working = old && keys.byId(r.id) !== undefined;
+				log(`warning: ${env} holds the old value of API key ${r.id}, which was regenerated as ${old?.replacedBy}: that value ${working ? `stops working at ${old.expiresAt}` : "no longer works"}. Set the new key there, or remove the variable`);
+			} else if (r.state === "rotated") log(`access: API key ${r.id} (${ENV_KEYS[r.origin].name}) revoked: ${env} holds another value now`);
 		}
 		const adminId = config.adminToken ? keys.idOfValue(config.adminToken) : undefined;
 		const adminKey = adminId ? keys.byId(adminId) : undefined;
@@ -806,7 +810,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			runtime.dropLegacyViewers();
 			if (legacy.length) log(`access: the old Viewers list became users with the viewer role (${added} of ${legacy.length}); the Viewers setting and TYPETORCH_WEB_VIEWERS are gone`);
 		} else if (config.legacyWebViewers.length) {
-			log("warning: TYPETORCH_WEB_VIEWERS is set but no longer read (its UserIds became users with the viewer role once): remove it, and manage users in the explorer (Settings, Access) or with typetorch users");
+			log("warning: TYPETORCH_WEB_VIEWERS is set but no longer read (its UserIds became users with the viewer role once): remove it, and manage users in the explorer (Settings, Users) or with typetorch users");
 		}
 		if ((await metaGet(sqlite, "migrated:owners")) === undefined) {
 			const owners = access.cliOwners();
@@ -3675,7 +3679,7 @@ ${goesTo}
 	 * access:manage. (Recovery without one: set a new TYPETORCH_ADMIN_TOKEN and restart.)
 	 */
 	const adminKeepsAWayIn = (without: { key?: string; user?: number }) =>
-		keys.anyActiveWith(["access:manage"], without.key) || users.ids().some((id) => id !== without.user && users.permissionsOf(id).has("access:manage"));
+		keys.anyActiveWith(["access:manage"], { ...(without.key ? { except: without.key } : {}) }) || users.ids().some((id) => id !== without.user && users.permissionsOf(id).has("access:manage"));
 	const NO_WAY_IN = "nobody could manage access any more (no other key or user with access:manage); recovery would need a new TYPETORCH_ADMIN_TOKEN and a restart";
 
 	function accessError(req: Request, action: string, error: unknown, details: Record<string, unknown> = {}): Response {
@@ -3686,7 +3690,54 @@ ${goesTo}
 		throw error;
 	}
 
-	/** GET|POST /v1/admin/keys, PATCH|DELETE /v1/admin/keys/<id> (access:manage). The secret is in the POST answer only, never audited. */
+	/** Remembers a key just made, so it is scrubbed from error text. */
+	function rememberMadeKey(key: string): void {
+		madeKeys.push(key);
+		if (madeKeys.length > 200) madeKeys.shift();
+	}
+
+	/** POST /v1/admin/keys/<id>/regenerate { keepOldHours? }: a new secret for a key, with its name, roles and expiry. */
+	async function regenerateKey(req: Request, id: string, admin: SignedIn): Promise<Response> {
+		const body = await accessBody(req, "{ keepOldHours? }");
+		if (body instanceof Response) return body;
+		try {
+			const done = await keys.regenerate(id, body, actorOf(admin).who, (key, hours) => {
+				grantable(admin, key.permissions);
+				// The caller's own key must outlive this answer: if it got lost, the old key still works to try again.
+				if (ownKeyId(admin) === id && hours === 0) throw new RoleError(`this is the key you are using: send keepOldHours (1-${KEEP_OLD_MAX_HOURS}) so it keeps working while you switch, or use another key`, 403);
+			});
+			rememberMadeKey(done.key);
+			const ended = await endLostAccess();
+			noteAudit(req, { action: "keys.regenerate", details: { id: done.info.id, name: done.info.name, roles: done.info.roles, replaced: id, oldStopsAt: done.stopsAt, ...(ended ? { sessionsEnded: ended } : {}) } });
+			log(`api key ${id} (${done.old.name}) regenerated as ${done.info.id} by ${actorOf(admin).who}; the old value stops at ${done.stopsAt}`);
+			const { id: newId, name, roles: keyRoles, permissions, role, scopes, createdAt, expiresAt } = done.info;
+			const env = done.old.origin ? ENV_KEYS[done.old.origin].env : undefined;
+			return json(
+				201,
+				{
+					id: newId,
+					key: done.key,
+					name,
+					roles: keyRoles,
+					permissions,
+					role,
+					scopes,
+					createdAt,
+					expiresAt,
+					replaced: { id, name: done.old.name, stopsAt: done.stopsAt, ...(done.old.origin ? { origin: done.old.origin, env } : {}) },
+					...(env ? { note: `${env} on the server, and any .env with the same value, still holds the old value: it stops working at ${done.stopsAt}, and a restart doesn't bring it back. Put the new key wherever the old one is used; the server itself no longer needs ${env}.${done.old.origin?.startsWith("env:fleet") || done.old.origin === "env:admin" ? " (Separate ingest nodes check their own environment: set the new key there too.)" : ""}` } : {}),
+				},
+				{ "cache-control": "no-store" },
+			);
+		} catch (error) {
+			return accessError(req, "keys.regenerate", error, { id });
+		}
+	}
+
+	/**
+	 * GET|POST /v1/admin/keys, PATCH|DELETE /v1/admin/keys/<id>, POST /v1/admin/keys/<id>/regenerate (access:manage). The
+	 * secret is in the POST answers only, never audited.
+	 */
 	async function keysRoute(req: Request, path: string, url: URL, admin: SignedIn): Promise<Response> {
 		const method = req.method;
 		if (path === "/v1/admin/keys") {
@@ -3696,8 +3747,7 @@ ${goesTo}
 			if (body instanceof Response) return body;
 			try {
 				const made = await keys.create(body, actorOf(admin).who, (names) => grantable(admin, permsOf(names)));
-				madeKeys.push(made.key);
-				if (madeKeys.length > 200) madeKeys.shift();
+				rememberMadeKey(made.key);
 				noteAudit(req, { action: "keys.create", details: { id: made.info.id, name: made.info.name, roles: made.info.roles, expiresAt: made.info.expiresAt } });
 				log(`api key ${made.info.id} (${made.info.name}, roles ${made.info.roles.join(",")}) created by ${actorOf(admin).who}`);
 				const { id, name, roles: keyRoles, permissions, role, scopes, createdAt, expiresAt } = made.info;
@@ -3705,6 +3755,12 @@ ${goesTo}
 			} catch (error) {
 				return accessError(req, "keys.create", error);
 			}
+		}
+		const regenerate = /^\/v1\/admin\/keys\/([^/]+)\/regenerate$/.exec(path);
+		if (regenerate) {
+			if (method !== "POST") return json(405, { error: "POST only" });
+			const id = regenerate[1] as string;
+			return /^[0-9a-z]{10}$/.test(id) ? regenerateKey(req, id, admin) : json(400, { error: "bad key id" });
 		}
 		const id = decodeURIComponent(path.slice("/v1/admin/keys/".length));
 		if (method !== "DELETE" && method !== "PATCH") return json(405, { error: "PATCH or DELETE only" });
@@ -3721,7 +3777,12 @@ ${goesTo}
 			if (method === "PATCH") {
 				const body = await accessBody(req, "{ roles }");
 				if (body instanceof Response) return body;
-				const { before, after } = await keys.update(id, body, (names) => grantable(admin, permsOf(names)));
+				const { before, after } = await keys.update(id, body, (names) => {
+					const next = permsOf(names);
+					grantable(admin, next);
+					// A caller on a regenerated key's old value, which stops soon, isn't a way in.
+					if (current?.permissions.includes("access:manage") && !next.has("access:manage") && !adminKeepsAWayIn({ key: id })) throw new RoleError(NO_WAY_IN, 409);
+				});
 				const ended = await endLostAccess();
 				noteAudit(req, { action, details: { id, name: after.name, before: before.roles, after: after.roles, ...(ended ? { sessionsEnded: ended } : {}) } });
 				log(`api key ${id} roles ${before.roles.join(",")} -> ${after.roles.join(",")} by ${actorOf(admin).who}`);
@@ -3809,14 +3870,31 @@ ${goesTo}
 		const method = req.method;
 		const view = (m: UserInfo) => ({ ...m, permissions: [...permsOf(m.roles)] });
 		if (path === "/v1/admin/users") {
-			if (method === "GET") return json(200, { users: users.list().map(view) });
+			if (method === "GET") {
+				const list = users.list();
+				// `names=1` (the explorer): usernames and avatars too. Without it the answer never waits for Roblox.
+				if (new URL(req.url).searchParams.get("names") !== "1") return json(200, { users: list.map(view) });
+				const profiles = await robloxProfiles.getMany(list.map((m) => m.userId), 1500);
+				return json(200, {
+					users: list.map((m) => {
+						const found = profiles.get(m.userId);
+						return { ...view(m), name: found?.name ?? null, displayName: found?.displayName ?? null, avatar: found?.avatar ?? null };
+					}),
+				});
+			}
 			if (method !== "POST") return json(405, { error: "GET or POST only" });
-			const body = await accessBody(req, "{ userId, roles, note? }");
+			const body = await accessBody(req, "{ userId or username, roles, note? }");
 			if (body instanceof Response) return body;
 			try {
 				const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
 				grantable(admin, permsOf(roleNames(b.roles)));
-				const made = await users.add(body, actorOf(admin).who);
+				let input: unknown = body;
+				if (b.userId === undefined && b.username !== undefined) {
+					const userId = typeof b.username === "string" ? await robloxProfiles.resolveUsername(b.username.trim()) : undefined;
+					if (userId === undefined) throw new RoleError("no Roblox user with that username was found: check the spelling, or use their UserId", 404);
+					input = { ...b, userId };
+				}
+				const made = await users.add(input, actorOf(admin).who);
 				mirrorLegacyOwners();
 				noteAudit(req, { action: "users.add", details: { userId: made.userId, roles: made.roles } });
 				log(`user ${made.userId} (${made.roles.join(",")}) added by ${actorOf(admin).who}`);
@@ -3840,6 +3918,7 @@ ${goesTo}
 					const next = permsOf(roleNames(b.roles));
 					grantable(admin, next);
 					if (ownUserId(admin) === userId && current && permsOf(current.roles).has("access:manage") && !next.has("access:manage")) throw new RoleError("you can't take your own access:manage away: ask another admin", 403);
+					if (current && permsOf(current.roles).has("access:manage") && !next.has("access:manage") && !adminKeepsAWayIn({ user: userId })) throw new RoleError(NO_WAY_IN, 409);
 				}
 				const { before, after } = await users.update(userId, body);
 				const ended = await endLostAccess();

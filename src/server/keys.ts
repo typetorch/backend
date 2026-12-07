@@ -4,7 +4,7 @@
  * fleet SQLite file:
  *
  *   api_keys (id PK, name, role, hash, created_at, created_by, expires_at, last_used_at, revoked_at,  <- plans/31 columns
- *             roles, access_expires_at)                                                              <- this build's
+ *             roles, access_expires_at, origin, replaced_by)                                         <- this build's
  *
  * `hash` = SHA-256 hex of the whole key string. A request's key is parsed for its id, the row is found in memory (every
  * active key is cached), and the hash is compared in constant time. Revoked or expired keys answer like unknown ones
@@ -31,6 +31,10 @@
  * Changing an env token rotates it, as it did before API keys: at start, an active key saved from an earlier value of the
  * same variable (admin; fleet with its previous; lookup) is revoked once that variable holds another value. Unsetting a
  * variable revokes nothing (its key stays until revoked in the explorer).
+ *
+ * Regenerating (`regenerate`): a NEW row with the old one's name, roles and expiry; the old row gets `replaced_by` = the new
+ * id and is revoked at once, or keeps working for a set time (its expiry shortened, never lengthened). The old row is never
+ * deleted, so an env variable still holding its value can't bring it back.
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { FleetDb } from "../fleet/db.ts";
@@ -41,6 +45,9 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, hash TEXT NOT NULL, created_at INTEGER NOT NULL, created_by TEXT NOT NULL, expires_at INTEGER, last_used_at INTEGER, revoked_at INTEGER);
 CREATE INDEX IF NOT EXISTS api_keys_name ON api_keys (name, revoked_at);
 `;
+
+/** What a start found for an env token; `replaced`: it holds the old value of a regenerated key. */
+export type EnvState = "saved" | "active" | "revoked" | "rotated" | "replaced";
 
 /** Where a key from the environment comes from (`api_keys.origin`); null for a key made with the API. */
 export type EnvOrigin = "env:admin" | "env:fleet" | "env:fleet-previous" | "env:lookup";
@@ -63,8 +70,13 @@ export type { KeyRole };
 
 export const KEY_PATTERN = /^ttk_([0-9a-z]{10})_([A-Za-z0-9_-]{43})$/;
 export const NAME_PATTERN = /^[a-z0-9._-]{1,48}$/;
-/** Keys a backend keeps (active and revoked): a bound on the table and the cache. */
+/** Keys a backend keeps (active and revoked; a regenerated key counts once, however often): the bound on `create`. */
 export const KEYS_MAX = 1000;
+/** Every row, the old values of regenerated keys too (they are never deleted): the bound on the table and the cache. */
+export const ROWS_MAX = 5000;
+/** How long a regenerated key's old value may keep working. */
+export const KEEP_OLD_MAX_HOURS = 168;
+const HOUR_MS = 3_600_000;
 const LAST_USED_EVERY_MS = 60_000;
 const DAY_MS = 86_400_000;
 /** The `expires_at` an older build sees for a key it must refuse (no plans/31 role fits it). */
@@ -90,6 +102,17 @@ export interface KeyInfo {
 	origin?: EnvOrigin;
 	/** For a key saved from the environment: what it is, in plain words. */
 	about?: string;
+	/** The old value of a regenerated key: the new key's id. It stopped at `revokedAt`, or stops at `expiresAt`. */
+	replacedBy?: string;
+}
+
+/** What `regenerate` did: the new key (the secret only here) and the old one. */
+export interface Regenerated {
+	key: string;
+	info: KeyInfo;
+	old: KeyInfo;
+	/** When the old value stops (or stopped) working. */
+	stopsAt: string;
 }
 
 /** A key that authenticated a request. */
@@ -117,6 +140,8 @@ interface Row {
 	roles: string | null;
 	access_expires_at: number | null;
 	origin: string | null;
+	/** Regenerated: the id of the key that replaced this one. */
+	replaced_by: string | null;
 }
 
 export class KeyError extends Error {
@@ -178,6 +203,7 @@ export class KeyStore {
 		if (!columns.includes("access_expires_at")) await db.exec("ALTER TABLE api_keys ADD COLUMN access_expires_at INTEGER");
 		// Keys saved from the environment (nullable: an older build's INSERT still works).
 		if (!columns.includes("origin")) await db.exec("ALTER TABLE api_keys ADD COLUMN origin TEXT");
+		if (!columns.includes("replaced_by")) await db.exec("ALTER TABLE api_keys ADD COLUMN replaced_by TEXT");
 		// One row per value: two processes of a rolling deploy saving the same env token make one key. (A table with equal
 		// hashes already, which real keys never have, keeps a plain index.)
 		try {
@@ -227,6 +253,7 @@ export class KeyStore {
 			roles: r.roles ?? null,
 			access_expires_at: n(r.access_expires_at),
 			origin: r.origin ?? null,
+			replaced_by: r.replaced_by ?? null,
 		};
 	}
 
@@ -247,7 +274,9 @@ export class KeyStore {
 			if (r.role === want.role && r.expires_at === want.expires_at && !this.unsaved.has(r.id)) continue;
 			r.role = want.role;
 			r.expires_at = want.expires_at;
-			await this.db.run("UPDATE api_keys SET role = ?, expires_at = ?, roles = ?, access_expires_at = ? WHERE id = ?", [r.role, r.expires_at, r.roles, r.access_expires_at, r.id]);
+			// The real roles and expiry only for a row that lacks them: a regenerate running now may be changing the expiry.
+			if (this.unsaved.has(r.id)) await this.db.run("UPDATE api_keys SET role = ?, expires_at = ?, roles = ?, access_expires_at = ? WHERE id = ?", [r.role, r.expires_at, r.roles, r.access_expires_at, r.id]);
+			else await this.db.run("UPDATE api_keys SET role = ?, expires_at = ? WHERE id = ?", [r.role, r.expires_at, r.id]);
 			this.unsaved.delete(r.id);
 			changed++;
 		}
@@ -269,6 +298,11 @@ export class KeyStore {
 		throw new KeyError("roles is an array of role names (or role: one role name)", 400);
 	}
 
+	/** Whether a key keeps its name from others: not revoked, and not the old value of a regenerated key. */
+	private holdsName(r: Row): boolean {
+		return r.revoked_at === null && r.replaced_by === null;
+	}
+
 	/** Creates a key. Returns the key string (only here) and its info. Throws KeyError / RoleError on bad input. */
 	async create(input: unknown, createdBy: string, check: GrantCheck): Promise<{ key: string; info: KeyInfo }> {
 		const b = (typeof input === "object" && input !== null && !Array.isArray(input) ? input : {}) as Record<string, unknown>;
@@ -281,8 +315,9 @@ export class KeyStore {
 		}
 		check(roles);
 		const now = this.clock();
-		if ([...this.rows.values()].some((r) => r.name === b.name && r.revoked_at === null)) throw new KeyError(`a key named ${b.name} exists: revoke it first, or pick another name`, 409);
-		if (this.rows.size >= KEYS_MAX) throw new KeyError(`at most ${KEYS_MAX} keys (revoked ones count)`, 409);
+		if ([...this.rows.values()].some((r) => r.name === b.name && this.holdsName(r))) throw new KeyError(`a key named ${b.name} exists: revoke it first, or pick another name`, 409);
+		const kept = [...this.rows.values()].filter((r) => r.replaced_by === null).length;
+		if (kept >= KEYS_MAX || this.rows.size >= ROWS_MAX) throw new KeyError(`at most ${KEYS_MAX} keys (revoked ones count)`, 409);
 		let id = newId();
 		while (this.rows.has(id)) id = newId();
 		const key = `ttk_${id}_${randomBytes(32).toString("base64url")}`;
@@ -299,6 +334,7 @@ export class KeyStore {
 			roles: JSON.stringify(roles),
 			access_expires_at: expiresDays !== undefined ? now + expiresDays * DAY_MS : null,
 			origin: null,
+			replaced_by: null,
 		};
 		Object.assign(row, this.legacyOf(row));
 		await this.db.run("INSERT INTO api_keys (id, name, role, hash, created_at, created_by, expires_at, last_used_at, revoked_at, roles, access_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)", [
@@ -321,21 +357,23 @@ export class KeyStore {
 	 * alone: a revoked one stays revoked. Not bound by KEYS_MAX (a recovery admin key always gets in). Returns what
 	 * happened to each, by key id only (never a value).
 	 */
-	async importEnv(values: readonly { origin: EnvOrigin; value: string }[]): Promise<{ origin: EnvOrigin; id: string; state: "saved" | "active" | "revoked" | "rotated" }[]> {
-		const out: { origin: EnvOrigin; id: string; state: "saved" | "active" | "revoked" | "rotated" }[] = [];
+	async importEnv(values: readonly { origin: EnvOrigin; value: string }[]): Promise<{ origin: EnvOrigin; id: string; state: EnvState }[]> {
+		const out: { origin: EnvOrigin; id: string; state: EnvState }[] = [];
+		type Found = { id: string; revoked_at: number | null; replaced_by: string | null };
+		const stateOf = (r: Found): EnvState => (r.replaced_by !== null ? "replaced" : r.revoked_at === null ? "active" : "revoked");
 		for (const { origin, value } of values) {
 			if (!value) continue;
 			const hash = sha256(value);
-			const found = await this.db.first<{ id: string; revoked_at: number | null }>("SELECT id, revoked_at FROM api_keys WHERE hash = ?", [hash]);
+			const found = await this.db.first<Found>("SELECT id, revoked_at, replaced_by FROM api_keys WHERE hash = ?", [hash]);
 			if (found) {
-				out.push({ origin, id: found.id, state: found.revoked_at === null ? "active" : "revoked" });
+				out.push({ origin, id: found.id, state: stateOf(found) });
 				continue;
 			}
 			const def = ENV_KEYS[origin];
 			const now = this.clock();
 			let id = newId();
 			while (this.rows.has(id) || (await this.db.first("SELECT id FROM api_keys WHERE id = ?", [id]))) id = newId();
-			const row: Row = { id, name: def.name, role: "lookup", hash, created_at: now, created_by: `environment (${def.env})`, expires_at: null, last_used_at: null, revoked_at: null, roles: JSON.stringify(def.roles), access_expires_at: null, origin };
+			const row: Row = { id, name: def.name, role: "lookup", hash, created_at: now, created_by: `environment (${def.env})`, expires_at: null, last_used_at: null, revoked_at: null, roles: JSON.stringify(def.roles), access_expires_at: null, origin, replaced_by: null };
 			Object.assign(row, this.legacyOf(row));
 			// OR IGNORE: the other process of a rolling deploy may save the same value at the same moment (unique hash).
 			const r = await this.db.run(
@@ -346,23 +384,38 @@ export class KeyStore {
 				this.rows.set(id, row);
 				out.push({ origin, id, state: "saved" });
 			} else {
-				const again = await this.db.first<{ id: string; revoked_at: number | null }>("SELECT id, revoked_at FROM api_keys WHERE hash = ?", [hash]);
-				if (again) out.push({ origin, id: again.id, state: again.revoked_at === null ? "active" : "revoked" });
+				const again = await this.db.first<Found>("SELECT id, revoked_at, replaced_by FROM api_keys WHERE hash = ?", [hash]);
+				if (again) out.push({ origin, id: again.id, state: stateOf(again) });
 			}
 		}
 		if (out.some((o) => o.state !== "saved")) await this.reload();
-		// Rotation: an earlier value of a variable that now holds another one is revoked.
+		// Rotation: an earlier value of a variable that now holds another one is revoked. Not when the variable holds what
+		// that key was regenerated as: then the old value keeps the time it was given.
 		const groups: EnvOrigin[][] = [["env:admin"], ["env:fleet", "env:fleet-previous"], ["env:lookup"]];
 		for (const group of groups) {
 			const current = values.filter((v) => v.value && group.includes(v.origin)).map((v) => sha256(v.value));
 			if (!current.length) continue;
 			for (const r of this.rows.values()) {
-				if (r.revoked_at !== null || !isOrigin(r.origin) || !group.includes(r.origin) || current.includes(r.hash)) continue;
+				if (r.revoked_at !== null || !isOrigin(r.origin) || !group.includes(r.origin) || current.includes(r.hash) || this.newerIsOneOf(r, current)) continue;
 				await this.revoke(r.id);
 				out.push({ origin: r.origin, id: r.id, state: "rotated" });
 			}
 		}
 		return out;
+	}
+
+	/** Whether a regenerated key's newer value (any number of times newer) is one of these hashes. */
+	private newerIsOneOf(r: Row, hashes: readonly string[]): boolean {
+		const seen = new Set<string>();
+		let next = r.replaced_by;
+		while (next !== null && !seen.has(next)) {
+			seen.add(next);
+			const row = this.rows.get(next);
+			if (!row) return false;
+			if (hashes.includes(row.hash)) return true;
+			next = row.replaced_by;
+		}
+		return false;
 	}
 
 	/** The key (any state) whose hash is SHA-256 of this value, or undefined: which record an env value is. */
@@ -380,16 +433,96 @@ export class KeyStore {
 		const roles = this.rolesOfInput(b);
 		check(roles);
 		const before = this.info(row);
-		const next: Row = { ...row, roles: JSON.stringify(roles) };
-		Object.assign(next, this.legacyOf(next));
-		await this.db.run("UPDATE api_keys SET roles = ?, role = ?, expires_at = ? WHERE id = ?", [next.roles, next.role, next.expires_at, id]);
-		this.rows.set(id, next);
-		return { before, after: this.info(next) };
+		const next = JSON.stringify(roles);
+		const legacy = this.legacyOf({ ...row, roles: next });
+		await this.db.run("UPDATE api_keys SET roles = ?, role = ?, expires_at = ? WHERE id = ?", [next, legacy.role, legacy.expires_at, id]);
+		// In place: a revoke or a regenerate that ran meanwhile changed this row and must not be undone.
+		row.roles = next;
+		Object.assign(row, this.legacyOf(row));
+		return { before, after: this.info(row) };
 	}
 
-	/** The keys, newest first (revoked ones with `all`); never a hash or a secret. */
+	/**
+	 * Regenerates an active key: a new key with its name, roles and expiry, in one transaction with the old one's end (now,
+	 * or after `keepOldHours`, never later than its own expiry). A key saved from the environment becomes an ordinary one
+	 * ("admin (from env)" -> "admin"). `check` sees the key and the hours and throws (403) when the caller may not.
+	 */
+	async regenerate(id: string, input: unknown, createdBy: string, check: (key: KeyInfo, keepOldHours: number) => void): Promise<Regenerated> {
+		if (input !== undefined && (typeof input !== "object" || input === null || Array.isArray(input))) throw new KeyError("body is { keepOldHours? }", 400);
+		const hours = (input as { keepOldHours?: unknown } | undefined)?.keepOldHours ?? 0;
+		if (typeof hours !== "number" || !Number.isSafeInteger(hours) || hours < 0 || hours > KEEP_OLD_MAX_HOURS) throw new KeyError(`keepOldHours is a whole number from 0 to ${KEEP_OLD_MAX_HOURS}`, 400);
+		const row = this.rows.get(id);
+		if (!row) throw new KeyError("no such key", 404);
+		check(this.info(row), hours);
+		const now = this.clock();
+		const again = (newer: string) => new KeyError(`this key was already regenerated: its new id is ${newer}`, 409);
+		if (row.replaced_by !== null) throw again(row.replaced_by);
+		if (row.revoked_at !== null) throw new KeyError("this key is revoked: create a new one", 409);
+		if (!this.active(row, now)) throw new KeyError("this key has expired: create a new one", 409);
+		if (this.rows.size >= ROWS_MAX) throw new KeyError(`at most ${ROWS_MAX} keys, the old values of regenerated ones included`, 409);
+
+		let newKeyId = newId();
+		while (this.rows.has(newKeyId)) newKeyId = newId();
+		const key = `ttk_${newKeyId}_${randomBytes(32).toString("base64url")}`;
+		const made: Row = {
+			id: newKeyId,
+			name: this.nameFor(row),
+			role: "lookup",
+			hash: sha256(key),
+			created_at: now,
+			created_by: createdBy.slice(0, 120),
+			expires_at: null,
+			last_used_at: null,
+			revoked_at: null,
+			roles: row.roles,
+			access_expires_at: row.access_expires_at,
+			origin: null,
+			replaced_by: null,
+		};
+		Object.assign(made, this.legacyOf(made));
+		const revoked = hours === 0 ? now : null;
+		const ends = hours === 0 ? row.access_expires_at : Math.min(row.access_expires_at ?? Number.POSITIVE_INFINITY, now + hours * HOUR_MS);
+		// The old value's end for an older build too (rollback): its expires_at.
+		const legacy = this.legacyOf({ ...row, access_expires_at: ends });
+		await this.db.transaction((tx) => {
+			// Only a key nobody changed, revoked or regenerated meanwhile (another request, or the other server of a rolling deploy).
+			const done = tx.run("UPDATE api_keys SET replaced_by = ?, revoked_at = ?, access_expires_at = ?, role = ?, expires_at = ? WHERE id = ? AND revoked_at IS NULL AND replaced_by IS NULL AND roles IS ?", [made.id, revoked, ends, legacy.role, legacy.expires_at, id, made.roles]);
+			if (done.changes !== 1) throw new KeyError("this key was just changed, revoked or regenerated: list the keys again", 409);
+			tx.run("INSERT INTO api_keys (id, name, role, hash, created_at, created_by, expires_at, last_used_at, revoked_at, roles, access_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)", [
+				made.id,
+				made.name,
+				made.role,
+				made.hash,
+				made.created_at,
+				made.created_by,
+				made.expires_at,
+				made.roles,
+				made.access_expires_at,
+			]);
+		});
+		row.replaced_by = made.id;
+		// A revoke that ran meanwhile stays.
+		row.revoked_at ??= revoked;
+		row.access_expires_at = ends;
+		Object.assign(row, this.legacyOf(row));
+		this.rows.set(made.id, made);
+		return { key, info: this.info(made), old: this.info(row), stopsAt: iso(revoked ?? ends) as string };
+	}
+
+	/** A regenerated key's name: its own, or for one saved from the environment (no name the API takes) a free one like it. */
+	private nameFor(row: Row): string {
+		if (NAME_PATTERN.test(row.name)) return row.name;
+		const base = isOrigin(row.origin) ? row.origin.slice("env:".length) : "key";
+		const taken = new Set([...this.rows.values()].filter((r) => this.holdsName(r)).map((r) => r.name));
+		let name = base;
+		for (let n = 2; taken.has(name); n++) name = `${base}-${n}`;
+		return name;
+	}
+
+	/** The keys, newest first (revoked ones, and old values that stopped working, with `all`); never a hash or a secret. */
 	list(all: boolean): KeyInfo[] {
-		const rows = [...this.rows.values()].filter((r) => all || r.revoked_at === null).sort((a, b) => b.created_at - a.created_at);
+		const now = this.clock();
+		const rows = [...this.rows.values()].filter((r) => all || (r.revoked_at === null && (r.replaced_by === null || this.active(r, now)))).sort((a, b) => b.created_at - a.created_at);
 		return rows.map((r) => this.info(r));
 	}
 
@@ -449,11 +582,14 @@ export class KeyStore {
 		return this.caller(row);
 	}
 
-	/** Whether any active key holds every permission of these (the admin role keeps a way in). */
-	anyActiveWith(permissions: readonly Permission[], except?: string): boolean {
+	/**
+	 * Whether any active key holds every permission of these (the admin role keeps a way in). `lasting`: the key `except`
+	 * doesn't count (it is about to go), nor does a regenerated key's old value (it stops soon).
+	 */
+	anyActiveWith(permissions: readonly Permission[], lasting?: { except?: string }): boolean {
 		const now = this.clock();
 		for (const r of this.rows.values()) {
-			if (r.id === except || !this.active(r, now)) continue;
+			if (!this.active(r, now) || (lasting && (r.id === lasting.except || r.replaced_by !== null))) continue;
 			const held = this.roles.permissionsOf(rolesOfRow(r));
 			if (permissions.every((p) => held.has(p))) return true;
 		}
@@ -489,6 +625,7 @@ export class KeyStore {
 			revokedAt: iso(r.revoked_at),
 			builtIn: false,
 			...(origin ? { origin, about: ENV_KEYS[origin].about } : {}),
+			...(r.replaced_by !== null ? { replacedBy: r.replaced_by } : {}),
 		};
 	}
 }

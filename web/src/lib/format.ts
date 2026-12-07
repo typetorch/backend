@@ -51,6 +51,16 @@ export function fmtAgo(iso: string | number | null | undefined, now = Date.now()
 	return `${Math.floor(s / 86_400)} d ago`;
 }
 
+/** "in 12 d" / "in 5 h" until an instant (an expiry, the next backup). */
+export function fmtIn(iso: string, now = Date.now()): string {
+	const s = Math.round((new Date(iso).getTime() - now) / 1000);
+	if (Number.isNaN(s)) return "–";
+	if (s <= 0) return "expired";
+	if (s < 3600) return `in ${Math.max(1, Math.floor(s / 60))} min`;
+	if (s < 86_400) return `in ${Math.floor(s / 3600)} h`;
+	return `in ${Math.floor(s / 86_400)} d`;
+}
+
 /** A long id shortened for tables: "18245d7c…4c221da6". */
 export function shortId(id: string | null | undefined, keep = 8): string {
 	if (!id) return "–";
