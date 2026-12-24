@@ -34,6 +34,10 @@
  *   GET  /v1/roblox/servers/<job>/sessions            Roblox's play sessions on one server (FPS, memory, exit reason)
  *   GET  /v1/roblox/sessions?sids=a,b                 the Roblox sessions matched to our sessions
  *   GET  /v1/roblox/sessions/<id>/logs?severity=&search=&order=&pageToken=   one session's client logs (sensitive:read)
+ *   GET  /v1/roblox/crash-dumps?artifact=&branch=&job=&hours=&limit=   Roblox's crash dumps tied to our builds and servers
+ *   GET  /v1/roblox/crash-dumps/builds?hours=        crashes per build ("build X crashed N servers")
+ *   GET  /v1/roblox/crash-dumps/<dumpId>             one dump with its full JSON (sensitive:read)
+ *   POST /v1/roblox/crash-dumps/sync                 one crash dump sync now (settings:write)
  *                                   the errors and warnings Roblox kept for one game server (Open Cloud server management;
  *                                   OPENCLOUD_API_KEY with universe:read and TYPETORCH_UNIVERSE_ID; the place and version
  *                                   come from the server's heartbeats, the query can name them; cached 20 s)
@@ -184,6 +188,7 @@ import { MAX_PRODUCT_IDS, parseIdList, RobloxProducts } from "./roblox-products.
 import { BAN_BODY_MAX, BanInputError, forViewer, parseBan, parseUnban, PlayerBansError, PlayerBansReader } from "./player-bans.ts";
 import { RobloxServers, RobloxServersError, SEARCH_MAX, SEVERITY_PATTERN } from "./roblox-servers.ts";
 import { RobloxObservability } from "./roblox-observability.ts";
+import { CrashDumps } from "./crash-dumps.ts";
 import type { JobSessionsResult } from "../queries/job-sessions.ts";
 import { ACQUISITION_DAYS, OFF_MESSAGE as ANALYTICS_OFF, RobloxAnalytics, RobloxAnalyticsError } from "./roblox-analytics.ts";
 import { RobloxProfiles, USERNAME_SEARCH } from "./roblox-profiles.ts";
@@ -291,6 +296,11 @@ export interface App {
 	readonly liveDebug?: LiveDebugHub;
 	/** Plans/29: experience notifications (notify.db, the planner, the sender, the signing keys). */
 	readonly notify: NotifyService;
+	/**
+	 * Roblox's game server crash dumps tied to our builds (server/crash-dumps.ts). `latestForArtifact` is what a hotfix
+	 * draft reads: one build's latest crashes with their full dumps.
+	 */
+	readonly crashDumps: CrashDumps;
 	/** Plans/35 A: the migration job (pulls an old server's history through its export API). */
 	readonly migration: Migration;
 	/** Plans/35 D: the busy 503's counters. */
@@ -1059,6 +1069,16 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 			const r = (await w.query("job-sessions", { from: new Date(from).toISOString(), to: new Date(to).toISOString() }, { jobs })) as JobSessionsResult;
 			return r.rows;
 		},
+	});
+	// Roblox's game server crash dumps (server/crash-dumps.ts, Experimental API): a sync stores each new dump and ties it
+	// to the fleet's server and build that crashed; a build's crashes raise the `crash_dumps` alert. Off without the key.
+	const crashDumps = await CrashDumps.open(sqlite, {
+		...(config.observabilityKey ? { apiKey: config.observabilityKey } : {}),
+		...(config.universeId ? { universeId: config.universeId } : {}),
+		clock,
+		log,
+		...(options.fetch ? { fetch: options.fetch } : {}),
+		...(fleet ? { alert: (a) => fleet.serverAlert(a) } : {}),
 	});
 	// One player's Roblox bans (server/player-bans.ts: Open Cloud user restrictions, cached a minute); admins ban and unban.
 	const playerBans = new PlayerBansReader({
@@ -2066,6 +2086,60 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		} catch (error) {
 			return robloxServersFailure(error);
 		}
+	}
+
+	// Roblox crash dumps (server/crash-dumps.ts) ---------------------------------------------------------------------
+
+	const DUMP_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+	const BUILD_ID = /^[A-Za-z0-9._:@+-]{1,128}$/;
+	/** The hours a crash list or summary covers (?hours=, 1 to 90 days, default 24). */
+	function crashHours(url: URL): number | Response {
+		const raw = url.searchParams.get("hours");
+		if (raw === null) return 24;
+		const n = Number(raw);
+		if (!Number.isInteger(n) || n < 1 || n > 90 * 24) return json(400, { error: "hours: 1 to 2160" });
+		return n;
+	}
+
+	/** GET /v1/roblox/crash-dumps?artifact=&branch=&job=&hours=&limit=: stored dumps, newest first, and the sync's state. */
+	async function crashDumpList(url: URL): Promise<Response> {
+		for (const key of url.searchParams.keys()) if (!["artifact", "branch", "job", "hours", "limit"].includes(key)) return json(400, { error: `unknown parameter ${JSON.stringify(key.slice(0, 40))}` });
+		const hours = crashHours(url);
+		if (hours instanceof Response) return hours;
+		const artifact = url.searchParams.get("artifact") ?? "";
+		const branch = url.searchParams.get("branch") ?? "";
+		const job = url.searchParams.get("job") ?? "";
+		if (artifact && !BUILD_ID.test(artifact)) return json(400, { error: "bad artifact" });
+		if (branch && !BUILD_ID.test(branch)) return json(400, { error: "bad branch" });
+		if (job && !JOB_ID.test(job)) return json(400, { error: "bad JobId" });
+		const limit = Number(url.searchParams.get("limit") ?? 100);
+		if (!Number.isInteger(limit) || limit < 1 || limit > 500) return json(400, { error: "limit: 1 to 500" });
+		// A build or a server: every dump kept; otherwise the last `hours`.
+		const since = artifact || job ? undefined : clock() - hours * 3_600_000;
+		const dumps = await crashDumps.list({ ...(artifact ? { artifact } : {}), ...(branch ? { branch } : {}), ...(job ? { job } : {}), ...(since !== undefined ? { sinceMs: since } : {}), limit });
+		return json(200, { state: await crashDumps.state(), dumps });
+	}
+
+	/** GET /v1/roblox/crash-dumps/builds?hours=: crashes per build in the last `hours` ("build X crashed N servers"). */
+	async function crashDumpBuilds(url: URL): Promise<Response> {
+		const hours = crashHours(url);
+		if (hours instanceof Response) return hours;
+		return json(200, { state: await crashDumps.state(), hours, ...(await crashDumps.byBuild(clock() - hours * 3_600_000)) });
+	}
+
+	/** GET /v1/roblox/crash-dumps/<dumpId> (sensitive:read: a DataModel dump may name players): one dump with its JSON. */
+	async function crashDumpOne(id: string): Promise<Response> {
+		if (!DUMP_ID.test(id)) return json(400, { error: "bad dump id" });
+		const dump = await crashDumps.get(id);
+		return dump ? json(200, dump) : json(404, { error: "no such crash dump (the sync stores them every 5 minutes)" });
+	}
+
+	/** POST /v1/roblox/crash-dumps/sync (settings:write): one sync now, even right after a refusal. */
+	async function crashDumpSync(): Promise<Response> {
+		if (!crashDumps.configured) return json(409, { error: "Roblox crash dumps are off: set OPENCLOUD_OBSERVABILITY_KEY (a personal key with universe.crash-dump:read; or OPENCLOUD_API_KEY) and TYPETORCH_UNIVERSE_ID" });
+		if (!fleet) return json(409, { error: "the fleet part is off: there are no servers to tie crashes to" });
+		const done = await crashDumps.sync(true);
+		return json(200, { ...done, state: await crashDumps.state() });
 	}
 
 	function robloxServersFailure(error: unknown): Response {
@@ -4649,6 +4723,11 @@ ${goesTo}
 			if (path === "/v1/roblox/observability/sync") return method === "POST" ? observabilitySync() : json(405, { error: "POST only" });
 			if (path === "/v1/roblox/servers/status") return method === "GET" ? robloxServerStatus(url) : json(405, { error: "GET only" });
 			if (path === "/v1/roblox/sessions") return method === "GET" ? robloxSessions(url) : json(405, { error: "GET only" });
+			if (path === "/v1/roblox/crash-dumps") return method === "GET" ? crashDumpList(url) : json(405, { error: "GET only" });
+			if (path === "/v1/roblox/crash-dumps/builds") return method === "GET" ? crashDumpBuilds(url) : json(405, { error: "GET only" });
+			if (path === "/v1/roblox/crash-dumps/sync") return method === "POST" ? crashDumpSync() : json(405, { error: "POST only" });
+			const crashDump = /^\/v1\/roblox\/crash-dumps\/([^/]+)$/.exec(path);
+			if (crashDump) return method === "GET" ? crashDumpOne(decodeURIComponent(crashDump[1] as string)) : json(405, { error: "GET only" });
 			const serverSessions = /^\/v1\/roblox\/servers\/([^/]+)\/sessions$/.exec(path);
 			if (serverSessions) return method === "GET" ? robloxServerSessions(serverSessions[1] as string) : json(405, { error: "GET only" });
 			const clientLogs = /^\/v1\/roblox\/sessions\/([^/]+)\/logs$/.exec(path);
@@ -4909,6 +4988,7 @@ ${goesTo}
 		const jobs = [
 			setInterval(() => void errors.prune().catch((e) => log(`error log prune failed: ${(e as Error).message}`)), 10 * 60_000),
 			setInterval(() => void robloxObservability.prune().catch((e) => log(`roblox observability prune failed: ${(e as Error).message}`)), 10 * 60_000),
+			setInterval(() => void crashDumps.prune().catch((e) => log(`crash dump prune failed: ${(e as Error).message}`)), 10 * 60_000),
 			setInterval(() => void audit.prune().catch((e) => log(`audit log prune failed: ${(e as Error).message}`)), 10 * 60_000),
 			setInterval(() => void mobileTokens.prune().catch((e) => log(`mobile token prune failed: ${(e as Error).message}`)), 10 * 60_000),
 			// Push registrations of tokens that died elsewhere, and Expo's receipts (DeviceNotRegistered removes one).
@@ -4919,6 +4999,7 @@ ${goesTo}
 		if (config.backupHours > 0) jobs.push(setInterval(() => void backupTick(), BACKUP_CHECK_MS));
 		jobs.push(setInterval(() => void diskTick(), BACKUP_CHECK_MS));
 		void diskTick();
+		if (fleet && crashDumps.configured) jobs.push(setInterval(() => void crashDumps.sync().catch((e) => log(`crash dump sync failed: ${(e as Error).message}`)), 5 * 60_000));
 		if (fleet && robloxObservability.configured) jobs.push(setInterval(() => void robloxObservability.sync().catch((e) => log(`roblox observability sync failed: ${(e as Error).message}`)), 5 * 60_000));
 		if (fleet) jobs.push(setInterval(() => void fleet.sweep().catch((e) => log(`fleet sweep failed: ${(e as Error).message}`)), 10_000));
 		if (liveDebug) jobs.push(setInterval(() => liveDebug?.sweep(), 10_000));
@@ -5079,6 +5160,7 @@ ${goesTo}
 		...(waker ? { waker } : {}),
 		...(liveDebug ? { liveDebug } : {}),
 		notify,
+		crashDumps,
 		migration: migrator,
 		busy,
 		...(mainQueue ? { queue: mainQueue } : {}),

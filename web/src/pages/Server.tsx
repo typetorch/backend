@@ -37,6 +37,7 @@ import { LogsTab, type PlayerLogRequest } from "./server/LogsTab";
 import { PlayersTab } from "./server/PlayersTab";
 import { RobloxLogs } from "./server/RobloxLogs";
 import { RobloxSessionsSection } from "./server/RobloxObservability";
+import { CrashDumpsSection } from "./server/CrashDumps";
 import { ServerErrors } from "./server/ServerErrors";
 import { DebugBundles } from "./server/Bundles";
 import { isBundleId, lifeStart, lifetimeMs, offlineText } from "./server/history";
@@ -306,6 +307,7 @@ function ServerView({ job }: { job: string }) {
 					{data.state !== "unknown" ? bundles : null}
 					{errorLog}
 					{robloxLogs}
+					<CrashDumpsSection job={job} />
 					{data.state !== "unknown" ? <RobloxSessionsSection job={job} /> : null}
 					{data.server || since !== undefined ? (
 						<Section title="Its whole life" description="TPS, memory and players from its heartbeats (5-minute averages past the last 2 hours; kept 30 days).">

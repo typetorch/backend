@@ -961,6 +961,37 @@ const ROUTES: Route[] = [
 		summary: "One Roblox play session's client logs (Open Cloud, read when asked)",
 		params: [p("sessionId", "Roblox's play session id"), q("severity", "up to 8 comma-separated words"), q("search", "text"), q("order", "asc or desc", { type: "string", enum: ["asc", "desc"] }), q("pageToken", "the next page")],
 	},
+	{
+		method: "get",
+		path: "/v1/roblox/crash-dumps",
+		tag: "roblox",
+		roles: ["admin", "web"],
+		summary: "Roblox's game server crash dumps (Open Cloud, Experimental), each tied to the fleet's server and the build that ran at the crash; with the sync's state",
+		params: [q("artifact", "one build: all its dumps"), q("branch", "one branch"), q("job", "one server's JobId: all its dumps"), q("hours", "the last hours (1-2160, default 24) when no artifact or job", int()), q("limit", "1-500, default 100", int())],
+	},
+	{
+		method: "get",
+		path: "/v1/roblox/crash-dumps/builds",
+		tag: "roblox",
+		roles: ["admin", "web"],
+		summary: "Crashes per build: how many game servers each build crashed in the last hours, with kernels and generations",
+		params: [q("hours", "1-2160, default 24", int())],
+	},
+	{
+		method: "get",
+		path: "/v1/roblox/crash-dumps/{dumpId}",
+		tag: "roblox",
+		roles: ["admin"],
+		summary: "One crash dump with the full JSON Roblox gave (a DataModel dump may name players: sensitive)",
+		params: [p("dumpId", "Roblox's crash dump id")],
+	},
+	{
+		method: "post",
+		path: "/v1/roblox/crash-dumps/sync",
+		tag: "roblox",
+		roles: ["admin"],
+		summary: "Run one crash dump sync now (it also runs every 5 minutes)",
+	},
 
 	{
 		method: "get",

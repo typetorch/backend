@@ -45,7 +45,7 @@ is the same command.
 - [Cloudflare Basin setup](#cloudflare-basin-setup)
 - [The analytics part (DuckDB)](#the-analytics-part-duckdb)
 - [The fleet API (SQLite)](#the-fleet-api-sqlite) ([game server addresses and locations](#game-server-addresses-and-locations))
-- [Remote debug](#remote-debug) (read a live game server from the explorer; [debug bundles and offline history](#debug-bundles-and-offline-history); [Roblox server logs](#roblox-server-logs); [Roblox Observability](#roblox-observability-servers-and-sessions))
+- [Remote debug](#remote-debug) (read a live game server from the explorer; [debug bundles and offline history](#debug-bundles-and-offline-history); [Roblox server logs](#roblox-server-logs); [Roblox Observability](#roblox-observability-servers-and-sessions); [Roblox crash dumps](#roblox-crash-dumps))
 - [Experience notifications](#experience-notifications) (intents from the game, the planner, the sender, signed launch data)
 - [Live events](#live-events) (scheduled live value changes, signed by the CLI; each event's lift report)
 - [Maps](#maps) (map geometry exported from the place, no Studio: the 2D minimap and the 3D map, with textures)
@@ -134,7 +134,7 @@ See [Runtime settings](#runtime-settings-the-settings-page).
 | `TYPETORCH_ROBLOX_BROKER_DISCOVERY` | no | Not needed: Roblox's discovery document is always pinned, by default to Roblox's own (`https://apis.roblox.com/oauth/.well-known/openid-configuration`), so the broker can never choose whose keys sign the Roblox ID token; a broker publishing another URL refuses every typetorch.dev login (logged once). Set it only to trust another discovery URL (a fake Roblox). A local (loopback) issuer may publish its own without a pin. |
 | `ROBLOX_WEBHOOK_SECRET` | no | The secret on Roblox's "Right to erasure" webhook. |
 | `OPENCLOUD_API_KEY` | no | An Open Cloud key with `universe-datastores.objects:read` (and `:list` for backfill, `:delete` with `TYPETORCH_ERASURE_DELETE_LINK=1`) for erasure and the identity backfill.; with `universe-messaging-service:publish` on the game's universe (and `TYPETORCH_UNIVERSE_ID`) it also sends remote debug's [instant wake](#instant-wake); with `universe:read` (and `TYPETORCH_UNIVERSE_ID`) the explorer shows Roblox's [server logs](#roblox-server-logs) per JobId; with `universe.analytics:read` (and `TYPETORCH_UNIVERSE_ID`) the Roblox page shows Roblox's own [play-through rate and impressions](#roblox-acquisition-numbers); with `universe.place.luau-execution-session:read` and `:write` the Maps page exports maps from the place, and with `asset:read` it says when an export is out of date; with `universe-datastores.objects:read` the Live events page checks what servers have; with `universe.user-restriction:read` (and `TYPETORCH_UNIVERSE_ID`) the player pages show the player's Roblox bans (current and history), and with `universe.user-restriction:write` admins can ban and unban there. One table per feature: [Open Cloud key scopes](https://www.typetorch.dev/guides/backend-operations#open-cloud-key-scopes) |
-| `OPENCLOUD_OBSERVABILITY_KEY` | no | The key for Roblox's [server logs](#roblox-server-logs) and [Roblox Observability](#roblox-observability-servers-and-sessions) (servers, play sessions, client logs), when `OPENCLOUD_API_KEY` can't read them. Roblox serves these to **personal (user-owned) keys** only: a group key gets 403 "Scope not authorized", and the Creator Hub's key editor doesn't offer them for a group key. Make a personal key with the game's server management and play session permissions (its owner must be able to edit the game). Default: `OPENCLOUD_API_KEY`. |
+| `OPENCLOUD_OBSERVABILITY_KEY` | no | The key for Roblox's [server logs](#roblox-server-logs) and [Roblox Observability](#roblox-observability-servers-and-sessions) (servers, play sessions, client logs) and [crash dumps](#roblox-crash-dumps) (`universe.crash-dump:read`), when `OPENCLOUD_API_KEY` can't read them. Roblox serves these to **personal (user-owned) keys** only: a group key gets 403 "Scope not authorized", and the Creator Hub's key editor doesn't offer them for a group key. Make a personal key with the game's server management and play session permissions (its owner must be able to edit the game). Default: `OPENCLOUD_API_KEY`. |
 | `TYPETORCH_UNIVERSE_ID` | no | The game's universe id (erasure ignores other games' requests; the instant wake publishes to it). |
 | `TYPETORCH_ALERT_WEBHOOK_URL` | no | A Discord, Slack or JSON webhook for critical alerts (https to a public host; the server won't start with another scheme, a private / loopback / link-local address or a local name). Also settable on the Settings page. Each send resolves the name and refuses private addresses, checks every redirect again (at most 3), and stops after 5 s. |
 
@@ -2830,6 +2830,49 @@ noted (`GET /v1/roblox/observability` answers `error`), and the sync waits an ho
 | `GET /v1/roblox/servers/<job>/sessions` | `explorer:read` | Roblox's sessions on a server, matched or not (no pids) |
 | `GET /v1/roblox/sessions?sids=a,b` | `explorer:read` | the Roblox sessions matched to our sessions (up to 200 sids) |
 | `GET /v1/roblox/sessions/<id>/logs?severity=&search=&order=&pageToken=` | `sensitive:read` | one session's client logs |
+
+### Roblox crash dumps
+
+Optional, with the same key and universe as [Roblox Observability](#roblox-observability-servers-and-sessions)
+(`OPENCLOUD_OBSERVABILITY_KEY`, else `OPENCLOUD_API_KEY`, and `TYPETORCH_UNIVERSE_ID`). The key needs the
+**`universe.crash-dump:read`** scope; like the other Observability APIs Roblox may serve it to personal keys only (a group
+key answers 403 "Scope not authorized"). The API is **experimental**
+([`GET /gameserver-datamodel-dumps/v1/crash-dumps`](https://create.roblox.com/docs/cloud/reference/features/observability)),
+so the backend reads it loosely: a 404 or a changed shape is noted and skipped, never fatal.
+
+Every 5 minutes (and on `POST /v1/roblox/crash-dumps/sync`) the backend lists the universe's crash dumps since its last
+look (2 days back the first time, with 2 hours of overlap), stores new ones by `dump_id` in the fleet SQLite file, and
+reads the full dump of up to 20 new ones (3 tries each; a 429 stops the reads until the next sync; kept up to 256 KB; a larger one keeps its top-level fields, marked
+`_truncated`). Each dump is tied to the fleet's record of the server that crashed, for its **artifact, branch, channel,
+generation and kernel version**:
+
+- If the full dump names a JobId, that server (`match: "job"`).
+- Otherwise by time: Roblox's list gives no JobId, only the place, place version, the crash time and the server's
+  uptime (read as seconds; the unit is undocumented). The candidates are our servers on that place and version whose last
+  heartbeat came from 3 minutes before to 1 minute after the crash and that the fleet marked lost (no heartbeat for 90 s and
+  no closing message: a crash sends none; live and cleanly closed servers never match). The
+  nearest wins: the gap to its last heartbeat, plus how far its start is from crash time minus uptime (an uptime more
+  than 10 minutes off is ignored). One dump per server, nearest pairs first. `likely` = the next candidate was 30
+  s or more further off, `unsure` otherwise. A dump that finds no server is retried for an hour (the fleet may learn of the
+  server late), then stays unmatched.
+
+When one build (artifact) crashes **3 or more game servers within 3 hours**, the backend raises a `critical` fleet alert
+with code `crash_dumps` ("build X (branch) crashed N game servers in the last 3 hours"), through the usual alert stream
+and webhook; again each time the count doubles. The explorer shows **Crashes by build** on the Fleet page (24 h / 7 d),
+**Roblox crash dumps** on a server page and on a deploy's page; the full dump opens in a side panel for `sensitive:read`
+(it may hold free text from the game). Roblox allows 500 calls a minute per key owner; the sync uses at most 60. A key
+without the scope (401/403) or a 404 is noted (`GET /v1/roblox/crash-dumps` answers `state.error`) and the sync waits an
+hour. Dumps are kept 90 days.
+
+For tooling (the planned hotfix drafts), `app.crashDumps.latestForArtifact(artifact, limit)` returns an artifact's latest
+crashes with their details, the same as `GET /v1/roblox/crash-dumps?artifact=<id>`.
+
+| Route | Permission | What |
+|---|---|---|
+| `GET /v1/roblox/crash-dumps?artifact=&branch=&job=&hours=&limit=` | `explorer:read` | `{ state, dumps }`, newest first (no full dump) |
+| `GET /v1/roblox/crash-dumps/builds?hours=24` | `explorer:read` | crashed servers per build in the window, plus the unmatched count |
+| `GET /v1/roblox/crash-dumps/<dumpId>` | `sensitive:read` | one dump with Roblox's full JSON |
+| `POST /v1/roblox/crash-dumps/sync` | `settings:write` | one sync now (409 without a key and universe) |
 
 ### Roblox acquisition numbers
 

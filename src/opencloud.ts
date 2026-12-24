@@ -15,6 +15,8 @@
  *     the maps are out of date.
  *   - User restrictions (v2): a player's bans, read and changed (server/player-bans.ts). Scopes
  *     universe.user-restriction:read and :write.
+ *   - Game server crash dumps (v1, Experimental): the crashes Roblox recorded for the universe's servers, read only
+ *     (server/crash-dumps.ts). Scope universe.crash-dump:read.
  */
 export const OPEN_CLOUD = "https://apis.roblox.com";
 
@@ -250,6 +252,50 @@ export async function queryPlaySessions(options: OpenCloudOptions & { universeId
 	const sessions = (Array.isArray(body.playSessions) ? body.playSessions : []).filter((e): e is Record<string, unknown> => typeof e === "object" && e !== null && !Array.isArray(e));
 	const total = typeof body.totalCount === "number" ? body.totalCount : Number(body.totalCount);
 	return { sessions, totalCount: Number.isFinite(total) ? total : sessions.length };
+}
+
+// Game server crash dumps (v1, Experimental) -------------------------------------------------------------------------
+
+/** The scope both crash dump calls need. */
+export const CRASH_DUMP_READ_SCOPE = "universe.crash-dump:read";
+
+/**
+ * One page of the universe's game server crash dumps (Experimental):
+ * `GET /gameserver-datamodel-dumps/v1/crash-dumps?universe_id=&place_id=&start_time=&end_time=&offset=&limit=`. Offset
+ * paging, at most 100 a page. Roblox documents `{ data: [{ dump_id, engine_version, place_id, place_version,
+ * server_uptime, timestamp }], total }`; the items come back as Roblox sent them (the API is Experimental: callers read
+ * them loosely). `notFound` is true on a 404 (the endpoint was moved or withdrawn): nothing is thrown then.
+ */
+export async function listCrashDumps(
+	options: OpenCloudOptions & { universeId: number; placeId?: number; startTime?: string; endTime?: string; offset?: number; limit?: number },
+): Promise<{ dumps: Record<string, unknown>[]; total: number | null; notFound?: true }> {
+	const params = new URLSearchParams({ universe_id: String(options.universeId), limit: String(Math.min(100, Math.max(1, options.limit ?? 100))) });
+	if (options.placeId) params.set("place_id", String(options.placeId));
+	if (options.startTime) params.set("start_time", options.startTime);
+	if (options.endTime) params.set("end_time", options.endTime);
+	if (options.offset) params.set("offset", String(Math.max(0, Math.floor(options.offset))));
+	const base = "/gameserver-datamodel-dumps/v1/crash-dumps";
+	const response = await call(options, "GET", `${base}?${params.toString()}`);
+	if (response.status === 404) return { dumps: [], total: null, notFound: true };
+	if (response.status < 200 || response.status >= 300) fail("GET", base, response.status, response.text, CRASH_DUMP_READ_SCOPE);
+	const body = record(response.body);
+	// `data` as documented; a few other names in case the Experimental shape moves.
+	const list = [body.data, body.crashDumps, body.crash_dumps, body.items, body.dumps].find(Array.isArray) as unknown[] | undefined;
+	const dumps = (list ?? []).filter((e): e is Record<string, unknown> => typeof e === "object" && e !== null && !Array.isArray(e));
+	const total = typeof body.total === "number" && Number.isFinite(body.total) ? body.total : null;
+	return { dumps, total };
+}
+
+/**
+ * One crash dump, the full JSON Roblox keeps for it (Experimental; its shape isn't documented):
+ * `GET /gameserver-datamodel-dumps/v1/crash-dumps/{dump_id}`. Undefined on a 404.
+ */
+export async function getCrashDump(options: OpenCloudOptions & { dumpId: string }): Promise<{ body: unknown; bytes: number } | undefined> {
+	const path = `/gameserver-datamodel-dumps/v1/crash-dumps/${encodeURIComponent(options.dumpId)}`;
+	const response = await call(options, "GET", path);
+	if (response.status === 404) return undefined;
+	if (response.status < 200 || response.status >= 300) fail("GET", "/gameserver-datamodel-dumps/v1/crash-dumps/{dump_id}", response.status, response.text, CRASH_DUMP_READ_SCOPE);
+	return { body: response.body ?? response.text, bytes: response.text.length };
 }
 
 // Analytics Query API (v1) ---------------------------------------------------------------------------------------------

@@ -18,6 +18,7 @@ import { useAnalytics, useParam } from "@/lib/hooks";
 import { OutcomeBadge } from "./Deploys";
 import { ALERT_COLUMNS, Report } from "./Fleet";
 import { CompareTable } from "./Performance";
+import { CrashDumpsSection } from "./server/CrashDumps";
 
 const ERROR_LIMIT = 200;
 
@@ -212,6 +213,7 @@ function Body({ data }: { data: Detail }) {
 			<Section title="Alerts" description="Alerts that name this deploy (failed swaps, stuck servers, automatic rollbacks).">
 				<DataTable id="deploy-alerts" label="Alerts" columns={ALERT_COLUMNS} data={data.alerts} rowId={(a) => String(a.id)} defaultSort={[{ id: "at", desc: true }]} maxHeight="24rem" empty={<EmptyState>No alert names this deploy.</EmptyState>} />
 			</Section>
+			{d.artifact ? <CrashDumpsSection artifact={d.artifact} /> : null}
 			<Impact deploy={d} />
 		</>
 	);
