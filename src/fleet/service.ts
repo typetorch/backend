@@ -1909,6 +1909,12 @@ export class FleetService {
 		return (await this.db.all<AlertRow>(`SELECT * FROM alerts WHERE ${where.join(" AND ")} ORDER BY id DESC LIMIT ?`, params)).map(alertOf);
 	}
 
+	/** One alert by id (a hotfix draft's alert). */
+	async alertById(id: number): Promise<Alert | undefined> {
+		const row = await this.db.first<AlertRow>("SELECT * FROM alerts WHERE id = ?", [id]);
+		return row ? alertOf(row) : undefined;
+	}
+
 	async ack(id: number, by?: string): Promise<boolean> {
 		const { changes } = await this.db.run("UPDATE alerts SET acked_at = ?, acked_by = ? WHERE id = ? AND acked_at IS NULL", [this.clock(), by ? by.slice(0, 64) : null, id]);
 		if (changes) this.emit({ type: "alert_ack", id });

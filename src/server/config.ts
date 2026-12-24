@@ -273,6 +273,8 @@ export interface ServerConfig {
 	envSet: ReadonlySet<string>;
 	/** The backend alert rules' defaults (TYPETORCH_BACKEND_ALERTS, TYPETORCH_ALERT_<RULE>_*; src/alerts/rules.ts). */
 	backendAlerts?: BackendAlertSettings;
+	/** TYPETORCH_HOTFIX_DRAFTS (off by default): the `hotfixDrafts` runtime setting's default. */
+	hotfixDrafts?: boolean;
 	/** One line per old variable name that was read: "OLD is deprecated: use NEW". Never holds a value. */
 	warnings: string[];
 }
@@ -706,6 +708,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2), realEnv: Reco
 		runtimeSettings: flag(env, "TYPETORCH_RUNTIME_SETTINGS", true),
 		envSet: new Set(Object.keys(env).filter((name) => env[name] !== undefined && env[name] !== "")),
 		backendAlerts: alertSettingsFromEnv(env),
+		hotfixDrafts: flag(env, "TYPETORCH_HOTFIX_DRAFTS", false),
 		warnings,
 	};
 	// Any rule variable set: the Settings page says the rules come from the environment.

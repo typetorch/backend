@@ -190,6 +190,7 @@ import { BAN_BODY_MAX, BanInputError, forViewer, parseBan, parseUnban, PlayerBan
 import { RobloxServers, RobloxServersError, SEARCH_MAX, SEVERITY_PATTERN } from "./roblox-servers.ts";
 import { RobloxObservability } from "./roblox-observability.ts";
 import { CrashDumps } from "./crash-dumps.ts";
+import { DRAFT_STATUSES, HotfixDraftError, HotfixDrafts, type DraftStatus } from "./hotfix-drafts.ts";
 import type { JobSessionsResult } from "../queries/job-sessions.ts";
 import { ACQUISITION_DAYS, OFF_MESSAGE as ANALYTICS_OFF, RobloxAnalytics, RobloxAnalyticsError } from "./roblox-analytics.ts";
 import { RobloxProfiles, USERNAME_SEARCH } from "./roblox-profiles.ts";
@@ -1114,6 +1115,22 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		...(options.fetch ? { fetch: options.fetch } : {}),
 		...(fleet ? { alert: (a) => fleet.serverAlert(a) } : {}),
 	});
+	// Hotfix drafts (server/hotfix-drafts.ts, plans/42; runtime setting `hotfixDrafts`, off by default): a prod error spike,
+	// new error or crash dumps alert records a draft with its evidence. Nothing here acts on Roblox or starts an agent: a
+	// developer's `typetorch hotfix draft` reads it and ends with a deploy proposal a person approves.
+	const hotfixDrafts = await HotfixDrafts.open({
+		db: sqlite,
+		enabled: () => runtime.get("hotfixDrafts"),
+		sources: {
+			errors,
+			alert: async (id) => (fleet ? fleet.alertById(id) : undefined),
+			crashDumps: (artifact, limit) => crashDumps.list({ artifact, limit }),
+			...(fleet ? { deploys: async (branch: string | undefined, limit: number) => (await fleet.deployHistory({ ...(branch ? { branch } : {}), limit })).deploys } : {}),
+		},
+		clock,
+		log,
+	});
+	if (fleet) bus.subscribe("hotfix-drafts", ["alert"], async (_topic, alert) => void (await hotfixDrafts.onAlert(alert)), { mode: "queue", maxQueue: 100 });
 	// One player's Roblox bans (server/player-bans.ts: Open Cloud user restrictions, cached a minute); admins ban and unban.
 	const playerBans = new PlayerBansReader({
 		...(config.openCloudKey ? { apiKey: config.openCloudKey } : {}),
@@ -2172,6 +2189,47 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		if (!DUMP_ID.test(id)) return json(400, { error: "bad dump id" });
 		const dump = await crashDumps.get(id);
 		return dump ? json(200, dump) : json(404, { error: "no such crash dump (the sync stores them every 5 minutes)" });
+	}
+
+	/**
+	 * Hotfix drafts (server/hotfix-drafts.ts): GET the list (explorer:read) and one draft with its evidence
+	 * (sensitive:read); POST a draft for an alert, and the CLI's status reports (settings:write). The gate checked the
+	 * permission from the route table; `manage` is the second lock.
+	 */
+	async function hotfixDraftRoute(req: Request, url: URL, path: string): Promise<Response> {
+		const method = req.method;
+		const one = /^\/v1\/hotfix\/drafts\/(\d{1,12})$/.exec(path);
+		if (path !== "/v1/hotfix/drafts" && !one) return json(404, { error: "not found" });
+		try {
+			if (method === "GET" && !one) {
+				const status = url.searchParams.get("status") ?? "";
+				if (status && !(DRAFT_STATUSES as readonly string[]).includes(status)) return json(400, { error: `status: one of ${DRAFT_STATUSES.join(", ")}` });
+				const limit = Number(url.searchParams.get("limit") ?? 50);
+				if (!Number.isInteger(limit) || limit < 1 || limit > 200) return json(400, { error: "limit: 1 to 200" });
+				return json(200, { enabled: hotfixDrafts.enabled, drafts: await hotfixDrafts.list({ ...(status ? { status: status as DraftStatus } : {}), limit }) });
+			}
+			if (method === "GET" && one) {
+				const allowed = needs(req, "sensitive:read");
+				if (allowed instanceof Response) return allowed;
+				const draft = await hotfixDrafts.get(Number(one[1]));
+				return draft ? json(200, { draft }) : json(404, { error: "no such hotfix draft" });
+			}
+			if (method !== "POST") return json(405, { error: "GET or POST" });
+			const allowed = needs(req, "settings:write");
+			if (allowed instanceof Response) return allowed;
+			const body = await smallJson(req);
+			if (body instanceof Response) return body;
+			if (!one) {
+				const alertId = body.alertId;
+				if (typeof alertId !== "number" || !Number.isInteger(alertId) || alertId < 1) return json(400, { error: "alertId: the alert's id (a whole number)" });
+				const made = await hotfixDrafts.forAlert(alertId);
+				return json(made.created ? 201 : 200, made);
+			}
+			return json(200, { draft: await hotfixDrafts.update(Number(one[1]), body) });
+		} catch (error) {
+			if (error instanceof HotfixDraftError) return json(error.status, { error: error.message });
+			throw error;
+		}
 	}
 
 	/** POST /v1/roblox/crash-dumps/sync (settings:write): one sync now, even right after a refusal. */
@@ -4766,6 +4824,7 @@ ${goesTo}
 			if (path === "/v1/roblox/crash-dumps") return method === "GET" ? crashDumpList(url) : json(405, { error: "GET only" });
 			if (path === "/v1/roblox/crash-dumps/builds") return method === "GET" ? crashDumpBuilds(url) : json(405, { error: "GET only" });
 			if (path === "/v1/roblox/crash-dumps/sync") return method === "POST" ? crashDumpSync() : json(405, { error: "POST only" });
+			if (path === "/v1/hotfix/drafts" || path.startsWith("/v1/hotfix/drafts/")) return hotfixDraftRoute(req, url, path);
 			const crashDump = /^\/v1\/roblox\/crash-dumps\/([^/]+)$/.exec(path);
 			if (crashDump) return method === "GET" ? crashDumpOne(decodeURIComponent(crashDump[1] as string)) : json(405, { error: "GET only" });
 			const serverSessions = /^\/v1\/roblox\/servers\/([^/]+)\/sessions$/.exec(path);

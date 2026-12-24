@@ -1000,6 +1000,26 @@ const ROUTES: Route[] = [
 		roles: ["admin"],
 		summary: "Run one crash dump sync now (it also runs every 5 minutes)",
 	},
+	{
+		method: "get",
+		path: "/v1/hotfix/drafts",
+		tag: "fleet",
+		roles: ["admin", "web"],
+		summary: "Hotfix drafts (plans/42): prod alerts recorded for a developer's `typetorch hotfix draft`, newest first, with their git branch and deploy proposal",
+		description: "`{ enabled, drafts }`. Drafts are made only while the runtime setting `hotfixDrafts` is on (off by default). The backend never acts on them.",
+		params: [q("status", "open, drafting, proposed, dismissed or failed"), q("limit", "1-200, default 50", int())],
+	},
+	{ method: "get", path: "/v1/hotfix/drafts/{id}", tag: "fleet", roles: ["admin"], summary: "One hotfix draft with its evidence: the alert, top errors with sample stacks (cleaned, capped), crash dumps, recent deploys", params: [p("id", "the draft id", int())] },
+	{ method: "post", path: "/v1/hotfix/drafts", tag: "fleet", roles: ["admin"], summary: "A hotfix draft for an alert a developer picked (any code; the existing one if there is one)", body: obj({ alertId: int() }) },
+	{
+		method: "post",
+		path: "/v1/hotfix/drafts/{id}",
+		tag: "fleet",
+		roles: ["admin"],
+		summary: "The CLI's report on a draft: drafting, proposed (with proposalId and branch), dismissed or failed",
+		params: [p("id", "the draft id", int())],
+		body: obj({ status: str("open, drafting, proposed, dismissed, failed"), gitBranch: str("hotfix/<name>"), branch: str("the TypeTorch branch proposed to"), proposalId: str("8 hex characters"), note: str("at most 500 characters"), by: str("who") }),
+	},
 
 	{
 		method: "get",

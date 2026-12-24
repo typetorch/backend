@@ -341,6 +341,25 @@ A `PATCH /v1/admin/settings` may send part of the value (`{"backendAlerts":{"rul
 stays as it is. `GET /v1/admin/alert-rules` (admin) answers each rule's state (`ok`, `waiting`, `firing`, `off`,
 `unavailable`) with a short note, when it last raised, and the raised / deduped / throttled counts since the start.
 
+### Hotfix drafts
+
+The runtime setting `hotfixDrafts` (`TYPETORCH_HOTFIX_DRAFTS`, **off** by default) makes a `backend_error_spike`,
+`backend_error_new` or `crash_dumps` alert of a **prod-channel** build record a hotfix draft (server/hotfix-drafts.ts):
+the alert and an evidence bundle (the top errors in the hour before it with their sample stacks, builds and JobIds,
+the build's crash dumps, the branch's last deploys). Error text is cleaned (secret-looking runs, control and bidi
+characters), every field is cut short and the bundle stays under 48 KB. One draft per build and code in 6 hours; 500
+kept. The backend never acts on a draft: `typetorch hotfix draft` on a developer's machine reads it, writes a fix with
+their own Claude Code and ends with a deploy proposal a person approves; it reports the git branch and proposal back.
+
+| Route | Permission | |
+| --- | --- | --- |
+| `GET /v1/hotfix/drafts?status=&limit=` | explorer:read | `{ enabled, drafts }`, newest first, no evidence |
+| `GET /v1/hotfix/drafts/<id>` | sensitive:read | one draft with its evidence |
+| `POST /v1/hotfix/drafts` `{ alertId }` | settings:write | a draft for any alert a developer picked (the existing one if any) |
+| `POST /v1/hotfix/drafts/<id>` `{ status, gitBranch?, branch?, proposalId?, note?, by? }` | settings:write | the CLI's report: drafting, proposed, dismissed, failed |
+
+The game (ingest) key can't read or change drafts.
+
 ## Security
 
 The model in plain words. The backend is meant to sit on a public https address (Coolify's proxy, or Caddy).
