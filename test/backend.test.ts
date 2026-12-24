@@ -387,7 +387,7 @@ describe("roles", () => {
 		const detail = await asJson(await h.call("/healthz", { headers: bearer(ADMIN) }));
 		expect(detail).toMatchObject({ ok: true });
 		// The alert notifier is subscribed even without a webhook, so one saved on the Settings page works at once.
-		expect(detail.bus.subscribers.map((s: { name: string }) => s.name).sort()).toEqual(["alert-notifier", "duckdb-writer", "error-store", "fleet-store", "live", "notify-release"]);
+		expect(detail.bus.subscribers.map((s: { name: string }) => s.name).sort()).toEqual(["alert-notifier", "duckdb-writer", "error-store", "fleet-store", "hotfix-drafts", "live", "notify-release"]);
 		expect(detail.errors).toBeDefined();
 	});
 });

@@ -66,6 +66,8 @@ export interface RuntimeValues {
 	errorDropRules: ErrorDropRule[];
 	/** The backend alert rules (src/alerts/rules.ts): on/off, levels and thresholds. */
 	backendAlerts: BackendAlertSettings;
+	/** Hotfix drafts (server/hotfix-drafts.ts, plans/42): prod error / crash alerts record a draft for `typetorch hotfix draft`. */
+	hotfixDrafts: boolean;
 	/** Days of audit log entries kept (server/audit.ts). */
 	auditKeepDays: number;
 	deployKeepDays: number;
@@ -125,6 +127,7 @@ export const SETTINGS: readonly SettingDef[] = [
 	{ key: "alertWebhookFormat", env: "TYPETORCH_ALERT_WEBHOOK_FORMAT", group: "alerts", kind: "choice", options: WEBHOOK_FORMATS, label: "Webhook format", help: "auto picks Discord or Slack from the URL, else JSON." },
 	{ key: "alertWebhookLevels", env: "TYPETORCH_ALERT_WEBHOOK_LEVELS", group: "alerts", kind: "levels", options: ALERT_LEVELS, label: "Alert levels sent", help: "Which alert levels go to the webhook." },
 	{ key: "backendAlerts", env: BACKEND_ALERTS_ENV, group: "backendAlerts", kind: "alertRules", label: "Backend alert rules", help: "Alerts the backend raises from its own data (errors, players online, ingest, its own health, disk)." },
+	{ key: "hotfixDrafts", env: "TYPETORCH_HOTFIX_DRAFTS", group: "backendAlerts", kind: "switch", label: "Hotfix drafts", help: "A prod error spike, new error after a deploy or crash dumps alert records a hotfix draft with its evidence (top errors, stacks, crash dumps, deploys). A developer runs typetorch hotfix draft on their machine to write a fix with their coding agent; it ends as a deploy proposal a person approves. The backend never acts on a draft." },
 	{ key: "adminAllowIps", env: "TYPETORCH_ADMIN_ALLOW_IPS", group: "access", kind: "ips", maxEntries: ALLOW_LIST_MAX, label: "Admin allow list", help: "Addresses and CIDR ranges that may reach the explorer and admin routes; empty = any address. Game routes stay open." },
 	{ key: "tokenLogin", env: "TYPETORCH_TOKEN_LOGIN", group: "access", kind: "switch", label: "API key login", help: "Signing in to the explorer and the mobile app by pasting an API key (any key that reads). Keys used as a Bearer (the CLI, scripts) work either way." },
 	{ key: "ipPerMinute", env: "TYPETORCH_IP_PER_MINUTE", group: "limits", kind: "number", min: 100, max: 1_000_000, unit: "requests / min", label: "Ingest per address", help: "Game requests per address per minute (servers share egress addresses)." },
@@ -394,6 +397,7 @@ export function envValues(config: ServerConfig): RuntimeValues {
 		errorRowsPerDay: config.errorRowsPerDay,
 		errorDropRules: config.errorDropRules,
 		backendAlerts: config.backendAlerts ?? defaultAlertSettings(),
+		hotfixDrafts: config.hotfixDrafts ?? false,
 		auditKeepDays: config.auditKeepDays,
 		deployKeepDays: config.deployKeepDays,
 		"notify.enabled": config.notifyEnabled,
