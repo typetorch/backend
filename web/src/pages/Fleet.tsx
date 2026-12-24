@@ -16,6 +16,7 @@ import type { FleetAlert, FleetReportResult, FleetReports, FleetServer, FleetSer
 // Plans/25: every JobId here links to its server page (/servers/<JobId>).
 import { alertBundle } from "./server/history";
 import { RobloxStatus, useRobloxServerStatus } from "./server/RobloxObservability";
+import { CrashesByBuildSection } from "./server/CrashDumps";
 import { JobLink } from "./server/shared";
 
 type StreamState = "connecting" | "live" | "retrying";
@@ -770,6 +771,7 @@ export default function Fleet() {
 			<Section title="Alerts" description="Newest first (kept 90 days). An alert with a debug bundle opens it on its server's page.">
 				<QueryState query={alerts}>{(data) => <Alerts alerts={data} />}</QueryState>
 			</Section>
+			<CrashesByBuildSection />
 			<Section title="Recently gone" description="Servers that closed or stopped sending heartbeats, the most recent first (kept 30 days): their pages show what happened.">
 				<QueryState query={gone}>
 					{(data) => (

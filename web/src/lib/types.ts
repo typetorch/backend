@@ -2814,6 +2814,53 @@ export interface RobloxServerStatus {
 	crashed: number;
 }
 
+/** Roblox's game server crash dumps (GET /v1/roblox/crash-dumps...; the backend's optional sync, Experimental API). */
+export interface CrashDumpState {
+	configured: boolean;
+	error: string | null;
+	lastSyncAt: string | null;
+	pausedUntil: string | null;
+	dumps: number;
+	matched: number;
+}
+
+export interface CrashDump {
+	dumpId: string;
+	placeId: number | null;
+	placeVersion: number | null;
+	engineVersion: string | null;
+	uptimeS: number | null;
+	crashedAt: string | null;
+	jobId: string | null;
+	/** How it was tied to the server: job (its dump named the JobId), likely, unsure; null = unmatched. */
+	match: "job" | "likely" | "unsure" | null;
+	artifact: string | null;
+	branch: string | null;
+	channel: string | null;
+	generation: number | null;
+	kernel: string | null;
+	serverType: string | null;
+	hasDetail: boolean;
+	detailBytes: number | null;
+	extra: Record<string, string | number | boolean>;
+}
+
+export interface CrashDumpWithDetail extends CrashDump {
+	detail: unknown;
+}
+
+export interface BuildCrashes {
+	artifact: string;
+	branch: string | null;
+	channel: string | null;
+	crashes: number;
+	servers: number;
+	kernels: string[];
+	generations: number[];
+	firstAt: string | null;
+	lastAt: string | null;
+}
+
 export interface RobloxClientLogs {
 	sessionId: string;
 	jobId: string;

@@ -57,6 +57,10 @@ import type {
 	RobloxClientLogs,
 	RobloxObservabilityState,
 	RobloxServerStatus,
+	BuildCrashes,
+	CrashDump,
+	CrashDumpState,
+	CrashDumpWithDetail,
 	RobloxSession,
 	BanChanged,
 	BanRequest,
@@ -291,6 +295,14 @@ export function createApi(options: ApiOptions = {}) {
 		/** Roblox's stored status of gone servers (up to 200 JobIds). */
 		robloxServerStatus: (jobs: string[], signal?: AbortSignal) =>
 			get<{ configured: boolean; servers: Record<string, RobloxServerStatus> }>(`/v1/roblox/servers/status${qs({ jobs: jobs.join(",") })}`, signal),
+		/** Roblox's crash dumps tied to our builds: one build's or one server's (all kept), else the last `hours`. */
+		crashDumps: (params: { artifact?: string; job?: string; branch?: string; hours?: number; limit?: number } = {}, signal?: AbortSignal) =>
+			get<{ state: CrashDumpState; dumps: CrashDump[] }>(`/v1/roblox/crash-dumps${qs(params)}`, signal),
+		/** Crashes per build in the last `hours` ("build X crashed N servers"). */
+		crashDumpBuilds: (hours: number, signal?: AbortSignal) =>
+			get<{ state: CrashDumpState; hours: number; builds: BuildCrashes[]; unmatched: number; total: number }>(`/v1/roblox/crash-dumps/builds${qs({ hours })}`, signal),
+		/** One crash dump with the full JSON Roblox gave (sensitive:read). */
+		crashDump: (id: string, signal?: AbortSignal) => get<CrashDumpWithDetail>(`/v1/roblox/crash-dumps/${encodeURIComponent(id)}`, signal),
 		/** One Roblox play session's client logs (sensitive:read). */
 		robloxClientLogs: (id: string, params: { search?: string; order?: "asc" | "desc"; pageToken?: string } = {}, signal?: AbortSignal) =>
 			get<RobloxClientLogs>(`/v1/roblox/sessions/${encodeURIComponent(id)}/logs${qs(params)}`, signal),

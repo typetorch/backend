@@ -80,6 +80,10 @@ const NEW_ROUTES: Record<string, string> = {
 	"GET /v1/roblox/sessions": "GET /v1/roblox/servers/{jobId}/logs",
 	"GET /v1/roblox/sessions/{sessionId}/logs": "GET /v1/admin/audit",
 	"POST /v1/roblox/observability/sync": "POST /v1/admin/settings/test-alert",
+	"GET /v1/roblox/crash-dumps": "GET /v1/roblox/servers/{jobId}/logs",
+	"GET /v1/roblox/crash-dumps/builds": "GET /v1/roblox/servers/{jobId}/logs",
+	"GET /v1/roblox/crash-dumps/{dumpId}": "GET /v1/admin/audit",
+	"POST /v1/roblox/crash-dumps/sync": "POST /v1/admin/settings/test-alert",
 };
 
 /**
