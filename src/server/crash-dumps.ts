@@ -7,11 +7,11 @@
  * the crash and the explorer can say "build X crashed 3 servers".
  *
  * Tying a dump to a server: Roblox's list names the place, the place version, the time and the server's uptime but not
- * the JobId. When the dump's own JSON names a JobId the fleet knows, the match is `job` (sure). Otherwise the dump goes to
- * the fleet's server of the same place (and place version, when both are known) that the fleet marked lost (a crash sends
- * no closing message) and whose heartbeats stopped around the crash, closest first, one dump per server: `likely` when no other server came close, `unsure` when another did. A dump
- * nothing fits stays unmatched (it still counts for the place), and is tried again for MATCH_TRIES syncs (the fleet may
- * learn of the server later).
+ * the JobId. When the dump's own JSON names a JobId the fleet knows, the match is `job` (sure). Otherwise the dump goes
+ * to the fleet's server of the same place (and place version, when both are known) that the fleet marked lost (a crash
+ * sends no closing message) and whose heartbeats stopped around the crash, closest first, one dump per server: `likely`
+ * when no other server came close, `unsure` when another did. A dump nothing fits stays unmatched (it still counts for
+ * the place), and is tried again for MATCH_TRIES syncs (the fleet may learn of the server later).
  *
  * An alert (code `crash_dumps`, critical, through the fleet's alert path and webhook) goes out when a build's crashed
  * servers in the last ALERT_WINDOW_MS reach the threshold, and again when that count doubles.
