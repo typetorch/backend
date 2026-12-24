@@ -141,7 +141,7 @@ export function CrashDumpsSection({ job, artifact }: { job?: string; artifact?: 
 	const [open, setOpen] = useState<CrashDump | null>(null);
 	const q = useQuery({
 		queryKey: ["crash-dumps", "list", job ?? "", artifact ?? ""],
-		queryFn: ({ signal }) => api.crashDumps({ ...(job ? { job } : {}), ...(artifact ? { artifact } : {}) }, signal),
+		queryFn: ({ signal }) => api.crashDumps({ ...(job ? { job } : {}), ...(artifact ? { artifact } : {}), limit: 500 }, signal),
 		enabled: Boolean(job || artifact),
 		retry: false,
 		staleTime: 60_000,

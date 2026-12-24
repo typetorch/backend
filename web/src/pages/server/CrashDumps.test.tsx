@@ -103,7 +103,7 @@ describe("CrashesByBuildSection", () => {
 		expect(screen.getByText(/1 more dumps couldn't be tied/)).toBeTruthy();
 		fireEvent.click(screen.getByText("b42"));
 		expect(await screen.findByText(/2 crashes on 2 servers/)).toBeTruthy();
-		expect(list).toHaveBeenCalledWith({ artifact: "b42" }, expect.anything());
+		expect(list).toHaveBeenCalledWith({ artifact: "b42", limit: 500 }, expect.anything());
 	});
 
 	it("hidden while the sync is off and nothing is kept; the sync's problem is shown when it has one", async () => {

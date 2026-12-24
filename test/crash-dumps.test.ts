@@ -150,6 +150,8 @@ describe("the sync and its routes", () => {
 		h.setNow(T0 + 99 * 60 * S);
 		expect((await h.call("/v1/fleet/heartbeat", heartbeat(5, "b42", { g: 9 }))).status).toBe(202);
 		h.setNow(T0 + 170 * 60 * S);
+		// The fleet marks them lost (no heartbeat for 90 s, no closing message): only lost servers can have crashed.
+		await h.app.fleet!.sweep();
 	});
 	afterAll(() => h.close());
 	const get = (path: string, init: RequestInit = { headers: bearer(ADMIN) }) => h.call(path, init);
@@ -279,7 +281,7 @@ describe("refusals and the Experimental API moving", () => {
 		const dumps = await CrashDumps.open(db, { apiKey: KEY, universeId: UNIVERSE, fetch: fetchFn, clock: () => T0, alert: async (a) => void raised.push(a) });
 		const crash = async (n: number) => {
 			const at = T0 - 60 * 60 * S + n * 10 * 60 * S;
-			await db.run("INSERT INTO servers (job, artifact, branch, place_id, place_version, started_at, first_seen, last_seen) VALUES (?, 'b7', 'main', ?, 12, ?, ?, ?)", [`eeeeeeee-0000-4000-8000-00000000000${n}`, PLACE, at - 600 * S, at - 600 * S, at - 10 * S]);
+			await db.run("INSERT INTO servers (job, artifact, branch, place_id, place_version, started_at, first_seen, last_seen, lost_at) VALUES (?, 'b7', 'main', ?, 12, ?, ?, ?, ?)", [`eeeeeeee-0000-4000-8000-00000000000${n}`, PLACE, at - 600 * S, at - 600 * S, at - 10 * S, at + 80 * S]);
 			listing = [...listing, listed(`a-${n}`, at, { server_uptime: 600 })];
 		};
 		for (const n of [0, 1]) await crash(n);
@@ -294,6 +296,49 @@ describe("refusals and the Experimental API moving", () => {
 		await crash(5);
 		await dumps.sync();
 		expect(raised.map((a) => a.message)).toEqual(["build b7 (main) crashed 3 game servers in the last 3 hours (Roblox crash dumps)", "build b7 (main) crashed 6 game servers in the last 3 hours (Roblox crash dumps)"]);
+	});
+
+	test("a live server or one that closed cleanly at the crash never takes it; the lost one does", async () => {
+		const db = await openSqlite(":memory:");
+		await db.exec(
+			"CREATE TABLE servers (job TEXT PRIMARY KEY, server_type TEXT, branch TEXT, channel TEXT, artifact TEXT, place_id INTEGER, place_version INTEGER, generation INTEGER, kernel TEXT, started_at INTEGER, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, closed_at INTEGER, lost_at INTEGER)",
+		);
+		const at = T0 - 30 * 60 * S;
+		const listing = [listed("x-1", at, { server_uptime: 600 })];
+		const fetchFn = (async () => new Response(JSON.stringify({ data: listing, total: 1 }))) as unknown as typeof fetch;
+		const dumps = await CrashDumps.open(db, { apiKey: KEY, universeId: UNIVERSE, fetch: fetchFn, clock: () => T0 });
+		const add = (n: number, artifact: string, closed: number | null, lost: number | null) =>
+			db.run("INSERT INTO servers (job, artifact, branch, place_id, place_version, started_at, first_seen, last_seen, closed_at, lost_at) VALUES (?, ?, 'main', ?, 12, ?, ?, ?, ?, ?)", [`ffffffff-0000-4000-8000-00000000000${n}`, artifact, PLACE, at - 600 * S, at - 600 * S, at - 5 * S, closed, lost]);
+		await add(1, "live", null, null);
+		await add(2, "closed", at + 5 * S, null);
+		await dumps.sync();
+		expect((await dumps.get("x-1"))?.artifact).toBeNull();
+		await add(3, "lost", null, at + 85 * S);
+		await dumps.sync();
+		expect(await dumps.get("x-1")).toMatchObject({ artifact: "lost", jobId: "ffffffff-0000-4000-8000-000000000003" });
+	});
+
+	test("a 429 on the full dumps stops the reads until the next sync and costs no try", async () => {
+		const db = await openSqlite(":memory:");
+		await db.exec(
+			"CREATE TABLE servers (job TEXT PRIMARY KEY, server_type TEXT, branch TEXT, channel TEXT, artifact TEXT, place_id INTEGER, place_version INTEGER, generation INTEGER, kernel TEXT, started_at INTEGER, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, closed_at INTEGER, lost_at INTEGER)",
+		);
+		let busy = true;
+		const reads: string[] = [];
+		const fetchFn = (async (input: string | URL) => {
+			const url = new URL(String(input));
+			if (!url.pathname.endsWith("/crash-dumps")) {
+				reads.push(url.pathname);
+				return busy ? new Response('{"errors":[{"message":"Too many requests"}]}', { status: 429 }) : new Response('{"reason":"Crash"}');
+			}
+			return new Response(JSON.stringify({ data: [listed("r-1", T0 - 60 * S), listed("r-2", T0 - 30 * S)], total: 2 }));
+		}) as unknown as typeof fetch;
+		const dumps = await CrashDumps.open(db, { apiKey: KEY, universeId: UNIVERSE, fetch: fetchFn, clock: () => T0 });
+		for (let i = 0; i < 4; i++) await dumps.sync(true);
+		// one dump per sync, read twice (the one retry), then the sync stops
+		expect(reads).toHaveLength(8);
+		busy = false;
+		expect(await dumps.sync(true)).toMatchObject({ details: 2 });
 	});
 
 	test("off without the key: no call", async () => {

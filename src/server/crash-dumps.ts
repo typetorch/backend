@@ -8,8 +8,8 @@
  *
  * Tying a dump to a server: Roblox's list names the place, the place version, the time and the server's uptime but not
  * the JobId. When the dump's own JSON names a JobId the fleet knows, the match is `job` (sure). Otherwise the dump goes to
- * the fleet's server of the same place (and place version, when both are known) whose heartbeats stopped around the
- * crash, closest first, one dump per server: `likely` when no other server came close, `unsure` when another did. A dump
+ * the fleet's server of the same place (and place version, when both are known) that the fleet marked lost (a crash sends
+ * no closing message) and whose heartbeats stopped around the crash, closest first, one dump per server: `likely` when no other server came close, `unsure` when another did. A dump
  * nothing fits stays unmatched (it still counts for the place), and is tried again for MATCH_TRIES syncs (the fleet may
  * learn of the server later).
  *
@@ -349,7 +349,7 @@ export class CrashDumps {
 			lastSyncAt: toIso(this.lastSyncAt),
 			pausedUntil: this.pausedUntil > this.clock() ? toIso(this.pausedUntil) : null,
 			dumps: await n("SELECT COUNT(*) AS n FROM crash_dumps"),
-			matched: await n("SELECT COUNT(*) AS n FROM crash_dumps WHERE job IS NOT NULL"),
+			matched: await n("SELECT COUNT(*) AS n FROM crash_dumps WHERE artifact IS NOT NULL"),
 		};
 	}
 
@@ -435,13 +435,15 @@ export class CrashDumps {
 				got = await getCrashDump({ ...this.opts(), dumpId: r.dump_id });
 			} catch (error) {
 				if (error instanceof OpenCloudError && (error.status === 401 || error.status === 403)) throw error;
+				// Roblox's per-owner budget is spent (the key may be shared): stop here, the next sync goes on.
+				if (error instanceof OpenCloudError && error.status === 429) break;
 				await this.db.run("UPDATE crash_dumps SET detail_tries = detail_tries + 1 WHERE dump_id = ?", [r.dump_id]);
 				this.o.log?.(`roblox crash dumps: reading ${r.dump_id} failed (${String((error as Error)?.message ?? error).slice(0, 200)})`);
 				continue;
 			}
 			if (!got) {
-				// Gone (404): not tried again.
-				await this.db.run("UPDATE crash_dumps SET detail_tries = ? WHERE dump_id = ?", [DETAIL_TRIES, r.dump_id]);
+				// Not there (404): maybe not ready yet, so it counts as one try.
+				await this.db.run("UPDATE crash_dumps SET detail_tries = detail_tries + 1 WHERE dump_id = ?", [r.dump_id]);
 				continue;
 			}
 			const job = jobIdIn(got.body) ?? null;
@@ -478,7 +480,7 @@ export class CrashDumps {
 			candidates.set(
 				d.dump_id,
 				await this.db.all<FleetServer>(
-					`SELECT ${SERVER_COLUMNS} FROM servers WHERE place_id = ? AND COALESCE(server_type, '') <> 'studio' AND last_seen BETWEEN ? AND ? AND COALESCE(started_at, first_seen) <= ? LIMIT 200`,
+					`SELECT ${SERVER_COLUMNS} FROM servers WHERE place_id = ? AND COALESCE(server_type, '') <> 'studio' AND closed_at IS NULL AND lost_at IS NOT NULL AND last_seen BETWEEN ? AND ? AND COALESCE(started_at, first_seen) <= ? LIMIT 200`,
 					[d.place_id as number, d.crashed_at - LAST_SEEN_BEFORE_MS, d.crashed_at + LAST_SEEN_AFTER_MS, d.crashed_at],
 				),
 			);
@@ -613,20 +615,6 @@ export class CrashDumps {
 			unmatched: Number(counts?.unmatched ?? 0),
 			total: Number(counts?.total ?? 0),
 		};
-	}
-
-	/** Dumps by JobId (the fleet's Recently gone list and the server page). */
-	async forJobs(jobs: string[]): Promise<Record<string, StoredDump[]>> {
-		const out: Record<string, StoredDump[]> = {};
-		for (let i = 0; i < jobs.length; i += 200) {
-			const chunk = jobs.slice(i, i + 200);
-			const rows = await this.db.all<Record<string, unknown>>(
-				`SELECT dump_id, place_id, place_version, engine_version, uptime_s, crashed_at, job, match, artifact, branch, channel, generation, kernel, server_type, detail_at, detail_bytes, extra FROM crash_dumps WHERE job IN (${chunk.map(() => "?").join(", ")}) ORDER BY crashed_at`,
-				chunk,
-			);
-			for (const r of rows) (out[String(r.job)] ??= []).push(storedDump(r));
-		}
-		return out;
 	}
 
 	/** Drops dumps older than KEEP_DAYS (by crash time, else by when they were stored). */

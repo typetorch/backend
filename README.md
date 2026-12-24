@@ -2842,14 +2842,15 @@ so the backend reads it loosely: a 404 or a changed shape is noted and skipped, 
 
 Every 5 minutes (and on `POST /v1/roblox/crash-dumps/sync`) the backend lists the universe's crash dumps since its last
 look (2 days back the first time, with 2 hours of overlap), stores new ones by `dump_id` in the fleet SQLite file, and
-reads the full dump of up to 20 new ones (kept up to 256 KB; a larger one keeps its top-level fields, marked
+reads the full dump of up to 20 new ones (3 tries each; a 429 stops the reads until the next sync; kept up to 256 KB; a larger one keeps its top-level fields, marked
 `_truncated`). Each dump is tied to the fleet's record of the server that crashed, for its **artifact, branch, channel,
 generation and kernel version**:
 
 - If the full dump names a JobId, that server (`match: "job"`).
 - Otherwise by time: Roblox's list gives no JobId, only the place, place version, the crash time and the server's
   uptime (read as seconds; the unit is undocumented). The candidates are our servers on that place and version whose last
-  heartbeat came from 3 minutes before to 1 minute after the crash and that weren't closed cleanly before it. The
+  heartbeat came from 3 minutes before to 1 minute after the crash and that the fleet marked lost (no heartbeat for 90 s and
+  no closing message: a crash sends none; live and cleanly closed servers never match). The
   nearest wins: the gap to its last heartbeat, plus how far its start is from crash time minus uptime (an uptime more
   than 10 minutes off is ignored). One dump per server, nearest pairs first. `likely` = the next candidate was 30
   s or more further off, `unsure` otherwise. A dump that finds no server is retried for an hour (the fleet may learn of the
