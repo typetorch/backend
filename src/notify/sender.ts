@@ -49,6 +49,8 @@ export const CANCEL_TRIES = 5;
 export const CANCEL_RETRY_MS = 30_000;
 /** A scheduled send's refusal that is about scheduling itself (not enabled, too many pending, a bad time). */
 export const SCHEDULE_REFUSED = /schedul|pending notifications?/i;
+/** The per-player pending cap (3 per experience): only that send waits. */
+export const SCHEDULE_CAP = /pending notifications?/i;
 /** Failed for good (a fatal answer): the user is looked at again after this. */
 export const FATAL_RECHECK_MS = 3_600_000;
 
@@ -337,8 +339,9 @@ export class Sender {
 			const saved = await this.o.durable.getJson<Record<string, unknown>>(BUCKET_KEY);
 			if (saved) this.bucket.restore(saved);
 		}
-		if (!this.o.enabled() || this.o.allHalted()) return 0;
+		// A rollback's cancels go on while sending is paused or halted: a paused backend must still take back the invites.
 		await this.cancels();
+		if (!this.o.enabled() || this.o.allHalted()) return 0;
 		const now = this.o.clock();
 		// No more than about a minute's worth at the current rate, so leases never run out while waiting for tokens.
 		const limit = Math.max(1, Math.min(500, Math.floor(this.bucket.rate * 60)));
@@ -381,6 +384,7 @@ export class Sender {
 			const nid = item.member;
 			const send = await this.o.store.send(nid);
 			if (!send || send.status !== "scheduled" || Number(send.planned_at) <= this.o.clock() || !send.roblox_id) {
+				if (send) await this.o.store.cancelSkipped(nid, send.status === "scheduled" || send.status === "sent");
 				await this.o.durable.zrem(CANCEL_SET, nid);
 				this.cancelTries.delete(nid);
 				continue;
@@ -510,8 +514,11 @@ export class Sender {
 			// Roblox refused the scheduling itself ("Notification scheduling is not enabled", the pending cap): handoffs stop
 			// for SCHEDULE_OFF_MS; this one waits for its time and goes the old way.
 			const why = (refusalText(body, raw) ?? `HTTP ${http}`).slice(0, 300);
-			await this.o.durable.setJson(SCHEDULE_OFF_KEY, { why, at: this.o.clock() }, 7 * DAY_MS);
-			this.log(`notify: Roblox refused a scheduled send (HTTP ${http}: ${why.slice(0, 120)}); sends wait for their time for ${SCHEDULE_OFF_MS / 3_600_000} h`);
+			// One player's pending cap is that send's alone; anything else about scheduling turns handoffs off for everyone.
+			if (!SCHEDULE_CAP.test(why)) {
+				await this.o.durable.setJson(SCHEDULE_OFF_KEY, { why, at: this.o.clock() }, 7 * DAY_MS);
+				this.log(`notify: Roblox refused a scheduled send (HTTP ${http}: ${why.slice(0, 120)}); sends wait for their time for ${SCHEDULE_OFF_MS / 3_600_000} h`);
+			}
 			await store.unschedule(nid, [row("failed", { nid, k: send.kind, http, code: "schedule_refused", final: false })]);
 			return;
 		}
@@ -546,7 +553,7 @@ export class Sender {
 					rows: [...inferred, row("sent", { nid, k: send.kind, try: attempt, roblox_id: robloxId, category, ...(scheduleAt !== undefined ? { scheduled: Math.floor(scheduleAt / 1000) } : {}), ...(test ? { test: true } : {}) })],
 				});
 				// Rolled back while the POST was in flight: cancel it on Roblox too.
-				if (scheduleAt !== undefined && (await store.releaseCancelled(send.kind, send.key))) await this.o.durable.zadd(CANCEL_SET, nid, this.o.clock());
+				if (scheduleAt !== undefined && (await store.releaseCancelled(send.kind, send.key))) await store.queueCancel(nid, send.kind, send.key);
 				break;
 			}
 			case "not_subscribed": {

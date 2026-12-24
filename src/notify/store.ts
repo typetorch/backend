@@ -60,6 +60,8 @@ CREATE INDEX IF NOT EXISTS notify_releases_branch ON notify_releases (branch, at
 export const DUE_SET = "notify:due";
 /** Scheduled sends (handed to Roblox) whose release was rolled back: the sender cancels them on Roblox (cloud.ts). */
 export const CANCEL_SET = "notify:cancel";
+/** Fewer presence hours than this: the analytics' session-start hours (when more) pick the usual hour instead. */
+export const HOURS_FEW = 3;
 /** Roblox keeps at most this many scheduled notifications pending per player per experience. */
 export const SCHEDULED_MAX = 3;
 /** Session-start hours kept per user (the preferred hour is their mode). */
@@ -563,7 +565,7 @@ export class NotifyStore {
 			outbox(tx, o.rows, now);
 			const s = tx.first<{ kind: string; key: string }>("SELECT kind, key FROM notify_sends WHERE nid = ?", [nid]);
 			tx.run("UPDATE notify_sends SET status = 'cancelled', code = ?, error = COALESCE(?, error), updated = ? WHERE nid = ? AND status = 'scheduled'", [o.code, o.error ?? null, now, nid]);
-			if (s && o.counted) tx.run(`UPDATE notify_releases SET cancelled_sends = cancelled_sends + 1 WHERE kind = ? AND 'rel:' || seq = ?`, [s.kind, s.key]);
+			if (s) tx.run(`UPDATE notify_releases SET cancelled_sends = cancelled_sends + ?, cancel_queued = MAX(cancel_queued - 1, 0) WHERE kind = ? AND 'rel:' || seq = ?`, [o.counted ? 1 : 0, s.kind, s.key]);
 		});
 	}
 
@@ -573,7 +575,27 @@ export class NotifyStore {
 		await this.db.transaction((tx) => {
 			const s = tx.first<{ kind: string; key: string }>("SELECT kind, key FROM notify_sends WHERE nid = ?", [nid]);
 			tx.run("UPDATE notify_sends SET code = 'cancel_failed', error = ?, updated = ? WHERE nid = ?", [error.slice(0, 1000), now, nid]);
-			if (s) tx.run(`UPDATE notify_releases SET cancel_failed = cancel_failed + 1 WHERE kind = ? AND 'rel:' || seq = ?`, [s.kind, s.key]);
+			if (s) tx.run(`UPDATE notify_releases SET cancel_failed = cancel_failed + 1, cancel_queued = MAX(cancel_queued - 1, 0) WHERE kind = ? AND 'rel:' || seq = ?`, [s.kind, s.key]);
+		});
+	}
+
+	/**
+	 * A queued cancel dropped without asking Roblox: `late` = its time passed (delivered: counted as not cancelled),
+	 * else the send is no longer held (gone). Either way it no longer waits.
+	 */
+	async cancelSkipped(nid: string, late: boolean): Promise<void> {
+		await this.db.transaction((tx) => {
+			const s = tx.first<{ kind: string; key: string }>("SELECT kind, key FROM notify_sends WHERE nid = ?", [nid]);
+			if (s) tx.run(`UPDATE notify_releases SET cancel_failed = cancel_failed + ?, cancel_queued = MAX(cancel_queued - 1, 0) WHERE kind = ? AND 'rel:' || seq = ?`, [late ? 1 : 0, s.kind, s.key]);
+		});
+	}
+
+	/** A send that came back scheduled after its release was rolled back: queued for a cancel, counted as waiting. */
+	async queueCancel(nid: string, kind: string, key: string): Promise<void> {
+		const now = this.clock();
+		await this.db.transaction((tx) => {
+			const added = tx.run("INSERT INTO zset (name, member, score, lease_until) VALUES (?, ?, ?, 0) ON CONFLICT(name, member) DO NOTHING", [CANCEL_SET, nid, now]).changes;
+			if (added) tx.run(`UPDATE notify_releases SET cancel_queued = cancel_queued + 1 WHERE kind = ? AND 'rel:' || seq = ?`, [kind, key]);
 		});
 	}
 
@@ -601,19 +623,19 @@ export class NotifyStore {
 		return rows.map((r) => num(r.user_id));
 	}
 
-	/** Players (of `uids`) with no session-start hours yet (the analytics fill them). */
+	/** Players seen since `seenSince` with fewer than HOURS_FEW session-start hours (the analytics fill them). */
 	async withoutHours(limit: number, seenSince: number): Promise<number[]> {
-		const rows = await this.db.all<{ user_id: number }>("SELECT user_id FROM notify_users WHERE hours = '[]' AND last_seen >= ? ORDER BY last_seen DESC LIMIT ?", [seenSince, limit]);
+		const rows = await this.db.all<{ user_id: number }>("SELECT user_id FROM notify_users WHERE json_array_length(hours) < ? AND last_seen >= ? ORDER BY last_seen DESC LIMIT ?", [HOURS_FEW, seenSince, limit]);
 		return rows.map((r) => num(r.user_id));
 	}
 
-	/** Session-start hours from the analytics, for players that have none yet (never overwrites the game's own). */
+	/** Session-start hours from the analytics, for players with fewer than HOURS_FEW of their own (when it knows more). */
 	async fillHours(hours: Map<number, number[]>): Promise<number> {
 		let n = 0;
 		await this.db.transaction((tx) => {
 			for (const [uid, list] of hours) {
 				const clean = list.filter((h) => Number.isInteger(h) && h >= 0 && h < 24).slice(-HOURS_KEPT);
-				if (clean.length) n += tx.run("UPDATE notify_users SET hours = ? WHERE user_id = ? AND hours = '[]'", [JSON.stringify(clean), uid]).changes;
+				if (clean.length) n += tx.run("UPDATE notify_users SET hours = ? WHERE user_id = ? AND json_array_length(hours) < ? AND json_array_length(hours) < ?", [JSON.stringify(clean), uid, HOURS_FEW, clean.length]).changes;
 			}
 		});
 		return n;

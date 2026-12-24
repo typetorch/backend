@@ -278,6 +278,17 @@ describe("scheduled sends", () => {
 		expect((await s.svc.store.send(nid))?.status).toBe("sent");
 	});
 
+	test("one player's pending cap refused by Roblox: only that send waits, handoffs stay on", async () => {
+		const s = await setup();
+		s.roblox.q.send.push({ status: 400, body: { code: "FAILED_PRECONDITION", message: "User has too many pending notifications." } });
+		await s.seen(7, 18);
+		await s.want(7, "later");
+		await s.svc.planTick();
+		await s.svc.sendTick();
+		expect(await s.svc.store.send(s.named("planned")[0].nid)).toMatchObject({ status: "planned", handoff: 0 });
+		expect(((await s.svc.status()).body as Record<string, any>).scheduled.off).toBeNull();
+	});
+
 	test("dry run: a handoff isn't rehearsed early; it waits for its time", async () => {
 		const s = await setup({ dryRun: true });
 		await s.seen(7, 18);
@@ -358,7 +369,7 @@ describe("releases and the rollback cancel", () => {
 		expect((await s.svc.store.intent(32, "update", "rel:51"))?.status).toBe("dropped");
 		expect(s.named("cancelled")).toEqual([{ pid: "pid-31", nid, k: "update", why: "rollback" }]);
 		const status = (await s.svc.status()).body as Record<string, any>;
-		expect(status.releases[0]).toMatchObject({ seq: 51, kind: "update", branch: "prod", artifact: "build-a", intents: 2, cancelWhy: "rollback", cancelledIntents: 1, cancelledSends: 1, cancelQueued: 1, cancelFailed: 0 });
+		expect(status.releases[0]).toMatchObject({ seq: 51, kind: "update", branch: "prod", artifact: "build-a", intents: 2, cancelWhy: "rollback", cancelledIntents: 1, cancelledSends: 1, cancelQueued: 0, cancelFailed: 0 });
 		expect(status.scheduled).toMatchObject({ pending: 0, cancelQueue: 0 });
 		// Nothing goes for the rolled-back release later.
 		s.t.now += 2 * DAY;
@@ -398,7 +409,33 @@ describe("releases and the rollback cancel", () => {
 		expect(sends.map((x) => `${x.status}/${x.code}`).sort()).toEqual(["cancelled/rollback", "scheduled/cancel_failed"]);
 		expect(s.logs.some((l) => l.startsWith("alert: notify could not cancel a scheduled notification"))).toBe(true);
 		const status = (await s.svc.status()).body as Record<string, any>;
-		expect(status.releases[0]).toMatchObject({ cancelledSends: 1, cancelFailed: 1 });
+		expect(status.releases[0]).toMatchObject({ cancelledSends: 1, cancelFailed: 1, cancelQueued: 0 });
+	});
+
+	test("paused after a bad deploy: the rollback's cancels still go to Roblox", async () => {
+		const { s } = await released();
+		s.t.now += 11 * 60_000;
+		await s.svc.planTick();
+		await s.svc.sendTick();
+		expect(s.roblox.of("send")).toHaveLength(2);
+		s.sw.enabled = false;
+		await s.svc.onDeploy({ seq: 59, branch: "prod", artifact: "build-0", kind: "rollback", from: "build-a" });
+		await s.svc.sendTick();
+		expect(s.roblox.of("cancel")).toHaveLength(2);
+		expect(((await s.svc.status()).body as Record<string, any>).releases[0]).toMatchObject({ cancelledSends: 2, cancelQueued: 0 });
+	});
+
+	test("a cancel whose time already passed: not cancelled (delivered), no longer waiting", async () => {
+		const { s } = await released();
+		s.t.now += 11 * 60_000;
+		await s.svc.planTick();
+		await s.svc.sendTick();
+		s.roblox.q.cancel.push({ status: 503 }, { status: 503 });
+		await s.svc.onDeploy({ seq: 61, branch: "prod", artifact: "build-0", kind: "rollback", from: "build-a" });
+		await s.svc.sendTick();
+		s.t.now += 2 * DAY;
+		await s.svc.sendTick();
+		expect(((await s.svc.status()).body as Record<string, any>).releases[0]).toMatchObject({ cancelledSends: 0, cancelFailed: 2, cancelQueued: 0 });
 	});
 
 	test("Roblox no longer has it (404): recorded as gone, not counted as cancelled", async () => {
@@ -414,7 +451,7 @@ describe("releases and the rollback cancel", () => {
 		expect(((await s.svc.status()).body as Record<string, any>).releases[0]).toMatchObject({ cancelledSends: 1 });
 	});
 
-	test("players without presence hours get theirs from the analytics", async () => {
+	test("players with few presence hours get theirs from the analytics", async () => {
 		const asked: number[][] = [];
 		const s = await setup({
 			hoursOf: async (uids) => {
@@ -422,7 +459,8 @@ describe("releases and the rollback cancel", () => {
 				return new Map([[41, [21, 21, 3]]]);
 			},
 		});
-		await s.seen(41);
+		// One session seen by presence (18 h): too few, the analytics' three win.
+		await s.seen(41, 18);
 		await s.svc.onDeploy({ seq: 60, branch: "prod", artifact: "build-a", kind: "promote", from: "build-0" });
 		expect(asked).toEqual([[41]]);
 		expect(JSON.parse((await s.svc.store.user(41))?.hours ?? "[]")).toEqual([21, 21, 3]);
