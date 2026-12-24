@@ -19,6 +19,7 @@ import { flow, playerGraph } from "./graph.ts";
 import { notifyFunnel } from "./notify-funnel.ts";
 import { notifyOptin } from "./notify-optin.ts";
 import { notifyPlayer } from "./notify-player.ts";
+import { notifyHours } from "./notify-hours.ts";
 import { jobSessions } from "./job-sessions.ts";
 import { notifyQueue } from "./notify-queue.ts";
 import { monetization, monetizationPlayers, monetizationPurchases } from "./monetization.ts";
@@ -78,6 +79,7 @@ export const QUERIES = {
 	"notify-optin": notifyOptin,
 	"notify-queue": notifyQueue,
 	"notify-player": notifyPlayer,
+	"notify-hours": notifyHours,
 	"feedback-summary": feedbackSummary,
 	"feedback-list": feedbackList,
 	"live-event-lift": liveEventLift,

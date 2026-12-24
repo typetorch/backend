@@ -291,6 +291,7 @@ export const ROUTES: readonly RouteRule[] = [
 	r("GET", "/v1/admin/audit", "sensitive:read"),
 	r("GET", "/v1/notify/user", "sensitive:read"),
 	r("GET", "/v1/notify/users", "sensitive:read"),
+	r("GET", "/v1/notify/scheduled", "sensitive:read"),
 
 	// Changes.
 	r("PATCH", "/v1/admin/settings", "settings:write"),

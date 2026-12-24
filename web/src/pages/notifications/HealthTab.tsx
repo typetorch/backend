@@ -10,7 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { isoDate } from "@/lib/filters";
-import { fmtInt, fmtPct } from "@/lib/format";
+import { fmtInt, fmtPct, fmtTime } from "@/lib/format";
 import type { NotifyFunnelResult, NotifyOptinTotals, NotifyStatus } from "@/lib/types";
 import type { AttentionItem, NotifyTab } from "./attention";
 import { SubscriberBar } from "./shared";
@@ -115,6 +115,7 @@ export function HealthTab({
 				<Trend label="Opened" value={t?.sent ? fmtPct(t.openRate) : "–"} values={daily.map((d) => (d.sent ? d.opened / d.sent : 0))} sub="share of sends opened, per day" />
 				<Trend label="Back next day" value={t?.players ? fmtPct(t.returnRate) : "–"} values={daily.map((d) => d.returnRate)} sub={`+${fmtInt(t?.assisted ?? 0)} assisted (back without opening)`} />
 			</div>
+			{status?.optinCheck || status?.scheduled || status?.releases?.length ? <ScheduledCard status={status} /> : null}
 			<Section title="Needs attention" description="From the live status and the range's queue and opt-in rows.">
 				{items.length ? (
 					<ul className="divide-y" aria-label="Needs attention">
@@ -142,5 +143,66 @@ export function HealthTab({
 				)}
 			</Section>
 		</div>
+	);
+}
+
+/** Roblox's opt-in check, the sends Roblox holds for later, and the releases a rollback cancelled (plans/29). */
+export function ScheduledCard({ status }: { status: NotifyStatus }) {
+	const check = status.optinCheck;
+	const sch = status.scheduled;
+	const releases = status.releases ?? [];
+	return (
+		<Card className="gap-2 py-4" aria-label="Scheduled sends and releases">
+			<CardContent className="space-y-3">
+				<div className="grid gap-3 text-sm md:grid-cols-3">
+					<div>
+						<div className="text-xs font-medium text-muted-foreground">Opt-in check</div>
+						{!check?.on ? (
+							<p>Off: opt-in is learned from the sends' answers.</p>
+						) : check.scope === "missing" ? (
+							<p title={check.error ?? undefined}>
+								<Badge variant="destructive">scope missing</Badge> The key lacks user.user-notification:read: opt-in is learned from the sends' answers (a refused send mutes 7 days).
+							</p>
+						) : (
+							<p>{check.scope === "ok" ? `Working${check.at ? ` (last answer ${fmtTime(check.at)})` : ""}.` : "Not tried yet."}</p>
+						)}
+					</div>
+					<div>
+						<div className="text-xs font-medium text-muted-foreground">Held by Roblox for later</div>
+						<p>
+							{fmtInt(sch?.pending ?? 0)} scheduled
+							{sch?.cancelQueue ? `, ${fmtInt(sch.cancelQueue)} waiting for a cancel` : ""}
+						</p>
+						{sch?.off ? (
+							<p className="text-xs text-muted-foreground">
+								Roblox refused scheduling ({sch.off.why}): sends wait for their time until {fmtTime(sch.off.until)}.
+							</p>
+						) : null}
+					</div>
+					<div>
+						<div className="text-xs font-medium text-muted-foreground">Releases</div>
+						<p>{releases.length ? `${releases.length} recent, ${releases.filter((r) => r.cancelledAt).length} rolled back` : "None yet."}</p>
+					</div>
+				</div>
+				{releases.length ? (
+					<ul className="divide-y text-sm" aria-label="Releases">
+						{releases.map((r) => (
+							<li key={`${r.seq}:${r.kind}`} className="flex flex-wrap items-center gap-2 py-1.5">
+								<span className="font-mono text-xs">#{r.seq}</span>
+								<span>
+									{r.kind} on {r.branch} ({r.deployKind}) · {fmtInt(r.intents)} players · {fmtTime(r.at)}
+								</span>
+								{r.cancelledAt ? (
+									<Badge variant={r.cancelFailed ? "destructive" : "secondary"} title={`Rolled back ${fmtTime(r.cancelledAt)}`}>
+										rolled back: {fmtInt(r.cancelledSends)} sends cancelled, {fmtInt(r.cancelledIntents)} waiting dropped
+										{r.cancelFailed ? `, ${fmtInt(r.cancelFailed)} not cancelled` : ""}
+									</Badge>
+								) : null}
+							</li>
+						))}
+					</ul>
+				) : null}
+			</CardContent>
+		</Card>
 	);
 }

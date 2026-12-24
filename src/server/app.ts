@@ -175,6 +175,7 @@ import { backfillIdentities } from "./identities.ts";
 import { LiveHub } from "./live.ts";
 import { meterSqlite, parseStatsWindow, ServerMetrics, STATS_WINDOWS } from "./metrics.ts";
 import { INTENTS_BODY_MAX, NotifyService, SMALL_BODY_MAX, parseOptinCursor, type OptinUser, type Reply } from "../notify/routes.ts";
+import { NOTIFY_HOURS_PIDS_MAX, type NotifyHoursResult } from "../queries/notify-hours.ts";
 import { OPTIN_STATES, type OptinCursor, type OptinState } from "../notify/store.ts";
 import { CONFIG_BODY_MAX } from "../notify/config.ts";
 import type { Device, EventRow } from "../schema.ts";
@@ -527,6 +528,28 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		...(config.notifyKey ? { envKey: config.notifyKey } : {}),
 		...(config.notifyApiKey ? { apiKey: config.notifyApiKey } : {}),
 		...(config.universeId ? { universeId: config.universeId } : {}),
+		// Roblox's opt-in endpoint before sends and for the opt-in list (TYPETORCH_NOTIFY_OPTIN_CHECK=0 turns it off).
+		optinCheck: process.env.TYPETORCH_NOTIFY_OPTIN_CHECK !== "0",
+		// A release's players without presence hours: their usual session-start hours from the analytics.
+		hoursOf: async (uids) => {
+			const out = new Map<number, number[]>();
+			if (!warehouse || analytics !== "ready") return out;
+			const byPid = new Map<string, number>();
+			for (const uid of uids) for (const i of await identities.byUid(uid)) if (!warehouse.isErased(i.pid)) byPid.set(i.pid, uid);
+			const pids = [...byPid.keys()];
+			for (let i = 0; i < pids.length; i += NOTIFY_HOURS_PIDS_MAX) {
+				const r = (await warehouse.query("notify-hours", { from: new Date(clock() - 30 * DAY_MS).toISOString() }, { pids: pids.slice(i, i + NOTIFY_HOURS_PIDS_MAX) })) as NotifyHoursResult;
+				for (const [pid, list] of Object.entries(r.hours)) {
+					const uid = byPid.get(pid);
+					if (uid === undefined) continue;
+					// The most common hours first, repeated by count (the planner takes the mode), at most 20.
+					const hours = out.get(uid) ?? [];
+					for (const h of list) for (let k = 0; k < Math.min(h.n, 20); k++) hours.push(h.hour);
+					out.set(uid, hours.slice(0, 20));
+				}
+			}
+			return out;
+		},
 		switches: {
 			enabled: () => runtime.get("notify.enabled"),
 			dryRun: () => runtime.get("notify.dryRun"),
@@ -728,6 +751,17 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	}
 	if (warehouse) attachWarehouse(warehouse);
 	if (fleet) bus.subscribe("fleet-store", ["heartbeat", "deploy"], (_topic, m) => fleet.apply(m), { mode: "await" });
+	// Plans/29 releases: a deploy / promote queues `release` kinds; a rollback (auto-rollback too) cancels what they scheduled.
+	bus.subscribe(
+		"notify-release",
+		["deploy"],
+		async (_topic, m) => {
+			if (m.kind !== "start") return;
+			const d = m.deploy;
+			await notify.onDeploy({ seq: d.seq, branch: d.branch, artifact: d.artifact, kind: d.kind, from: d.from }).catch((e) => log(`notify release failed: ${((e as Error).message ?? String(e)).slice(0, 200)}`));
+		},
+		{ mode: "queue", maxQueue: 100 },
+	);
 	bus.subscribe("error-store", ["error"], async (_topic, m) => void (await errors.record(m, { ip: m.ip ?? "" })), { mode: "await" });
 	// The webhook is slow and remote: queued, so a stuck Discord never holds a heartbeat up. Always subscribed: the
 	// notifier skips alerts while no webhook is set, and one saved on the Settings page applies at once.
@@ -1642,6 +1676,12 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		if (path === "/v1/notify/user") return method === "GET" ? notifyUser(new URL(req.url)) : json(405, { error: "GET only" });
 		if (path === "/v1/notify/recent") return method === "GET" ? notifyRecent(new URL(req.url)) : json(405, { error: "GET only" });
 		if (path === "/v1/notify/users") return method === "GET" ? notifyUsers(req, actorOf(admin).who) : json(405, { error: "GET only" });
+		if (path === "/v1/notify/scheduled") {
+			if (method !== "GET") return json(405, { error: "GET only" });
+			const uid = Number(new URL(req.url).searchParams.get("uid"));
+			if (!Number.isSafeInteger(uid) || uid <= 0) return json(400, { error: "give uid (a Roblox UserId)" });
+			return json(200, await notify.scheduledView(uid));
+		}
 		if (path === "/v1/notify/config") {
 			if (method === "GET") return answer(await notify.getConfig());
 			if (method !== "PUT") return json(405, { error: "GET or PUT only" });
@@ -4846,7 +4886,7 @@ ${goesTo}
 				return download ? backupDownload(req) : backupsRoute(req);
 			}
 			if (path.startsWith("/v1/notify/")) {
-				const admin = manage(path === "/v1/notify/user" || path === "/v1/notify/users" ? "sensitive:read" : "notify:manage");
+				const admin = manage(path === "/v1/notify/user" || path === "/v1/notify/users" || path === "/v1/notify/scheduled" ? "sensitive:read" : "notify:manage");
 				return admin instanceof Response ? admin : notifyAdmin(req, path, admin);
 			}
 			if (path === "/v1/admin/settings/test-alert") {

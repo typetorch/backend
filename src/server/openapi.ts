@@ -403,8 +403,16 @@ const ROUTES: Route[] = [
 		tag: "notify",
 		roles: ["admin"],
 		summary:
-			"The opt-in list (learned from Roblox's answer to a send): `{ counts: { subscribed, notSubscribed, unknown, muted, newThisWeek }, users: [{ userId, name, displayName, optin, optinAt, lastSeen, online, muteUntil, sends, opened }], next }`, or text/csv with format=csv (at most 10 000 rows)",
+			"The opt-in list (Roblox's opt-in endpoint; without its scope, learned from a send's answer): `{ counts: { subscribed, notSubscribed, unknown, muted, newThisWeek }, users: [{ userId, name, displayName, optin, optinAt, optinVia, lastSeen, online, muteUntil, sends, opened }], next }`, or text/csv with format=csv (at most 10 000 rows)",
 		params: [q("state", "subscribed (default) | not_subscribed | unknown | muted"), q("q", "a UserId or a cached username / display name"), q("limit", "1..200, default 50"), q("cursor", "the last page's next"), q("format", "csv")],
+	},
+	{
+		method: "get",
+		path: "/v1/notify/scheduled",
+		tag: "notify",
+		roles: ["admin"],
+		summary: "One player's sends Roblox holds for later (scheduleTime): `{ userId, ours: [send], roblox: { items: [{ id, scheduleTime, state, messageId }] } | { error, http } }`",
+		params: [q("uid", "a Roblox UserId")],
 	},
 	{ method: "put", path: "/v1/notify/keys", tag: "notify", roles: ["admin"], summary: "The launch-data signing keys `{ current, previous?, since }` (never returned or logged)", body: obj({ current: str(), previous: str(), since: int("unix seconds") }, ["current", "since"]) },
 	{ method: "post", path: "/v1/notify/test", tag: "notify", roles: ["admin"], summary: "One send of a kind now, bypassing the caps (marked test): `{ nid, status }`", body: obj({ userId: int(), kind: str(), params: obj(), data: str() }, ["userId", "kind"]) },

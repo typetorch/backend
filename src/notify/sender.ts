@@ -15,7 +15,8 @@
  */
 import { signToken, type NotifyKeys } from "./token.ts";
 import type { Durable } from "../store/durable.ts";
-import { DUE_SET, isOnline, type NotifyStore, type OutRow, type SendRow } from "./store.ts";
+import { CANCEL_SET, DUE_SET, SCHEDULED_MAX, isOnline, type NotifyStore, type OutRow, type SendRow } from "./store.ts";
+import type { NotifyCloud } from "./cloud.ts";
 import { DAY_MS, type DayClock } from "./planner.ts";
 
 export const SEND_URL = (userId: number) => `https://apis.roblox.com/cloud/v2/users/${userId}/notifications`;
@@ -31,8 +32,25 @@ export const MAX_TRIES = RETRY_DELAYS_MS.length + 1;
 export const LEASE_MS = 120_000;
 export const WORKERS = 4;
 export const SEND_TIMEOUT_MS = 30_000;
-/** S1: a user who isn't opted in is left alone this long. */
+/** S1: a user who isn't opted in is left alone this long (when opt-in is only learned from a send's answer). */
 export const MUTE_MS = 7 * DAY_MS;
+/** With the opt-in check working, a player who isn't opted in is asked again after this (no 7-day guess). */
+export const OPTIN_RECHECK_MS = DAY_MS;
+/** A player's opt-in answer from the check is trusted this long before a send asks again. */
+export const OPTIN_FRESH_MS = DAY_MS;
+/** A handoff needs its time at least this far ahead (Roblox refuses a scheduleTime in the past). */
+export const HANDOFF_MIN_LEAD_MS = 60_000;
+/** Roblox said scheduling is off for the universe (or refused the pending cap): handoffs stop this long. */
+export const SCHEDULE_OFF_MS = 6 * 3_600_000;
+export const SCHEDULE_OFF_KEY = "notify:schedule_off";
+/** A rollback's cancels on Roblox: per sender tick (Roblox allows 1000 a minute), and the tries before giving up. */
+export const CANCELS_PER_TICK = 10;
+export const CANCEL_TRIES = 5;
+export const CANCEL_RETRY_MS = 30_000;
+/** A scheduled send's refusal that is about scheduling itself (not enabled, too many pending, a bad time). */
+export const SCHEDULE_REFUSED = /schedul|pending notifications?/i;
+/** The per-player pending cap (3 per experience): only that send waits. */
+export const SCHEDULE_CAP = /pending notifications?/i;
 /** Failed for good (a fatal answer): the user is looked at again after this. */
 export const FATAL_RECHECK_MS = 3_600_000;
 
@@ -67,7 +85,7 @@ export function refusalText(body: unknown, raw?: string): string | null {
 }
 
 /** The request body a send posts (sendBody) without the signed launch data, which only the send itself makes. */
-export function requestBody(send: Pick<SendRow, "template" | "params" | "category" | "kind">, universeId: string | number, launchData?: string) {
+export function requestBody(send: Pick<SendRow, "template" | "params" | "category" | "kind">, universeId: string | number, launchData?: string, scheduleAt?: number) {
 	const parameters: Record<string, { string_value: string }> = {};
 	if (send.params) {
 		try {
@@ -82,6 +100,8 @@ export function requestBody(send: Pick<SendRow, "template" | "params" | "categor
 			...(Object.keys(parameters).length ? { parameters } : {}),
 			...(launchData ? { join_experience: { launch_data: launchData } } : {}),
 			analytics_data: { category: send.category ?? send.kind },
+			// Roblox holds it and delivers at this time (RFC 3339; it must be in the future).
+			...(scheduleAt !== undefined ? { scheduleTime: new Date(scheduleAt).toISOString() } : {}),
 		},
 	};
 }
@@ -271,6 +291,10 @@ export interface SenderOptions {
 	keys(): NotifyKeys | undefined;
 	apiKey(): string | undefined;
 	universeId(): number | undefined;
+	/** Roblox's opt-in / list / cancel endpoints (cloud.ts). */
+	cloud?: NotifyCloud;
+	/** Ask Roblox's opt-in endpoint before a real send (off in tests that don't mock it). */
+	optinCheck?(): boolean;
 	log?: (line: string) => void;
 	workers?: number;
 }
@@ -315,6 +339,8 @@ export class Sender {
 			const saved = await this.o.durable.getJson<Record<string, unknown>>(BUCKET_KEY);
 			if (saved) this.bucket.restore(saved);
 		}
+		// A rollback's cancels go on while sending is paused or halted: a paused backend must still take back the invites.
+		await this.cancels();
 		if (!this.o.enabled() || this.o.allHalted()) return 0;
 		const now = this.o.clock();
 		// No more than about a minute's worth at the current rate, so leases never run out while waiting for tokens.
@@ -334,6 +360,86 @@ export class Sender {
 		};
 		await Promise.all(Array.from({ length: Math.min(this.o.workers ?? WORKERS, leased.length) }, work));
 		return leased.length;
+	}
+
+	/** Roblox said scheduling is off (or refused the cap) lately: handoffs wait (SCHEDULE_OFF_MS). */
+	async scheduleOff(): Promise<{ why: string; at: number } | undefined> {
+		const v = await this.o.durable.getJson<{ why?: unknown; at?: unknown }>(SCHEDULE_OFF_KEY);
+		return v && typeof v.why === "string" ? { why: v.why, at: Number(v.at) || 0 } : undefined;
+	}
+
+	/** Cancel tries per send (in memory: a restart starts the count again). */
+	private cancelTries = new Map<string, number>();
+
+	/**
+	 * A rollback's cancels: scheduled sends Roblox still holds, cancelled there (POST notifications/{id}:cancel), a few per
+	 * tick. A send whose time passed is left as it is (too late); a refusal after CANCEL_TRIES is logged as an alert.
+	 */
+	async cancels(): Promise<number> {
+		const cloud = this.o.cloud;
+		if (!cloud) return 0;
+		const now = this.o.clock();
+		const leased = await this.o.durable.lease(CANCEL_SET, now, LEASE_MS, CANCELS_PER_TICK);
+		for (const item of leased) {
+			const nid = item.member;
+			const send = await this.o.store.send(nid);
+			if (!send || send.status !== "scheduled" || Number(send.planned_at) <= this.o.clock() || !send.roblox_id) {
+				if (send) await this.o.store.cancelSkipped(nid, send.status === "scheduled" || send.status === "sent");
+				await this.o.durable.zrem(CANCEL_SET, nid);
+				this.cancelTries.delete(nid);
+				continue;
+			}
+			const uid = Number(send.user_id);
+			const answer = await cloud.cancel(send.roblox_id);
+			if ("ok" in answer || "gone" in answer) {
+				const gone = "gone" in answer;
+				await this.o.store.cancelledScheduled(nid, {
+					code: gone ? "cancel_gone" : "rollback",
+					error: gone ? `HTTP ${answer.http}: ${answer.message}` : null,
+					counted: !gone,
+					rows: [{ uid, name: "cancelled", props: { nid, k: send.kind, why: "rollback", ...(gone ? { gone: true } : {}) } }],
+				});
+				await this.o.durable.zrem(CANCEL_SET, nid);
+				this.cancelTries.delete(nid);
+				continue;
+			}
+			const tries = (this.cancelTries.get(nid) ?? 0) + 1;
+			if (tries >= CANCEL_TRIES) {
+				await this.o.store.cancelFailed(nid, `HTTP ${answer.http}: ${answer.message}`);
+				await this.o.durable.zrem(CANCEL_SET, nid);
+				this.cancelTries.delete(nid);
+				this.log(`alert: notify could not cancel a scheduled notification on Roblox after a rollback (HTTP ${answer.http}${answer.error === "scope" ? ": the key lacks user.user-notification:write" : ""}); it will still be delivered`);
+				continue;
+			}
+			this.cancelTries.set(nid, tries);
+			await this.o.durable.zadd(CANCEL_SET, nid, this.o.clock() + CANCEL_RETRY_MS * tries);
+		}
+		return leased.length;
+	}
+
+	/**
+	 * The opt-in check before a real send: "go" (opted in, or the check can't answer: the send's own answer decides, the
+	 * old way), or "no" (Roblox says not opted in: no POST).
+	 */
+	private async optinGate(send: SendRow, now: number): Promise<"go" | "no"> {
+		const cloud = this.o.cloud;
+		if (!cloud || !this.o.optinCheck?.() || cloud.optinSkipped()) return "go";
+		const userId = Number(send.user_id);
+		const user = await this.o.store.user(userId);
+		if (user?.optin_via === "check" && user.optin === "subscribed" && Number(user.optin_at ?? 0) > now - OPTIN_FRESH_MS) return "go";
+		const answer = await cloud.optin(userId);
+		const at = this.o.clock();
+		if ("error" in answer) return "go";
+		const changed = user?.optin !== answer.state || user?.optin_via !== "check";
+		const rows: OutRow[] = changed ? [{ uid: userId, name: "optin_checked", props: { state: answer.state } }] : [];
+		if (answer.state === "subscribed") {
+			await this.o.store.setOptin(userId, { state: "subscribed", at, rows });
+			return "go";
+		}
+		await this.o.store.setOptin(userId, { state: "not_subscribed", at, muteUntil: at + OPTIN_RECHECK_MS, rows });
+		// The intent stays pending: the player may opt in; they are asked again after OPTIN_RECHECK_MS.
+		await this.o.store.finish(send.nid, { status: "cancelled", code: "not_opted_in", user: { next_check: at + OPTIN_RECHECK_MS }, rows: [{ uid: userId, name: "skipped", props: { k: send.kind, why: "not_opted_in" } }] });
+		return "no";
 	}
 
 	private async cancel(send: SendRow, why: string | null, user: { next_check?: number } = {}): Promise<void> {
@@ -360,9 +466,12 @@ export class Sender {
 			// The player switched the kind off since it was planned: the intent stays pending (back on = it resumes).
 			if ((await store.prefsOff(userId)).includes(send.kind)) return this.cancel(send, "pref_off");
 		}
+		// A handoff: Roblox holds it until planned_at. Too close (or past) by now: it goes as a plain send.
+		let scheduleAt = Number(send.handoff ?? 0) && !test && Number(send.planned_at) > now + HANDOFF_MIN_LEAD_MS ? Number(send.planned_at) : undefined;
 		if (!test) {
 			const user = await store.user(userId);
-			if (user && isOnline(user, now, this.o.presenceStaleMs())) return this.cancel(send, "online", { next_check: Number(user.presence_at) + this.o.presenceStaleMs() });
+			// Online now says nothing about the time Roblox delivers a handoff.
+			if (scheduleAt === undefined && user && isOnline(user, now, this.o.presenceStaleMs())) return this.cancel(send, "online", { next_check: Number(user.presence_at) + this.o.presenceStaleMs() });
 			if (user?.mute_until && Number(user.mute_until) > now) return this.cancel(send, "muted", { next_check: Number(user.mute_until) });
 		}
 		const dry = this.o.dryRun() || !send.template;
@@ -371,9 +480,19 @@ export class Sender {
 			await store.retryAt(nid, now + 60_000);
 			return;
 		}
+		if (scheduleAt !== undefined && !dry) {
+			// Roblox keeps 3 pending per player per experience; scheduling refused lately: the send waits for its time instead.
+			const off = await this.scheduleOff();
+			if ((off && now - off.at < SCHEDULE_OFF_MS) || (await store.scheduledPending(userId, now)) >= SCHEDULED_MAX) return store.unschedule(nid);
+		}
+		if (Number(send.handoff ?? 0) && scheduleAt === undefined && Number(send.planned_at) > now) return store.unschedule(nid);
 		const attempt = Number(send.try) + 1;
 		const category = send.category ?? send.kind;
 		const row = (name: string, props: Record<string, unknown>): OutRow => ({ uid: userId, name, props });
+		if (dry && scheduleAt !== undefined) {
+			// A rehearsal of a handoff: nothing goes to Roblox; it waits for its time and rehearses there.
+			return store.unschedule(nid);
+		}
 		if (dry) {
 			// A rehearsal: the intent stays pending (the real send goes out once dry run is off); the dry row counts for the caps.
 			await store.finish(nid, { status: "dry", sentAt: now, rows: [row("sent", { nid, k: send.kind, try: attempt, category, dry: true, ...(test ? { test: true } : {}) })] });
@@ -386,9 +505,23 @@ export class Sender {
 			if (wait <= 0) break;
 			await this.sleep(Math.min(wait, 5000));
 		}
+		if (!test && (await this.optinGate(send, now)) === "no") return;
+		if (scheduleAt !== undefined && scheduleAt <= this.o.clock() + HANDOFF_MIN_LEAD_MS) scheduleAt = undefined;
 		await store.sending(nid, attempt);
-		const { http, body, retryAfter, raw } = await this.post(send);
+		const { http, body, retryAfter, raw } = await this.post(send, scheduleAt);
 		const outcome = classify(http, body);
+		if (scheduleAt !== undefined && (http === 400 || http === 429) && outcome !== "not_subscribed" && outcome !== "daily_limit" && SCHEDULE_REFUSED.test(refusalText(body, raw) ?? "")) {
+			// Roblox refused the scheduling itself ("Notification scheduling is not enabled", the pending cap): handoffs stop
+			// for SCHEDULE_OFF_MS; this one waits for its time and goes the old way.
+			const why = (refusalText(body, raw) ?? `HTTP ${http}`).slice(0, 300);
+			// One player's pending cap is that send's alone; anything else about scheduling turns handoffs off for everyone.
+			if (!SCHEDULE_CAP.test(why)) {
+				await this.o.durable.setJson(SCHEDULE_OFF_KEY, { why, at: this.o.clock() }, 7 * DAY_MS);
+				this.log(`notify: Roblox refused a scheduled send (HTTP ${http}: ${why.slice(0, 120)}); sends wait for their time for ${SCHEDULE_OFF_MS / 3_600_000} h`);
+			}
+			await store.unschedule(nid, [row("failed", { nid, k: send.kind, http, code: "schedule_refused", final: false })]);
+			return;
+		}
 		// Answers that prove the key and its scope work (Roblox checks auth before opt-in, the template or its limits).
 		// Counted right after the answer (before any await), so parallel workers see the true run.
 		if ((http >= 200 && http < 300) || http === 400 || http === 404 || http === 429) this.forbiddenRun = 0;
@@ -406,31 +539,38 @@ export class Sender {
 				const id = (body as { id?: unknown }) ?? {};
 				const robloxId = typeof id.id === "string" ? id.id.slice(0, 128) : "";
 				const cfg = await store.config();
+				// A handoff counts at its time (the caps, the user's last send); Roblox holds it until then.
+				const when = scheduleAt ?? at;
 				await store.finish(nid, {
-					status: "sent",
+					status: scheduleAt !== undefined ? "scheduled" : "sent",
 					http,
 					robloxId,
-					sentAt: at,
+					sentAt: when,
 					intent: test ? undefined : "sent",
-					user: { sent_at: at, ...(subscribed ? {} : { optin: "subscribed", optin_at: at }) },
+					user: { sent_at: when, ...(subscribed ? {} : { optin: "subscribed", optin_at: at, optin_via: "inferred" }) },
 					unopenedInc: true,
 					...(cfg ? { backoffAfter: cfg.config.unopenedBackoff.after } : {}),
-					rows: [...inferred, row("sent", { nid, k: send.kind, try: attempt, roblox_id: robloxId, category, ...(test ? { test: true } : {}) })],
+					rows: [...inferred, row("sent", { nid, k: send.kind, try: attempt, roblox_id: robloxId, category, ...(scheduleAt !== undefined ? { scheduled: Math.floor(scheduleAt / 1000) } : {}), ...(test ? { test: true } : {}) })],
 				});
+				// Rolled back while the POST was in flight: cancel it on Roblox too.
+				if (scheduleAt !== undefined && (await store.releaseCancelled(send.kind, send.key))) await store.queueCancel(nid, send.kind, send.key);
 				break;
 			}
-			case "not_subscribed":
+			case "not_subscribed": {
+				// With the opt-in check working, the player is asked again in a day; without it, the old 7-day guess.
+				const mute = this.o.optinCheck?.() && this.o.cloud?.scope === "ok" ? OPTIN_RECHECK_MS : MUTE_MS;
 				await store.finish(nid, {
 					status: "failed", error,
 					http,
 					code: "not_subscribed",
-					user: { mute_until: at + MUTE_MS, optin: "not_subscribed", optin_at: at, next_check: at + MUTE_MS },
+					user: { mute_until: at + mute, optin: "not_subscribed", optin_at: at, optin_via: "inferred", next_check: at + mute },
 					rows: [row("optin_inferred", { state: "not_subscribed" }), failed("not_subscribed", true)],
 				});
 				break;
+			}
 			case "bad_template": {
 				// The config is wrong, not the user: stop the kind (or only a game-supplied template), keep the intent pending.
-				await store.finish(nid, { status: "failed", error, http, code: "bad_template", user: subscribed ? {} : { optin: "subscribed", optin_at: at }, rows: [...inferred, failed("bad_template", true)] });
+				await store.finish(nid, { status: "failed", error, http, code: "bad_template", user: subscribed ? {} : { optin: "subscribed", optin_at: at, optin_via: "inferred" }, rows: [...inferred, failed("bad_template", true)] });
 				const kind = (await store.config())?.config.kinds[send.kind];
 				if (send.kind === "custom") this.log("notify: a one-off send's template (message id) does not exist on Roblox");
 				else if (kind?.allowTemplate && send.template && send.template !== kind.template) this.o.haltTemplate(send.template);
@@ -492,7 +632,7 @@ export class Sender {
 		}
 	}
 
-	private async post(send: SendRow): Promise<{ http: number; body: unknown; retryAfter: number; raw: string }> {
+	private async post(send: SendRow, scheduleAt?: number): Promise<{ http: number; body: unknown; retryAfter: number; raw: string }> {
 		const userId = Number(send.user_id);
 		const keys = this.o.keys();
 		let launchData: string | undefined;
@@ -506,7 +646,7 @@ export class Sender {
 		// joinExperience / analyticsData live INSIDE payload (the API reference, UserNotification_Payload). The Open Cloud guide's curl
 		// example puts them at the top level, where Roblox accepts the request (200) and silently drops both: no launch data on Join,
 		// no category in the dashboard (found 2026-11-07).
-		const body = requestBody(send, this.o.universeId() as number, launchData);
+		const body = requestBody(send, this.o.universeId() as number, launchData, scheduleAt);
 		this.inflight++;
 		try {
 			const res = await (this.o.fetch ?? fetch)(SEND_URL(userId), {

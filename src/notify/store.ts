@@ -15,6 +15,12 @@
  *   notify_prefs   user_id PK                off JSON (the kinds the player switched off, sorted), rev, updated: the
  *                                            planner skips their intents (`pref_off`) but keeps them
  *   notify_config  id = 1                    the pushed `notifications` object, updated_at, by
+ *   notify_releases (seq, kind) PK           a deploy / promote that fanned out a `release` kind's intents (key
+ *                                            rel:<seq>): branch, artifact, intents, and the rollback's cancel counts
+ *
+ * Added 2026-12-24: notify_users.optin_via (check = Roblox's opt-in endpoint said so, inferred = a send's answer),
+ * notify_sends.handoff (1 = handed to Roblox ahead with payload.scheduleTime = planned_at; status `scheduled` until
+ * planned_at passes, then `sent`), status `scheduled`.
  *   notify_outbox  id                        backend rows (uid, t, name, props) written in the same transaction as the
  *                                            state change they describe, deleted once published to the events
  *
@@ -47,9 +53,17 @@ CREATE TABLE IF NOT EXISTS notify_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, 
 CREATE INDEX IF NOT EXISTS notify_outbox_uid ON notify_outbox (uid);
 CREATE TABLE IF NOT EXISTS notify_prefs (user_id INTEGER PRIMARY KEY, off TEXT NOT NULL DEFAULT '[]', rev INTEGER NOT NULL, updated INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS notify_config (id INTEGER PRIMARY KEY CHECK (id = 1), config TEXT NOT NULL, updated_at INTEGER NOT NULL, by TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS notify_releases (seq INTEGER NOT NULL, kind TEXT NOT NULL, branch TEXT NOT NULL, artifact TEXT, deploy_kind TEXT NOT NULL, at INTEGER NOT NULL, intents INTEGER NOT NULL DEFAULT 0, cancelled_at INTEGER, cancel_why TEXT, cancelled_intents INTEGER NOT NULL DEFAULT 0, cancelled_sends INTEGER NOT NULL DEFAULT 0, cancel_queued INTEGER NOT NULL DEFAULT 0, cancel_failed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (seq, kind));
+CREATE INDEX IF NOT EXISTS notify_releases_branch ON notify_releases (branch, at);
 `;
 
 export const DUE_SET = "notify:due";
+/** Scheduled sends (handed to Roblox) whose release was rolled back: the sender cancels them on Roblox (cloud.ts). */
+export const CANCEL_SET = "notify:cancel";
+/** Fewer presence hours than this: the analytics' session-start hours (when more) pick the usual hour instead. */
+export const HOURS_FEW = 3;
+/** Roblox keeps at most this many scheduled notifications pending per player per experience. */
+export const SCHEDULED_MAX = 3;
 /** Session-start hours kept per user (the preferred hour is their mode). */
 export const HOURS_KEPT = 20;
 /** Sends kept, finished intents kept (prune). */
@@ -81,7 +95,8 @@ export interface OutRow {
 
 /** `failed`: Roblox refused it for good (a 400 other than not-opted-in, ...): never planned again. */
 export type IntentStatus = "pending" | "sent" | "dropped" | "expired" | "superseded" | "failed";
-export type SendStatus = "planned" | "sending" | "sent" | "dry" | "failed" | "cancelled";
+/** `scheduled`: handed to Roblox with a scheduleTime (planned_at) still ahead; it becomes `sent` once that passes. */
+export type SendStatus = "planned" | "sending" | "sent" | "dry" | "failed" | "cancelled" | "scheduled";
 
 export interface IntentRow {
 	user_id: number;
@@ -112,6 +127,8 @@ export interface UserRow {
 	capped_until: number | null;
 	optin: string | null;
 	optin_at: number | null;
+	/** How optin was learned: check (Roblox's opt-in endpoint) or inferred (a send's answer); null = never. */
+	optin_via?: string | null;
 	next_check: number;
 	busy: string | null;
 }
@@ -137,8 +154,26 @@ export interface SendRow {
 	played_secs: number | null;
 	test: number;
 	error?: string | null;
+	/** 1 = handed to Roblox ahead with payload.scheduleTime = planned_at. */
+	handoff?: number;
 	created: number;
 	updated: number;
+}
+
+export interface ReleaseRow {
+	seq: number;
+	kind: string;
+	branch: string;
+	artifact: string | null;
+	deploy_kind: string;
+	at: number;
+	intents: number;
+	cancelled_at: number | null;
+	cancel_why: string | null;
+	cancelled_intents: number;
+	cancelled_sends: number;
+	cancel_queued: number;
+	cancel_failed: number;
 }
 
 /** One intent item, checked (routes.ts). Times unix ms. */
@@ -202,6 +237,12 @@ export class NotifyStore {
 		// Added 2026-11-08 (Roblox's refusal text on a failed send): older databases lack the column
 		const cols = await db.all<{ name: string }>("PRAGMA table_info(notify_sends)", []);
 		if (!cols.some((c) => c.name === "error")) await db.exec("ALTER TABLE notify_sends ADD COLUMN error TEXT");
+		// Added 2026-12-24 (scheduled sends, the opt-in check)
+		if (!cols.some((c) => c.name === "handoff")) await db.exec("ALTER TABLE notify_sends ADD COLUMN handoff INTEGER NOT NULL DEFAULT 0");
+		await db.exec("CREATE INDEX IF NOT EXISTS notify_sends_kindkey ON notify_sends (kind, key, status)");
+		await db.exec("CREATE INDEX IF NOT EXISTS notify_sends_planned ON notify_sends (status, planned_at)");
+		const ucols = await db.all<{ name: string }>("PRAGMA table_info(notify_users)", []);
+		if (!ucols.some((c) => c.name === "optin_via")) await db.exec("ALTER TABLE notify_users ADD COLUMN optin_via TEXT");
 		return new NotifyStore(db, clock);
 	}
 
@@ -354,10 +395,10 @@ export class NotifyStore {
 		return this.db.first<IntentRow>("SELECT * FROM notify_intents WHERE user_id = ? AND kind = ? AND key = ?", [userId, kind, key]);
 	}
 
-	/** The user's sends since `since` that went out (sent or dry; test sends too: Roblox counts them). */
+	/** The user's sends since `since` that went out (sent, dry, or scheduled with Roblox at sent_at = its time; test sends too: Roblox counts them). */
 	async recentSends(userId: number, since: number): Promise<{ kind: string; key: string; at: number; status: string }[]> {
 		const rows = await this.db.all<{ kind: string; key: string; sent_at: number; status: string }>(
-			"SELECT kind, key, sent_at, status FROM notify_sends WHERE user_id = ? AND status IN ('sent', 'dry') AND sent_at >= ? ORDER BY sent_at LIMIT 1000",
+			"SELECT kind, key, sent_at, status FROM notify_sends WHERE user_id = ? AND status IN ('sent', 'dry', 'scheduled') AND sent_at >= ? ORDER BY sent_at LIMIT 1000",
 			[userId, since],
 		);
 		return rows.map((r) => ({ kind: r.kind, key: r.key, at: num(r.sent_at), status: r.status }));
@@ -366,7 +407,7 @@ export class NotifyStore {
 	/** (kind, key) pairs ever really sent to the user (once_ever / per_key). */
 	async sentKeys(userId: number, kinds: string[]): Promise<{ kind: string; key: string }[]> {
 		if (!kinds.length) return [];
-		return this.db.all<{ kind: string; key: string }>(`SELECT DISTINCT kind, key FROM notify_sends WHERE user_id = ? AND status = 'sent' AND test = 0 AND kind IN (${kinds.map(() => "?").join(", ")}) LIMIT 5000`, [
+		return this.db.all<{ kind: string; key: string }>(`SELECT DISTINCT kind, key FROM notify_sends WHERE user_id = ? AND status IN ('sent', 'scheduled') AND test = 0 AND kind IN (${kinds.map(() => "?").join(", ")}) LIMIT 5000`, [
 			userId,
 			...kinds,
 		]);
@@ -395,7 +436,7 @@ export class NotifyStore {
 
 	/** Writes a planned send, links it to its intent (if any) and the user, in one transaction. */
 	async plan(
-		send: { nid: string; userId: number; kind: string; key: string; rev: number; template: string | null; category: string; params: string | null; data: string | null; plannedAt: number; test: boolean },
+		send: { nid: string; userId: number; kind: string; key: string; rev: number; template: string | null; category: string; params: string | null; data: string | null; plannedAt: number; test: boolean; handoffAt?: number },
 		extra: { rows?: OutRow[]; superseded?: { kind: string; key: string }[] } = {},
 	): Promise<void> {
 		const now = this.clock();
@@ -404,15 +445,16 @@ export class NotifyStore {
 			for (const i of extra.superseded ?? []) tx.run("UPDATE notify_intents SET status = 'superseded', updated = ?, nid = NULL WHERE user_id = ? AND kind = ? AND key = ? AND status = 'pending'", [now, send.userId, i.kind, i.key]);
 			outbox(tx, extra.rows ?? [], now);
 			tx.run(
-				"INSERT INTO notify_sends (nid, user_id, kind, key, rev, template, category, params, data, planned_at, status, test, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?, ?)",
-				[send.nid, send.userId, send.kind, send.key, send.rev, send.template, send.category, send.params, send.data, Math.round(send.plannedAt), send.test ? 1 : 0, now, now],
+				"INSERT INTO notify_sends (nid, user_id, kind, key, rev, template, category, params, data, planned_at, status, test, handoff, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?, ?, ?)",
+				[send.nid, send.userId, send.kind, send.key, send.rev, send.template, send.category, send.params, send.data, Math.round(send.plannedAt), send.test ? 1 : 0, send.handoffAt !== undefined ? 1 : 0, now, now],
 			);
 			if (!send.test) {
 				tx.run("UPDATE notify_intents SET nid = ? WHERE user_id = ? AND kind = ? AND key = ?", [send.nid, send.userId, send.kind, send.key]);
 				// Busy until the send is over; looked at again right after (the sender clears `busy`).
 				tx.run("UPDATE notify_users SET busy = ?, next_check = 0 WHERE user_id = ?", [send.nid, send.userId]);
 			}
-			tx.run("INSERT INTO zset (name, member, score, lease_until) VALUES (?, ?, ?, 0) ON CONFLICT(name, member) DO UPDATE SET score = excluded.score, lease_until = 0", [DUE_SET, send.nid, Math.round(send.plannedAt)]);
+			// A handoff goes to Roblox now (with scheduleTime = plannedAt); any other send waits for its time.
+			tx.run("INSERT INTO zset (name, member, score, lease_until) VALUES (?, ?, ?, 0) ON CONFLICT(name, member) DO UPDATE SET score = excluded.score, lease_until = 0", [DUE_SET, send.nid, Math.round(send.handoffAt ?? send.plannedAt)]);
 		});
 	}
 
@@ -431,7 +473,7 @@ export class NotifyStore {
 	 */
 	async finish(
 		nid: string,
-		o: { status: SendStatus; http?: number | null; code?: string | null; error?: string | null; robloxId?: string | null; sentAt?: number; intent?: IntentStatus; user?: Partial<Pick<UserRow, "mute_until" | "optin" | "optin_at" | "capped_until" | "next_check" | "sent_at">>; unopenedInc?: boolean; backoffAfter?: number; rows?: OutRow[] },
+		o: { status: SendStatus; http?: number | null; code?: string | null; error?: string | null; robloxId?: string | null; sentAt?: number; intent?: IntentStatus; user?: Partial<Pick<UserRow, "mute_until" | "optin" | "optin_at" | "optin_via" | "capped_until" | "next_check" | "sent_at">>; unopenedInc?: boolean; backoffAfter?: number; rows?: OutRow[] },
 	): Promise<void> {
 		const now = this.clock();
 		await this.db.transaction((tx) => {
@@ -456,7 +498,7 @@ export class NotifyStore {
 			tx.run("UPDATE notify_users SET busy = NULL WHERE user_id = ? AND busy = ?", [uid, nid]);
 			const u = o.user ?? {};
 			for (const [field, value] of Object.entries(u)) {
-				if (!["mute_until", "optin", "optin_at", "capped_until", "next_check", "sent_at"].includes(field)) continue;
+				if (!["mute_until", "optin", "optin_at", "optin_via", "capped_until", "next_check", "sent_at"].includes(field)) continue;
 				tx.run(`UPDATE notify_users SET ${field} = ? WHERE user_id = ?`, [value as number | string | null, uid]);
 			}
 			if (o.unopenedInc) {
@@ -481,6 +523,195 @@ export class NotifyStore {
 			if (!["next_check", "unopened", "backoff_at"].includes(field)) continue;
 			await this.db.run(`UPDATE notify_users SET ${field} = ? WHERE user_id = ?`, [value as number | null, userId]);
 		}
+	}
+
+	// Scheduled sends, the opt-in check, releases (2026-12-24) ----------------------------------------------------------
+
+	/** The user's sends Roblox still holds for later (handed off, their time not yet come). */
+	async scheduledPending(userId: number, now: number): Promise<number> {
+		return num((await this.db.first<{ n: number }>("SELECT COUNT(*) AS n FROM notify_sends WHERE user_id = ? AND status = 'scheduled' AND planned_at > ?", [userId, now]))?.n);
+	}
+
+	/** Everyone's sends Roblox still holds (status page). */
+	async scheduledCount(now: number): Promise<number> {
+		return num((await this.db.first<{ n: number }>("SELECT COUNT(*) AS n FROM notify_sends WHERE status = 'scheduled' AND planned_at > ?", [now]))?.n);
+	}
+
+	async scheduledOf(userId: number, now: number): Promise<SendRow[]> {
+		return this.db.all<SendRow>("SELECT * FROM notify_sends WHERE user_id = ? AND status = 'scheduled' AND planned_at > ? ORDER BY planned_at LIMIT 50", [userId, now]);
+	}
+
+	/** A handoff that can't go ahead (Roblox's 3-pending cap, scheduling off): it waits for its time and goes the old way. */
+	async unschedule(nid: string, rows: OutRow[] = []): Promise<void> {
+		const now = this.clock();
+		await this.db.transaction((tx) => {
+			outbox(tx, rows, now);
+			const s = tx.first<{ planned_at: number }>("SELECT planned_at FROM notify_sends WHERE nid = ?", [nid]);
+			if (!s) return;
+			tx.run("UPDATE notify_sends SET status = 'planned', handoff = 0, updated = ? WHERE nid = ?", [now, nid]);
+			tx.run("INSERT INTO zset (name, member, score, lease_until) VALUES (?, ?, ?, 0) ON CONFLICT(name, member) DO UPDATE SET score = excluded.score, lease_until = 0", [DUE_SET, nid, num(s.planned_at)]);
+		});
+	}
+
+	/** Scheduled sends whose time passed: Roblox delivered them (or dropped them at delivery, which it doesn't tell): `sent`. */
+	async reconcileScheduled(now: number): Promise<number> {
+		return (await this.db.run("UPDATE notify_sends SET status = 'sent', updated = ? WHERE rowid IN (SELECT rowid FROM notify_sends WHERE status = 'scheduled' AND planned_at <= ? LIMIT 5000)", [now, now])).changes;
+	}
+
+	/** A scheduled send Roblox cancelled (or no longer had): `cancelled` with the code, plus the release's count. */
+	async cancelledScheduled(nid: string, o: { code: string; error?: string | null; rows: OutRow[]; counted: boolean }): Promise<void> {
+		const now = this.clock();
+		await this.db.transaction((tx) => {
+			outbox(tx, o.rows, now);
+			const s = tx.first<{ kind: string; key: string }>("SELECT kind, key FROM notify_sends WHERE nid = ?", [nid]);
+			tx.run("UPDATE notify_sends SET status = 'cancelled', code = ?, error = COALESCE(?, error), updated = ? WHERE nid = ? AND status = 'scheduled'", [o.code, o.error ?? null, now, nid]);
+			if (s) tx.run(`UPDATE notify_releases SET cancelled_sends = cancelled_sends + ?, cancel_queued = MAX(cancel_queued - 1, 0) WHERE kind = ? AND 'rel:' || seq = ?`, [o.counted ? 1 : 0, s.kind, s.key]);
+		});
+	}
+
+	/** A scheduled send Roblox would not cancel (after the retries): left `scheduled`, the code says why, counted. */
+	async cancelFailed(nid: string, error: string): Promise<void> {
+		const now = this.clock();
+		await this.db.transaction((tx) => {
+			const s = tx.first<{ kind: string; key: string }>("SELECT kind, key FROM notify_sends WHERE nid = ?", [nid]);
+			tx.run("UPDATE notify_sends SET code = 'cancel_failed', error = ?, updated = ? WHERE nid = ?", [error.slice(0, 1000), now, nid]);
+			if (s) tx.run(`UPDATE notify_releases SET cancel_failed = cancel_failed + 1, cancel_queued = MAX(cancel_queued - 1, 0) WHERE kind = ? AND 'rel:' || seq = ?`, [s.kind, s.key]);
+		});
+	}
+
+	/**
+	 * A queued cancel dropped without asking Roblox: `late` = its time passed (delivered: counted as not cancelled),
+	 * else the send is no longer held (gone). Either way it no longer waits.
+	 */
+	async cancelSkipped(nid: string, late: boolean): Promise<void> {
+		await this.db.transaction((tx) => {
+			const s = tx.first<{ kind: string; key: string }>("SELECT kind, key FROM notify_sends WHERE nid = ?", [nid]);
+			if (s) tx.run(`UPDATE notify_releases SET cancel_failed = cancel_failed + ?, cancel_queued = MAX(cancel_queued - 1, 0) WHERE kind = ? AND 'rel:' || seq = ?`, [late ? 1 : 0, s.kind, s.key]);
+		});
+	}
+
+	/** A send that came back scheduled after its release was rolled back: queued for a cancel, counted as waiting. */
+	async queueCancel(nid: string, kind: string, key: string): Promise<void> {
+		const now = this.clock();
+		await this.db.transaction((tx) => {
+			const added = tx.run("INSERT INTO zset (name, member, score, lease_until) VALUES (?, ?, ?, 0) ON CONFLICT(name, member) DO NOTHING", [CANCEL_SET, nid, now]).changes;
+			if (added) tx.run(`UPDATE notify_releases SET cancel_queued = cancel_queued + 1 WHERE kind = ? AND 'rel:' || seq = ?`, [kind, key]);
+		});
+	}
+
+	/** Records Roblox's opt-in answer for a player (the opt-in check), with the rows. */
+	async setOptin(userId: number, o: { state: "subscribed" | "not_subscribed"; at: number; muteUntil?: number; rows?: OutRow[] }): Promise<void> {
+		await this.db.transaction((tx) => {
+			ensureUser(tx, userId, o.at);
+			outbox(tx, o.rows ?? [], o.at);
+			tx.run("UPDATE notify_users SET optin = ?, optin_at = ?, optin_via = 'check' WHERE user_id = ?", [o.state, o.at, userId]);
+			if (o.muteUntil !== undefined) tx.run("UPDATE notify_users SET mute_until = ?, next_check = MAX(next_check, ?) WHERE user_id = ?", [o.muteUntil, o.muteUntil, userId]);
+			// Opted in again (the check said so): a mute from an old refusal no longer holds.
+			else if (o.state === "subscribed") tx.run("UPDATE notify_users SET mute_until = NULL WHERE user_id = ? AND mute_until IS NOT NULL", [userId]);
+		});
+	}
+
+	/**
+	 * Players worth an opt-in check (filling the opt-in list): seen within `seenSince`, not checked since `staleBefore`,
+	 * nothing outstanding. The most recently seen first.
+	 */
+	async optinCheckDue(o: { seenSince: number; staleBefore: number; limit: number }): Promise<number[]> {
+		const rows = await this.db.all<{ user_id: number }>(
+			"SELECT user_id FROM notify_users WHERE last_seen >= ? AND busy IS NULL AND (optin_via IS NULL OR optin_via <> 'check' OR optin_at IS NULL OR optin_at < ?) ORDER BY last_seen DESC LIMIT ?",
+			[o.seenSince, o.staleBefore, o.limit],
+		);
+		return rows.map((r) => num(r.user_id));
+	}
+
+	/** Players seen since `seenSince` with fewer than HOURS_FEW session-start hours (the analytics fill them). */
+	async withoutHours(limit: number, seenSince: number): Promise<number[]> {
+		const rows = await this.db.all<{ user_id: number }>("SELECT user_id FROM notify_users WHERE json_array_length(hours) < ? AND last_seen >= ? ORDER BY last_seen DESC LIMIT ?", [HOURS_FEW, seenSince, limit]);
+		return rows.map((r) => num(r.user_id));
+	}
+
+	/** Session-start hours from the analytics, for players with fewer than HOURS_FEW of their own (when it knows more). */
+	async fillHours(hours: Map<number, number[]>): Promise<number> {
+		let n = 0;
+		await this.db.transaction((tx) => {
+			for (const [uid, list] of hours) {
+				const clean = list.filter((h) => Number.isInteger(h) && h >= 0 && h < 24).slice(-HOURS_KEPT);
+				if (clean.length) n += tx.run("UPDATE notify_users SET hours = ? WHERE user_id = ? AND json_array_length(hours) < ? AND json_array_length(hours) < ?", [JSON.stringify(clean), uid, HOURS_FEW, clean.length]).changes;
+			}
+		});
+		return n;
+	}
+
+	async release(seq: number, kind: string): Promise<ReleaseRow | undefined> {
+		return this.db.first<ReleaseRow>("SELECT * FROM notify_releases WHERE seq = ? AND kind = ?", [seq, kind]);
+	}
+
+	async releases(limit: number): Promise<ReleaseRow[]> {
+		return this.db.all<ReleaseRow>("SELECT * FROM notify_releases ORDER BY at DESC, seq DESC LIMIT ?", [limit]);
+	}
+
+	/**
+	 * A release: one `want` intent of `kind` (key rel:<seq>) for every player seen since `seenSince` who isn't known to
+	 * be opted out, at most `max`. Idempotent: a second call for the same (seq, kind) does nothing and returns null.
+	 */
+	async fanOut(r: { seq: number; kind: string; branch: string; artifact: string | null; deployKind: string; at: number; until: number; seenSince: number; max: number }): Promise<number | null> {
+		const now = this.clock();
+		const key = `rel:${r.seq}`;
+		const n = await this.db.transaction((tx) => {
+			if (tx.first("SELECT 1 AS x FROM notify_releases WHERE seq = ? AND kind = ?", [r.seq, r.kind])) return null;
+			const added = tx.run(
+				"INSERT INTO notify_intents (user_id, kind, key, at, until, params, data, template, rev, status, updated, nid) " +
+					"SELECT user_id, ?, ?, ?, ?, NULL, NULL, NULL, ?, 'pending', ?, NULL FROM notify_users WHERE last_seen >= ? AND (optin IS NULL OR optin = 'subscribed') ORDER BY last_seen DESC LIMIT ? " +
+					"ON CONFLICT(user_id, kind, key) DO NOTHING",
+				[r.kind, key, r.at, r.until, now, now, r.seenSince, r.max],
+			).changes;
+			tx.run("UPDATE notify_users SET next_check = MIN(next_check, ?) WHERE user_id IN (SELECT user_id FROM notify_intents WHERE kind = ? AND key = ? AND status = 'pending')", [r.at, r.kind, key]);
+			tx.run("INSERT INTO notify_releases (seq, kind, branch, artifact, deploy_kind, at, intents) VALUES (?, ?, ?, ?, ?, ?, ?)", [r.seq, r.kind, r.branch, r.artifact, r.deployKind, now, added]);
+			return added;
+		});
+		this.pendingCache = undefined;
+		return n;
+	}
+
+	/**
+	 * A rollback away from `from` (the build rolled back from; null = anything but `to`) on `branch`: every release of it
+	 * not yet cancelled has its pending intents dropped, its waiting sends cancelled, and its sends Roblox holds for
+	 * later queued for a cancel on Roblox (CANCEL_SET). Returns the releases it touched.
+	 */
+	async rollback(o: { branch: string; from: string | null; to: string | null; why: string; since: number }): Promise<{ seq: number; kind: string; intents: number; sends: number; queued: number }[]> {
+		const now = this.clock();
+		const out: { seq: number; kind: string; intents: number; sends: number; queued: number }[] = [];
+		await this.db.transaction((tx) => {
+			const rels = tx.all<{ seq: number; kind: string; artifact: string | null }>("SELECT seq, kind, artifact FROM notify_releases WHERE branch = ? AND cancelled_at IS NULL AND at >= ? ORDER BY at", [o.branch, o.since]);
+			for (const rel of rels) {
+				if (o.from !== null ? rel.artifact !== o.from : rel.artifact === null || rel.artifact === o.to) continue;
+				const key = `rel:${num(rel.seq)}`;
+				const intents = tx.run("UPDATE notify_intents SET status = 'dropped', nid = NULL, updated = ? WHERE kind = ? AND key = ? AND status = 'pending'", [now, rel.kind, key]).changes;
+				let sends = 0;
+				const planned = tx.all<{ nid: string; user_id: number }>("SELECT nid, user_id FROM notify_sends WHERE kind = ? AND key = ? AND status = 'planned'", [rel.kind, key]);
+				const sink: ApplyResult = { accepted: 0, stale: 0, cancelled: [] };
+				for (const p of planned) {
+					if (!cancelPlanned(tx, p.nid, now, sink, true)) continue;
+					tx.run("UPDATE notify_sends SET code = 'rollback' WHERE nid = ?", [p.nid]);
+					outbox(tx, [{ uid: num(p.user_id), name: "cancelled", props: { nid: p.nid, k: rel.kind, why: "rollback" } }], now);
+					sends++;
+				}
+				const held = tx.all<{ nid: string }>("SELECT nid FROM notify_sends WHERE kind = ? AND key = ? AND status = 'scheduled' AND planned_at > ?", [rel.kind, key, now]);
+				for (const h of held) tx.run("INSERT INTO zset (name, member, score, lease_until) VALUES (?, ?, ?, 0) ON CONFLICT(name, member) DO NOTHING", [CANCEL_SET, h.nid, now]);
+				tx.run(
+					"UPDATE notify_releases SET cancelled_at = ?, cancel_why = ?, cancelled_intents = ?, cancelled_sends = cancelled_sends + ?, cancel_queued = ? WHERE seq = ? AND kind = ?",
+					[now, o.why, intents, sends, held.length, rel.seq, rel.kind],
+				);
+				out.push({ seq: num(rel.seq), kind: rel.kind, intents, sends, queued: held.length });
+			}
+		});
+		this.pendingCache = undefined;
+		return out;
+	}
+
+	/** Whether the release a send belongs to (kind, key rel:<seq>) was rolled back. */
+	async releaseCancelled(kind: string, key: string): Promise<boolean> {
+		if (!key.startsWith("rel:")) return false;
+		return Boolean(await this.db.first("SELECT 1 AS x FROM notify_releases WHERE kind = ? AND 'rel:' || seq = ? AND cancelled_at IS NOT NULL", [kind, key]));
 	}
 
 	// Opens and plays -------------------------------------------------------------------------------------------------
@@ -510,9 +741,9 @@ export class NotifyStore {
 	}
 
 	async sendCounts(since: number): Promise<{ sent: number; failed: number; dry: number }> {
-		const rows = await this.db.all<{ status: string; n: number }>("SELECT status, COUNT(*) AS n FROM notify_sends WHERE updated >= ? AND status IN ('sent', 'failed', 'dry') GROUP BY status", [since]);
+		const rows = await this.db.all<{ status: string; n: number }>("SELECT status, COUNT(*) AS n FROM notify_sends WHERE updated >= ? AND status IN ('sent', 'failed', 'dry', 'scheduled') GROUP BY status", [since]);
 		const by = new Map(rows.map((r) => [r.status, num(r.n)]));
-		return { sent: by.get("sent") ?? 0, failed: by.get("failed") ?? 0, dry: by.get("dry") ?? 0 };
+		return { sent: (by.get("sent") ?? 0) + (by.get("scheduled") ?? 0), failed: by.get("failed") ?? 0, dry: by.get("dry") ?? 0 };
 	}
 
 	async mutes(now: number): Promise<number> {
@@ -540,6 +771,7 @@ export class NotifyStore {
 				)
 			).changes;
 			// Prefs of users pruned above (their consent state went with them).
+			await this.db.run("DELETE FROM notify_releases WHERE rowid IN (SELECT rowid FROM notify_releases WHERE at < ? LIMIT 2000)", [now - SENDS_KEEP_MS]);
 			const p = (await this.db.run("DELETE FROM notify_prefs WHERE rowid IN (SELECT p.rowid FROM notify_prefs p WHERE NOT EXISTS (SELECT 1 FROM notify_users u WHERE u.user_id = p.user_id) LIMIT 2000)")).changes;
 			// Revs beyond now + REV_AHEAD_MS (they already count as 0) are set to 0 for good.
 			await this.db.run("UPDATE notify_intents SET rev = 0 WHERE rowid IN (SELECT rowid FROM notify_intents WHERE rev > ? LIMIT 2000)", [now + REV_AHEAD_MS]);
@@ -656,7 +888,7 @@ export class NotifyStore {
 		for (let i = 0; i < uids.length; i += 500) {
 			const chunk = uids.slice(i, i + 500);
 			const rows = await this.db.all<{ user_id: number; sends: number; opened: number }>(
-				`SELECT user_id, SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sends, SUM(CASE WHEN opened_at IS NOT NULL THEN 1 ELSE 0 END) AS opened FROM notify_sends WHERE test = 0 AND user_id IN (${chunk.map(() => "?").join(", ")}) GROUP BY user_id`,
+				`SELECT user_id, SUM(CASE WHEN status IN ('sent', 'scheduled') THEN 1 ELSE 0 END) AS sends, SUM(CASE WHEN opened_at IS NOT NULL THEN 1 ELSE 0 END) AS opened FROM notify_sends WHERE test = 0 AND user_id IN (${chunk.map(() => "?").join(", ")}) GROUP BY user_id`,
 				chunk,
 			);
 			for (const r of rows) out.set(num(r.user_id), { sends: num(r.sends), opened: num(r.opened) });
@@ -692,7 +924,7 @@ export class NotifyStore {
 		this.pendingCache = undefined;
 		return this.db.transaction((tx) => {
 			const nids = tx.all<{ nid: string }>("SELECT nid FROM notify_sends WHERE user_id = ?", [userId]);
-			for (const { nid } of nids) tx.run("DELETE FROM zset WHERE name = ? AND member = ?", [DUE_SET, nid]);
+			for (const { nid } of nids) tx.run("DELETE FROM zset WHERE name IN (?, ?) AND member = ?", [DUE_SET, CANCEL_SET, nid]);
 			let n = tx.run("DELETE FROM notify_sends WHERE user_id = ?", [userId]).changes;
 			n += tx.run("DELETE FROM notify_intents WHERE user_id = ?", [userId]).changes;
 			n += tx.run("DELETE FROM notify_users WHERE user_id = ?", [userId]).changes;

@@ -7,15 +7,18 @@
  *              POST /v1/notify/opened   { nid, u }       -> { state: first | repeat | unknown }
  *              POST /v1/notify/played   { nid, u, secs } -> { ok }
  *   admin      GET|PUT /v1/notify/config, GET /v1/notify/status, PUT /v1/notify/keys, POST /v1/notify/test, POST /v1/notify/send,
- *              GET /v1/notify/user, GET /v1/notify/recent, GET /v1/notify/users (the opt-in list)
+ *              GET /v1/notify/user, GET /v1/notify/recent, GET /v1/notify/users (the opt-in list),
+ *              GET /v1/notify/scheduled?uid= (a player's sends Roblox holds for later: ours and Roblox's list)
+ *   bus        `deploy` (the CLI's release marks): a deploy / promote fans out `release` kinds; a rollback cancels them
  */
 import { dirname, join } from "node:path";
 import { openSqlite, type FleetDb } from "../fleet/db.ts";
 import { Durable } from "../store/durable.ts";
 import { CUSTOM_KIND, ConfigError, PARAM_NAME, TEMPLATE, placeholders, validateConfig, type KindConfig, type NotifyConfig } from "./config.ts";
 import { DAY_MS, HOUR_MS, Planner, dayFreeAt, type DayClock } from "./planner.ts";
-import { MUTE_MS, requestBody, Sender } from "./sender.ts";
-import { DUE_SET, NotifyStore, PENDING_MAX, PREFS_OFF_MAX, REV_AHEAD_MS, SECONDS_BELOW, isOnline, type IntentOp, type OptinCounts, type OptinCursor, type OptinState, type OutRow, type SendRow } from "./store.ts";
+import { MUTE_MS, SCHEDULE_OFF_MS, requestBody, Sender } from "./sender.ts";
+import { NotifyCloud } from "./cloud.ts";
+import { CANCEL_SET, DUE_SET, NotifyStore, PENDING_MAX, PREFS_OFF_MAX, REV_AHEAD_MS, SECONDS_BELOW, isOnline, type IntentOp, type OptinCounts, type OptinCursor, type OptinState, type OutRow, type SendRow } from "./store.ts";
 import { DATA_MAX_BYTES, KIND_PATTERN, NID_PATTERN, NotifyKeyStore, newNid, parseKeys, tokenLength, type NotifyKeys } from "./token.ts";
 
 export const INTENTS_BODY_MAX = 256 * 1024;
@@ -71,12 +74,43 @@ export interface NotifyOptions {
 	 * outbox, tried again) or "off" (no analytics part: dropped). Absent = "off".
 	 */
 	publish?(rows: Record<string, unknown>[]): Promise<"published" | "unavailable" | "off">;
+	/**
+	 * Ask Roblox's opt-in endpoint before real sends and to fill the opt-in list (needs user.user-notification:read;
+	 * without it, opt-in is learned from the sends' answers). Off unless set (app.ts turns it on).
+	 */
+	optinCheck?: boolean;
+	/**
+	 * Session-start UTC hours per player from the analytics (the last 30 days), for players the game never sent a
+	 * presence for: a release's sends then go at each player's usual hour. Absent = the default hour.
+	 */
+	hoursOf?(userIds: number[]): Promise<Map<number, number[]>>;
 	clock?: () => number;
 	random?: () => number;
 	fetch?: typeof fetch;
 	sleep?: (ms: number) => Promise<void>;
 	log?: (line: string) => void;
 }
+
+/** A release mark from the CLI (the bus' `deploy` topic, kind "start"). */
+export interface DeployEvent {
+	seq: number;
+	branch: string;
+	artifact: string | null;
+	/** deploy | rollback | promote | resign (null from older CLIs: a deploy). */
+	kind: string | null;
+	/** The build the branch ran before. */
+	from: string | null;
+}
+
+/** A release fans out to at most this many players; the analytics fill the hours of at most this many. */
+export const RELEASE_MAX = 100_000;
+export const RELEASE_HOURS_MAX = 2000;
+/** A rollback cancels the releases of the last this long. */
+export const ROLLBACK_LOOKBACK_MS = 14 * DAY_MS;
+/** The opt-in sweep: players checked per planner tick (every 30 s; Roblox allows 1000 a minute), re-checked after this. */
+export const OPTIN_SWEEP_PER_TICK = 20;
+export const OPTIN_SWEEP_STALE_MS = 7 * DAY_MS;
+export const OPTIN_SWEEP_SEEN_MS = 30 * DAY_MS;
 
 /** notify.db's path for a fleet DB path. */
 export const notifyDbPath = (fleetDb: string) => (fleetDb === ":memory:" ? ":memory:" : join(dirname(fleetDb), "notify.db"));
@@ -93,6 +127,7 @@ const HALTED_TEMPLATES_MAX = 200;
 export class NotifyService {
 	readonly planner: Planner;
 	readonly sender: Sender;
+	readonly cloud: NotifyCloud;
 	private halted = new Map<string, Halt>();
 	/** Game-supplied templates (allowTemplate) Roblox said don't exist. */
 	private haltedTemplates = new Map<string, number>();
@@ -116,6 +151,7 @@ export class NotifyService {
 		this.dbPath = notifyDbPath(o.fleetDb);
 		const kindOn = (kind: string) => this.kindOn(kind);
 		const presenceStaleMs = () => this.presenceStaleMs();
+		this.cloud = new NotifyCloud({ apiKey: () => o.apiKey, universeId: () => o.universeId, clock: this.clock, ...(o.fetch ? { fetch: o.fetch } : {}), log: this.log });
 		this.planner = new Planner({
 			store,
 			clock: this.clock,
@@ -145,6 +181,8 @@ export class NotifyService {
 			keys: () => keys.keys(),
 			apiKey: () => o.apiKey,
 			universeId: () => o.universeId,
+			cloud: this.cloud,
+			optinCheck: () => Boolean(o.optinCheck),
 			log: this.log,
 		});
 	}
@@ -266,13 +304,98 @@ export class NotifyService {
 		return published;
 	}
 
-	/** The planner's tick (every 30 s), then the rows. */
+	/** The planner's tick (every 30 s): scheduled sends whose time passed, the plan, the opt-in sweep, then the rows. */
 	async planTick(): Promise<void> {
 		try {
+			await this.store.reconcileScheduled(this.clock());
 			await this.planner.tick();
+			await this.optinSweep();
 		} finally {
 			await this.flushRows();
 		}
+	}
+
+	private sweeping = false;
+
+	/**
+	 * Fills the opt-in list from Roblox's opt-in endpoint: a few recently seen players a tick whose answer is unknown,
+	 * inferred, or older than a week. Stops at the first refusal (the scope; one warning) or rate limit.
+	 */
+	async optinSweep(): Promise<number> {
+		if (!this.o.optinCheck || this.sweeping || !this.o.apiKey || !this.o.universeId || this.cloud.optinSkipped() || !this.o.switches.enabled()) return 0;
+		this.sweeping = true;
+		let n = 0;
+		try {
+			const now = this.clock();
+			const uids = await this.store.optinCheckDue({ seenSince: now - OPTIN_SWEEP_SEEN_MS, staleBefore: now - OPTIN_SWEEP_STALE_MS, limit: OPTIN_SWEEP_PER_TICK });
+			for (const uid of uids) {
+				const answer = await this.cloud.optin(uid);
+				if ("error" in answer) break;
+				const u = await this.store.user(uid);
+				const changed = u?.optin !== answer.state || u?.optin_via !== "check";
+				await this.store.setOptin(uid, { state: answer.state, at: this.clock(), rows: changed ? [{ uid, name: "optin_checked", props: { state: answer.state } }] : [] });
+				n++;
+			}
+		} finally {
+			this.sweeping = false;
+		}
+		return n;
+	}
+
+	/**
+	 * A release mark (the bus' `deploy` topic). A deploy / promote on a branch a `release` kind names fans that kind's
+	 * intents out (once per (seq, kind)); a rollback cancels every release of the build it rolled back from: pending
+	 * intents dropped, waiting sends cancelled, sends Roblox holds for later cancelled there (the sender's cancel queue).
+	 */
+	async onDeploy(d: DeployEvent): Promise<{ fanned: { kind: string; intents: number }[]; cancelled: { seq: number; kind: string; intents: number; sends: number; queued: number }[] }> {
+		const out = { fanned: [] as { kind: string; intents: number }[], cancelled: [] as { seq: number; kind: string; intents: number; sends: number; queued: number }[] };
+		const now = this.clock();
+		const kind = d.kind ?? "deploy";
+		if (kind === "rollback") {
+			out.cancelled = await this.store.rollback({ branch: d.branch, from: d.from, to: d.artifact, why: "rollback", since: now - ROLLBACK_LOOKBACK_MS });
+			for (const c of out.cancelled) this.log(`notify: rollback on ${d.branch}: release ${c.seq} (${c.kind}) cancelled: ${c.intents} intents dropped, ${c.sends} waiting sends cancelled, ${c.queued} scheduled sends to cancel on Roblox`);
+			if (out.cancelled.some((c) => c.queued)) void this.sender.cancels().catch(() => 0);
+			return out;
+		}
+		if (kind !== "deploy" && kind !== "promote") return out;
+		const cfg = await this.store.config();
+		if (!cfg || !this.o.switches.enabled()) return out;
+		for (const [name, k] of Object.entries(cfg.config.kinds)) {
+			const r = k.release;
+			if (!r || r.branch !== d.branch || !r.on.includes(kind as "deploy" | "promote") || !this.kindOn(name)) continue;
+			const at = now + r.delayMinutes * 60_000;
+			const room = Math.max(0, PENDING_MAX - (await this.store.pendingCount()));
+			const n = await this.store.fanOut({ seq: d.seq, kind: name, branch: d.branch, artifact: d.artifact, deployKind: kind, at, until: at + r.windowHours * HOUR_MS, seenSince: now - r.seenWithinDays * DAY_MS, max: Math.min(RELEASE_MAX, room) });
+			if (n === null) continue;
+			out.fanned.push({ kind: name, intents: n });
+			this.log(`notify: ${kind} ${d.seq} on ${d.branch}: release kind ${name} queued for ${n} players`);
+			if (this.o.hoursOf) await this.fillHours(now - r.seenWithinDays * DAY_MS);
+		}
+		return out;
+	}
+
+	/** Players without session-start hours get theirs from the analytics (at most RELEASE_HOURS_MAX). */
+	private async fillHours(seenSince: number): Promise<number> {
+		try {
+			const uids = await this.store.withoutHours(RELEASE_HOURS_MAX, seenSince);
+			if (!uids.length || !this.o.hoursOf) return 0;
+			return await this.store.fillHours(await this.o.hoursOf(uids));
+		} catch (error) {
+			this.log(`notify: hours from the analytics failed (${((error as Error).message ?? String(error)).slice(0, 120)}); the default hour stands`);
+			return 0;
+		}
+	}
+
+	/** GET /v1/notify/scheduled?uid=: a player's sends Roblox holds for later (ours), and Roblox's own list when it answers. */
+	async scheduledView(userId: number): Promise<Record<string, unknown>> {
+		const now = this.clock();
+		const ours = await this.store.scheduledOf(userId, now);
+		const remote = this.o.apiKey && this.o.universeId ? await this.cloud.list(userId) : { error: "no Open Cloud key or universe", http: 0 };
+		return {
+			userId,
+			ours: ours.map((x) => ({ ...sendView(x), robloxId: x.roblox_id })),
+			roblox: "items" in remote ? { items: remote.items } : { error: remote.error, http: remote.http },
+		};
 	}
 
 	/** The sender's tick (every second), then the rows. */
@@ -423,7 +546,38 @@ export class NotifyService {
 			mutes: await this.store.mutes(now),
 			outbox: await this.store.outboxCount(),
 			rowsDropped: this.store.outboxDropped,
+			// Roblox's opt-in endpoint: on (asked before sends, fills the opt-in list), its scope (ok | missing | unknown).
+			// Missing: opt-in is learned from the sends' answers (the 7-day mute), the old way.
+			optinCheck: { on: Boolean(this.o.optinCheck), scope: this.cloud.scope, at: this.cloud.scopeAt, error: this.cloud.scopeError },
+			scheduled: await this.scheduledStatus(now),
+			releases: (await this.store.releases(10)).map((r) => ({
+				seq: Number(r.seq),
+				kind: r.kind,
+				branch: r.branch,
+				artifact: r.artifact,
+				deployKind: r.deploy_kind,
+				at: Number(r.at),
+				intents: Number(r.intents),
+				cancelledAt: r.cancelled_at === null ? null : Number(r.cancelled_at),
+				cancelWhy: r.cancel_why,
+				cancelledIntents: Number(r.cancelled_intents),
+				cancelledSends: Number(r.cancelled_sends),
+				cancelQueued: Number(r.cancel_queued),
+				cancelFailed: Number(r.cancel_failed),
+			})),
 		});
+	}
+
+	private async scheduledStatus(now: number): Promise<Record<string, unknown>> {
+		const off = await this.sender.scheduleOff();
+		return {
+			// Sends Roblox holds for later (status scheduled, their time ahead).
+			pending: await this.store.scheduledCount(now),
+			// Rolled-back sends waiting for their cancel on Roblox.
+			cancelQueue: await this.durable.zcount(CANCEL_SET, 0, Number.MAX_SAFE_INTEGER),
+			// Roblox refused scheduling lately: sends wait for their time instead, until `until`.
+			off: off && now - off.at < SCHEDULE_OFF_MS ? { why: off.why, at: off.at, until: off.at + SCHEDULE_OFF_MS } : null,
+		};
 	}
 
 	/** POST /v1/notify/test: one send of a configured kind now, bypassing every cap (marked test). */
@@ -488,6 +642,7 @@ export class NotifyService {
 				? {
 						optin: u.optin,
 						optinAt: n(u.optin_at),
+						optinVia: u.optin_via ?? null,
 						muteUntil: n(u.mute_until),
 						muted: Boolean(u.mute_until && Number(u.mute_until) > now),
 						online: isOnline(u, now, this.presenceStaleMs()),
@@ -519,8 +674,8 @@ export class NotifyService {
 	private countsCache: { at: number; counts: OptinCounts } | undefined;
 
 	/**
-	 * GET /v1/notify/users (owners): the players the backend learned an opt-in answer for (Roblox has no list: a send's
-	 * answer says subscribed or not), one keyset page of a state, newest first, plus the counts of every state (cached
+	 * GET /v1/notify/users (owners): the players the backend learned an opt-in answer for (Roblox's opt-in endpoint,
+	 * swept a few a tick and asked before each send; without its scope, a send's answer), one keyset page of a state, newest first, plus the counts of every state (cached
 	 * 15 s). app.ts adds the names and the CSV.
 	 */
 	async usersView(state: OptinState, o: { limit: number; after?: OptinCursor; uids?: number[] }): Promise<{ counts: OptinCounts; users: OptinUser[]; next: string | null }> {
@@ -537,6 +692,7 @@ export class NotifyService {
 				userId,
 				optin: u.optin === "subscribed" || u.optin === "not_subscribed" ? u.optin : null,
 				optinAt: n(u.optin_at),
+				optinVia: u.optin_via === "check" || u.optin_via === "inferred" ? u.optin_via : null,
 				lastSeen: n(u.last_seen),
 				online: isOnline(u, now, this.presenceStaleMs()),
 				muteUntil: u.mute_until && Number(u.mute_until) > now ? Number(u.mute_until) : null,
@@ -558,6 +714,8 @@ export interface OptinUser {
 	userId: number;
 	optin: "subscribed" | "not_subscribed" | null;
 	optinAt: number | null;
+	/** check = Roblox's opt-in endpoint said so; inferred = a send's answer; null = never learned (or before 2026-12-24). */
+	optinVia: "check" | "inferred" | null;
 	lastSeen: number | null;
 	online: boolean;
 	/** Set while muted (a refused send mutes the player for 7 days). */
@@ -622,6 +780,8 @@ function sendView(x: SendRow) {
 		openedAt: n(x.opened_at),
 		playedSecs: n(x.played_secs),
 		category: x.category,
+		// Handed to Roblox ahead (payload.scheduleTime = plannedAt).
+		scheduled: Boolean(Number(x.handoff ?? 0)),
 	};
 }
 

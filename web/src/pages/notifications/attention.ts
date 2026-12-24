@@ -61,7 +61,11 @@ export function attentionItems(input: { status?: NotifyStatus; queue?: NotifyQue
 				id: `fail-${key}`,
 				level: "warn",
 				title: `${g.n} ${g.n === 1 ? "send" : "sends"} failed (${what}) in the last 24 h`,
-				detail: notOptedIn(g.code) ? "Players who aren't opted in: they are muted 7 days automatically." : "See the failures table for the kinds and Roblox's answer.",
+				detail: notOptedIn(g.code)
+					? status?.optinCheck?.on && status.optinCheck.scope === "ok"
+						? "Players who aren't opted in: they are muted a day, then Roblox is asked again."
+						: "Players who aren't opted in: they are muted 7 days automatically."
+					: "See the failures table for the kinds and Roblox's answer.",
 				tab: "queue",
 			});
 		}

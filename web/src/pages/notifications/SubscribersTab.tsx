@@ -98,6 +98,13 @@ export function SubscribersTab() {
 		{ id: "userId", header: "UserId", accessor: (r) => r.userId, cell: (r) => <span className="font-mono text-xs">{r.userId}</span> },
 		{ id: "state", header: "State", type: "enum", accessor: (r) => (r.muteUntil ? "muted" : (r.optin ?? "unknown")), cell: stateBadge },
 		{
+			id: "via",
+			header: "Learned from",
+			type: "enum",
+			accessor: (r) => r.optinVia ?? "",
+			cell: (r) => <span className="text-xs text-muted-foreground">{r.optinVia === "check" ? "Roblox's opt-in check" : r.optinVia === "inferred" ? "a send's answer" : "–"}</span>,
+		},
+		{
 			id: "since",
 			header: state === "muted" ? "Muted until" : "Since",
 			type: "number",
