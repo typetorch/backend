@@ -8,7 +8,7 @@
  * approves at a terminal (`typetorch approve`). The CLI reports back here which git branch and proposal it made.
  *
  *   GET  /v1/hotfix/drafts?status=&limit=     drafts, newest first (no evidence)               explorer:read
- *   GET  /v1/hotfix/drafts/<id>               one draft with its evidence                       explorer:read
+ *   GET  /v1/hotfix/drafts/<id>               one draft with its evidence                       sensitive:read
  *   POST /v1/hotfix/drafts      { alertId }   a draft for an alert a developer picked           settings:write
  *   POST /v1/hotfix/drafts/<id> { status, gitBranch?, branch?, proposalId?, note?, by? }       settings:write
  *
