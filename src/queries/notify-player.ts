@@ -57,7 +57,7 @@ export interface NotifyPlayerResult {
 /** How many notification-opened join rows the view reads. */
 const OPENS_MAX = 200;
 
-const NAMES = ["optin_check", "optin_shown", "optin_closed", "optin_inferred", "open", "open_bad", "played"];
+const NAMES = ["optin_check", "optin_shown", "optin_closed", "optin_inferred", "optin_checked", "open", "open_bad", "played"];
 const PID = /^[A-Za-z0-9_-]{1,64}$/;
 
 export const notifyPlayer = defineQuery<NotifyPlayerOptions, NotifyPlayerResult>({

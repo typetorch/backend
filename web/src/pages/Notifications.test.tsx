@@ -15,7 +15,7 @@ import type { AuthInfo, NotifyFunnelCounts, NotifyFunnelResult, NotifyOptinResul
 import Notifications, { placeholdersOf, rowsToParams } from "./Notifications";
 import { attentionItems } from "./notifications/attention";
 import { funnelSteps } from "./notifications/FunnelTab";
-import { healthSentence } from "./notifications/HealthTab";
+import { healthSentence, ScheduledCard } from "./notifications/HealthTab";
 import { sendLabel, sendMatches } from "./notifications/InboxTab";
 import { playerLookup } from "./notifications/PlayerPanel";
 
@@ -564,5 +564,38 @@ describe("test params", () => {
 		expect(rowsToParams([row("", "")])).toBeUndefined();
 		expect(() => rowsToParams([row("", "x")])).toThrow(/no name/);
 		expect(() => rowsToParams([row("a", "1"), row("a", "2")])).toThrow(/twice/);
+	});
+});
+
+describe("Health: the opt-in check, scheduled sends and releases", () => {
+	const at = 1_798_000_000_000;
+	it("shows the missing scope, Roblox-held sends and what a rollback cancelled", () => {
+		render(
+			<ScheduledCard
+				status={{
+					...status,
+					optinCheck: { on: true, scope: "missing", at, error: "HTTP 403: Insufficient scope" },
+					scheduled: { pending: 4, cancelQueue: 1, off: null },
+					releases: [
+						{ seq: 9, kind: "update", branch: "prod", artifact: "a", deployKind: "promote", at, intents: 30, cancelledAt: at, cancelWhy: "rollback", cancelledIntents: 20, cancelledSends: 8, cancelQueued: 1, cancelFailed: 2 },
+						{ seq: 7, kind: "update", branch: "prod", artifact: "b", deployKind: "promote", at, intents: 5, cancelledAt: null, cancelWhy: null, cancelledIntents: 0, cancelledSends: 0, cancelQueued: 0, cancelFailed: 0 },
+					],
+				}}
+			/>,
+		);
+		expect(screen.getByText("scope missing")).toBeTruthy();
+		expect(document.body.textContent).toContain("4 scheduled, 1 waiting for a cancel");
+		expect(document.body.textContent).toContain("2 recent, 1 rolled back");
+		const list = screen.getByRole("list", { name: "Releases" });
+		expect(within(list).getByText(/rolled back: 8 sends cancelled, 20 waiting dropped, 2 not cancelled/)).toBeTruthy();
+		expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+	});
+
+	it("a working check: the not-opted-in hint says a day, not 7", () => {
+		const queue = { failures: [{ http: 400, code: "FAILED_PRECONDITION", failures: 2, lastAt: new Date(at - 1000).toISOString() }] } as unknown as NotifyQueueResult;
+		const on = attentionItems({ status: { ...status, optinCheck: { on: true, scope: "ok", at, error: null } }, queue, now: at });
+		const off = attentionItems({ status, queue, now: at });
+		expect(on.map((i) => i.detail).join()).toContain("muted a day");
+		expect(off.map((i) => i.detail).join()).toContain("muted 7 days");
 	});
 });

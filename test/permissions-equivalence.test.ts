@@ -74,6 +74,7 @@ const NEW_ROUTES: Record<string, string> = {
 	"POST /v1/players/{pid}/unban": "POST /v1/identity/backfill",
 	"POST /v1/fleet/audit": "POST /v1/fleet/mark",
 	"POST /v1/notify/user/reset-rev": "POST /v1/notify/send",
+	"GET /v1/notify/scheduled": "GET /v1/notify/user",
 	"GET /v1/roblox/observability": "GET /v1/roblox/servers/{jobId}/logs",
 	"GET /v1/roblox/servers/status": "GET /v1/roblox/servers/{jobId}/logs",
 	"GET /v1/roblox/servers/{jobId}/sessions": "GET /v1/roblox/servers/{jobId}/logs",

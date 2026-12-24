@@ -28,6 +28,8 @@ export const DAY_MS = 86_400_000;
 export const WEEK_MS = 7 * DAY_MS;
 export const DEFAULT_HOUR = 17;
 export const JITTER_MS = 20 * 60_000;
+/** A `schedule: true` kind's send planned at least this far ahead is handed to Roblox now, with scheduleTime = its time. */
+export const HANDOFF_LEAD_MS = 2 * 60_000;
 /** Users looked at per tick (`notify.batch`). */
 export const PLANNER_BATCH = 500;
 /** How long a user with nothing plannable (kinds off, no config) waits before the next look. */
@@ -403,6 +405,7 @@ export class Planner {
 				data: intent.data,
 					plannedAt: d.plan.at,
 					test: false,
+					...(kind.schedule && d.plan.at > now + HANDOFF_LEAD_MS ? { handoffAt: now } : {}),
 				},
 				{ superseded: d.superseded, rows: [...rows, { uid: userId, name: "planned", props: { nid, k: intent.kind, for: Math.floor(d.plan.at / 1000), why: d.plan.why } }] },
 			);

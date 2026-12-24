@@ -1326,6 +1326,28 @@ export interface NotifyStatus {
 	mutes: number;
 	/** Whether a notifications config has been pushed. */
 	config: boolean;
+	/** Roblox's opt-in endpoint: asked before sends and to fill the opt-in list. scope missing = opt-in is learned from sends' answers. */
+	optinCheck?: { on: boolean; scope: "ok" | "missing" | "unknown"; at: number | null; error: string | null };
+	/** Sends Roblox holds for later (scheduleTime), rolled-back ones waiting for their cancel, and a scheduling refusal. */
+	scheduled?: { pending: number; cancelQueue: number; off: { why: string; at: number; until: number } | null };
+	/** The last release kinds fanned out by a deploy / promote, and what a rollback cancelled. */
+	releases?: NotifyRelease[];
+}
+
+export interface NotifyRelease {
+	seq: number;
+	kind: string;
+	branch: string;
+	artifact: string | null;
+	deployKind: string;
+	at: number;
+	intents: number;
+	cancelledAt: number | null;
+	cancelWhy: string | null;
+	cancelledIntents: number;
+	cancelledSends: number;
+	cancelQueued: number;
+	cancelFailed: number;
 }
 
 export type NotifyHalt = { kind: string; why: "bad_template"; at: number } | { kind?: undefined; why: "auth"; at: number };
@@ -1442,6 +1464,8 @@ export interface NotifyOptinUser {
 	displayName: string | null;
 	optin: "subscribed" | "not_subscribed" | null;
 	optinAt: number | null;
+	/** check = Roblox's opt-in endpoint said so; inferred = a send's answer. */
+	optinVia?: "check" | "inferred" | null;
 	lastSeen: number | null;
 	online: boolean;
 	muteUntil: number | null;

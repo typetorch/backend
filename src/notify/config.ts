@@ -25,7 +25,30 @@ export interface KindConfig {
 	category?: string;
 	allowTemplate?: boolean;
 	beats?: { kinds: string[]; withinHours: number };
+	/**
+	 * Hand the send to Roblox when it is planned, with `payload.scheduleTime` = the planned time (the player's usual hour),
+	 * instead of holding it here until then. Roblox keeps at most 3 pending per player per game and re-checks opt-in and
+	 * its daily limit at delivery; a scheduled send can be cancelled (a rollback does, for release kinds).
+	 */
+	schedule?: boolean;
+	/** A "new update" kind: a deploy / promote of `branch` queues one for every recent player; a rollback cancels them. */
+	release?: ReleaseConfig;
 }
+
+export const RELEASE_ON = ["deploy", "promote"] as const;
+export type ReleaseOn = (typeof RELEASE_ON)[number];
+export interface ReleaseConfig {
+	branch: string;
+	/** Which releases of the branch queue it (default promote only). */
+	on: ReleaseOn[];
+	/** Players seen within this many days get it (default 30). */
+	seenWithinDays: number;
+	/** The intents' window opens this long after the release (default 10), so an early auto-rollback cancels before anything goes. */
+	delayMinutes: number;
+	/** And closes this long after it opened (default 48). */
+	windowHours: number;
+}
+export const BRANCH = /^[A-Za-z0-9._/-]{1,64}$/;
 
 export interface NotifyConfig {
 	dailyCap: number;
@@ -88,7 +111,7 @@ export const DEFAULTS = {
 
 function kind(name: string, raw: unknown): KindConfig {
 	if (!isRecord(raw)) throw new ConfigError(`kinds.${name} must be an object`);
-	const known = new Set(["text", "template", "priority", "repeat", "send", "perWeek", "maxWaitHours", "category", "allowTemplate", "beats"]);
+	const known = new Set(["text", "template", "priority", "repeat", "send", "perWeek", "maxWaitHours", "category", "allowTemplate", "beats", "schedule", "release"]);
 	for (const key of Object.keys(raw)) if (!known.has(key)) throw new ConfigError(`kinds.${name}: unknown field ${/^[A-Za-z]{1,32}$/.test(key) ? key : "(a field name)"}`);
 	const out: KindConfig = {
 		priority: int(raw.priority ?? 100, `kinds.${name}.priority`, 0, 1000),
@@ -128,7 +151,32 @@ function kind(name: string, raw: unknown): KindConfig {
 		for (const k of b.kinds) if (typeof k !== "string" || !KIND_PATTERN.test(k)) throw new ConfigError(`kinds.${name}.beats.kinds holds kind names`);
 		out.beats = { kinds: [...new Set(b.kinds as string[])], withinHours: hours(b.withinHours, `kinds.${name}.beats.withinHours`) };
 	}
+	if (raw.schedule !== undefined) {
+		if (typeof raw.schedule !== "boolean") throw new ConfigError(`kinds.${name}.schedule is true or false`);
+		if (raw.schedule) out.schedule = true;
+	}
+	if (raw.release !== undefined) out.release = release(name, raw.release, out);
 	return out;
+}
+
+function release(name: string, r: unknown, k: KindConfig): ReleaseConfig {
+	const at = `kinds.${name}.release`;
+	if (!isRecord(r)) throw new ConfigError(`${at} is { branch, on?, seenWithinDays?, delayMinutes?, windowHours? }`);
+	for (const key of Object.keys(r)) if (!["branch", "on", "seenWithinDays", "delayMinutes", "windowHours"].includes(key)) throw new ConfigError(`${at}: unknown field ${/^[A-Za-z]{1,32}$/.test(key) ? key : "(a field name)"}`);
+	if (typeof r.branch !== "string" || !BRANCH.test(r.branch)) throw new ConfigError(`${at}.branch is a branch name (e.g. prod)`);
+	const on = r.on ?? ["promote"];
+	if (!Array.isArray(on) || !on.length || on.some((x) => !RELEASE_ON.includes(x as ReleaseOn))) throw new ConfigError(`${at}.on is a list of ${RELEASE_ON.join(", ")}`);
+	// One send per release (its key), and nothing the game would have to fill in.
+	if (k.repeat !== "per_key") throw new ConfigError(`kinds.${name}: a release kind has repeat "per_key" (one per release)`);
+	if (k.text && placeholders(k.text).length) throw new ConfigError(`kinds.${name}: a release kind's text has no {placeholders} (the backend has no params to fill them)`);
+	if (k.allowTemplate) throw new ConfigError(`kinds.${name}: a release kind can't allowTemplate`);
+	return {
+		branch: r.branch,
+		on: [...new Set(on as ReleaseOn[])],
+		seenWithinDays: int(r.seenWithinDays ?? 30, `${at}.seenWithinDays`, 1, 365),
+		delayMinutes: int(r.delayMinutes ?? 10, `${at}.delayMinutes`, 0, 1440),
+		windowHours: int(r.windowHours ?? 48, `${at}.windowHours`, 2, 168),
+	};
 }
 
 /** Validates the `notifications` object; returns it normalised (defaults filled in). Throws ConfigError. */
