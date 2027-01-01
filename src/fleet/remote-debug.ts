@@ -200,7 +200,7 @@ export const OPS: Record<string, { check(args: Args): Args; summary(args: Args):
 			if (bytes === undefined || bytes < 1) throw new RemoteDebugInputError("bytecode: base64");
 			if (bytes > EXEC_BYTECODE_MAX) throw new RemoteDebugInputError(`bytecode over ${EXEC_BYTECODE_MAX / 1024} KB`);
 			if (base64Bytes(args.sig) !== 64) throw new RemoteDebugInputError("sig: an Ed25519 signature, base64");
-			if (args.label !== undefined && (typeof args.label !== "string" || args.label.length > EXEC_LABEL_MAX || /[\u0000-\u001f\u007f-\u009f]/.test(args.label)))
+			if (args.label !== undefined && (typeof args.label !== "string" || [...args.label].length > EXEC_LABEL_MAX || /[\u0000-\u001f\u007f-\u009f]/.test(args.label)))
 				throw new RemoteDebugInputError(`label: at most ${EXEC_LABEL_MAX} characters, no control characters`);
 			return {
 				v: EXEC_ARGS_VERSION,

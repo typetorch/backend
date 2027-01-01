@@ -472,11 +472,12 @@ describe("POST /v1/fleet/servers/<job>/exec", () => {
 			await drain();
 			return auditRows().find((row) => row.id === r.id && row.kind === "queued")?.who as string;
 		};
-		const fill = (who: string, rows: number, bytecode = "QQ==") => {
+		// The quota sums the audit's decoded `bytes` column (not the stored base64 text).
+		const fill = (who: string, rows: number, bytes = 1) => {
 			const db = new Database(join(h.dir, "fleet.sqlite"));
 			try {
-				const insert = db.prepare("INSERT INTO exec_audit (kind, id, at, who, job, bytecode) VALUES ('queued', ?, ?, ?, ?, ?)");
-				for (let i = 0; i < rows; i++) insert.run(`fill-${who}-${i}-${bytecode.length}`, h.now(), who, JOB, bytecode);
+				const insert = db.prepare("INSERT INTO exec_audit (kind, id, at, who, job, bytes, bytecode) VALUES ('queued', ?, ?, ?, ?, ?, 'QQ==')");
+				for (let i = 0; i < rows; i++) insert.run(`fill-${who}-${i}-${bytes}`, h.now(), who, JOB, bytes);
 			} finally {
 				db.close();
 			}
@@ -502,7 +503,7 @@ describe("POST /v1/fleet/servers/<job>/exec", () => {
 		// Bytes: 20 MB of stored bytecode already today refuses the next, whatever the count.
 		const heavy = await mint("quota-bytes");
 		const heavyWho = await whoOf(heavy);
-		fill(heavyWho, 1, "x".repeat(20 * 1024 * 1024 - 8));
+		fill(heavyWho, 1, 20 * 1024 * 1024 - 2);
 		const big = await exec(heavy, { args: execArgs() });
 		expect(big.status).toBe(429);
 		expect((await asJson(big)).error).toContain("(you have 2,");
@@ -624,6 +625,10 @@ describe("the env admin key (TYPETORCH_ADMIN_TOKEN) and fleet:exec", () => {
 
 	test("it holds fleet:exec only while it has the admin role", async () => {
 		expect((await send(owner(), `/v1/admin/keys/${envId}`, "PATCH", { roles: ["viewer"] })).status).toBe(200);
+		expect(await perms(ADMIN)).not.toContain("fleet:exec");
+		// Demoted, it no longer holds fleet:exec, but giving it the admin role back would: an admin API key can't.
+		const regrant = await send(bearer(adminKey), `/v1/admin/keys/${envId}`, "PATCH", { roles: ["admin"] });
+		expect(regrant.status).toBe(403);
 		expect(await perms(ADMIN)).not.toContain("fleet:exec");
 		expect((await send(owner(), `/v1/admin/keys/${envId}`, "PATCH", { roles: ["admin"] })).status).toBe(200);
 		expect(await perms(ADMIN)).toContain("fleet:exec");

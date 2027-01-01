@@ -168,7 +168,7 @@ export class ExecAuditStore {
 	 * Every queued row counts, the ones the queue then refused too (they take the same room).
 	 */
 	async usage(who: string, since: number): Promise<{ execs: number; bytes: number }> {
-		const row = await this.db.first<{ n: number; b: number | null }>("SELECT COUNT(*) AS n, SUM(length(bytecode)) AS b FROM exec_audit WHERE kind = 'queued' AND who = ? AND at >= ?", [who, since]);
+		const row = await this.db.first<{ n: number; b: number | null }>("SELECT COUNT(*) AS n, SUM(bytes) AS b FROM exec_audit WHERE kind = 'queued' AND who = ? AND at >= ?", [who, since]);
 		return { execs: Number(row?.n ?? 0), bytes: Number(row?.b ?? 0) };
 	}
 

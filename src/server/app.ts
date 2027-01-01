@@ -4150,7 +4150,8 @@ ${goesTo}
 				if (body instanceof Response) return body;
 				const { before, after } = await keys.update(id, body, (names) => {
 					const next = permsOf(names);
-					grantable(admin, next);
+					// The new roles too: giving the env admin key its admin role back restores fleet:exec through its origin.
+					grantableKey(admin, { origin: current?.origin, roles: names, permissions: [...next] });
 					// A caller on a regenerated key's old value, which stops soon, isn't a way in.
 					if (current?.permissions.includes("access:manage") && !next.has("access:manage") && !adminKeepsAWayIn({ key: id })) throw new RoleError(NO_WAY_IN, 409);
 				});

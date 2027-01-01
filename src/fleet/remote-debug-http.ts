@@ -285,7 +285,7 @@ async function exec(req: Request, job: string, caller: Caller, who: string, o: R
 	} catch (error) {
 		return json(503, { error: `exec_audit_unavailable: ${(error as Error).message.slice(0, 160)}` });
 	}
-	if (used.execs + 1 > EXEC_DAY_MAX || used.bytes + String(args.bytecode).length > EXEC_DAY_BYTES)
+	if (used.execs + 1 > EXEC_DAY_MAX || used.bytes + Math.ceil((String(args.bytecode).length * 3) / 4) > EXEC_DAY_BYTES)
 		return json(
 			429,
 			{ error: `exec_quota: at most ${EXEC_DAY_MAX} execs or ${EXEC_DAY_BYTES / 1024 / 1024} MB of bytecode per caller per UTC day (you have ${used.execs}, ${Math.ceil(used.bytes / 1024)} KB); it resets at 00:00 UTC` },

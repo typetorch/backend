@@ -84,11 +84,14 @@ async function renameCustomExec(db: FleetDb, clock: () => number, log: (line: st
 	if (!(await db.first("SELECT 1 AS found FROM roles WHERE name = 'exec'"))) return;
 	const now = clock();
 	const day = new Date(now).toISOString().slice(0, 10).replaceAll("-", "");
-	let name = `exec-custom-${day}`;
-	for (let n = 2; await db.first("SELECT 1 AS found FROM roles WHERE name = ?", [name]); n++) name = `exec-custom-${day}-${n}`;
-	const keysTable = await tableExists(db, "api_keys");
+	// Only scan api_keys when it already has its roles column (older databases get it later, in KeyStore.open).
+	const keysTable = (await tableExists(db, "api_keys")) && (await db.all<{ name: string }>("PRAGMA table_info(api_keys)")).some((c) => c.name === "roles");
+	// Everything inside one transaction: two backends starting at once (a rolling deploy) rename it once; the second sees
+	// no "exec" row, moves nobody and logs nothing.
 	const moved = await db.transaction((tx) => {
-		tx.run("UPDATE roles SET name = ?, updated_at = ? WHERE name = 'exec'", [name, now]);
+		let name = `exec-custom-${day}`;
+		for (let n = 2; tx.all("SELECT 1 AS found FROM roles WHERE name = ?", [name]).length; n++) name = `exec-custom-${day}-${n}`;
+		if (tx.run("UPDATE roles SET name = ?, updated_at = ? WHERE name = 'exec'", [name, now]).changes !== 1) return null;
 		const rename = (list: string) => {
 			const roles = JSON.parse(list) as unknown;
 			return Array.isArray(roles) && roles.includes("exec") ? JSON.stringify(roles.map((r) => (r === "exec" ? name : r))) : undefined;
@@ -104,8 +107,10 @@ async function renameCustomExec(db: FleetDb, clock: () => number, log: (line: st
 				const next = k.roles ? rename(k.roles) : undefined;
 				if (next) keys += tx.run("UPDATE api_keys SET roles = ? WHERE id = ?", [next, k.id]).changes;
 			}
-		return { users, keys };
+		return { name, users, keys };
 	});
+	if (!moved) return;
+	const name = moved.name;
 	log(
 		`WARNING: a custom role named "exec" existed; "exec" is now the built-in remote exec role (fleet:exec, plans/37). It was renamed "${name}" with the same permissions (${moved.users} user(s) and ${moved.keys} key(s) moved to it), so nobody gained remote exec. Rename it in Access if you like.`,
 	);
