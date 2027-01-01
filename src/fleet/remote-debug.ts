@@ -42,17 +42,48 @@ export const POLL_WAIT_MAX_S = 8;
 /** The args of one command at most (JSON). */
 export const ARGS_MAX = 16 * 1024;
 export const AUDIT_KEPT = 500;
+/** Plans/37 remote exec: the args of one `exec` command at most (JSON; bytecode at most EXEC_BYTECODE_MAX, base64). */
+export const EXEC_ARGS_MAX = 128 * 1024;
+/** Plans/37: the compiled snippet at most (decoded bytes). */
+export const EXEC_BYTECODE_MAX = 64 * 1024;
+/** Plans/37: the snippet's deadline on the server, seconds (default 10 in the CLI). */
+export const EXEC_TIMEOUT_MIN = 1;
+export const EXEC_TIMEOUT_MAX = 30;
+/** Plans/37: an `exec` command expires `queued + 30 s + timeout + EXEC_GRACE_MS` (picked up within QUEUED_TTL_MS). */
+export const EXEC_GRACE_MS = 15_000;
+/** Plans/37: execs per caller a minute (backend; the kernel allows 6 a minute per server). */
+export const EXEC_PER_MINUTE = 20;
+/** Plans/37: the label (a file name; not signed, audit only) at most. */
+export const EXEC_LABEL_MAX = 80;
+/**
+ * Plans/37: the kernel's refusal codes (contract v1, plus v2's `rules_mismatch` and `keys_pending`); any other error of a
+ * run is audited as "error" (it is the snippet's text).
+ */
+export const EXEC_REFUSALS = ["disabled", "rules", "rules_mismatch", "keys_pending", "bad_request", "wrong_job", "expired", "too_far", "replay", "hash", "signature", "busy", "rate_limited"] as const;
+/** Plans/37 v2: the args version (signed text `tt1exec2`); v1 requests are refused here and by the kernel. */
+export const EXEC_ARGS_VERSION = 2;
+/** Plans/37 v2: a signer's fingerprint as the kernel reports it (Signing.fingerprint). */
+const SIGNER_PATTERN = /^[0-9a-f]{8}$/;
 /** The audit file is rotated (one .1 kept) past this size. */
 export const AUDIT_FILE_MAX = 5 * 1024 * 1024;
 
 export class RemoteDebugInputError extends Error {}
 
-/** Who asked, as the game sees it: an explorer user signed in with Roblox, or the admin token (or a token session). */
-export type Caller = { kind: "roblox"; userId: number } | { kind: "token" };
+/**
+ * Who asked, as the game sees it: an explorer user signed in with Roblox, or the admin token (or a token session).
+ * `key` (plans/37 v2): an API key other than the admin token; the game sees it as the token (`{ kind: "token" }`), the
+ * backend keeps its commands and answers apart (callerKey `key:<id>`).
+ */
+export type Caller = { kind: "roblox"; userId: number } | { kind: "token"; key?: string };
 
 /** One key per caller: commands and answers are only readable by the same key. */
 export function callerKey(caller: Caller): string {
-	return caller.kind === "roblox" ? `roblox:${caller.userId}` : "token";
+	return caller.kind === "roblox" ? `roblox:${caller.userId}` : caller.key ? `key:${caller.key}` : "token";
+}
+
+/** The caller as the game sees it (a named key is the token there). */
+function forGame(caller: Caller): Caller {
+	return caller.kind === "roblox" ? caller : { kind: "token" };
 }
 
 type Args = Record<string, unknown>;
@@ -151,7 +182,66 @@ export const OPS: Record<string, { check(args: Args): Args; summary(args: Args):
 		},
 		summary: (a) => `id=${a.id}`,
 	},
+	// Plans/37 remote exec: a signed, compiled Luau snippet. The backend checks the shape only; the kernel checks the
+	// signature (contract v1). The audit keeps the hash, the label and the size, never the bytecode.
+	exec: {
+		check(args) {
+			// Plans/37 v2: { v: 2, id, h, exp, engine, timeout, rules, bytecode, sig, label? }. No `sigF`: exec is signed
+			// with the main key only (a v1 request with one is refused here, before it costs anything).
+			only(args, ["v", "id", "h", "exp", "engine", "timeout", "rules", "bytecode", "sig", "label"]);
+			if (args.v !== EXEC_ARGS_VERSION) throw new RemoteDebugInputError(`v must be ${EXEC_ARGS_VERSION} (signed text tt1exec2)`);
+			if (typeof args.id !== "string" || !/^[0-9a-f]{32}$/.test(args.id)) throw new RemoteDebugInputError("id: 32 lowercase hex characters");
+			if (typeof args.h !== "string" || !/^[0-9a-f]{64}$/.test(args.h)) throw new RemoteDebugInputError("h: the bytecode's SHA-256, 64 lowercase hex characters");
+			if (!isInt(args.exp, 1, 2 ** 52)) throw new RemoteDebugInputError("exp: unix seconds");
+			if (args.engine !== "vm") throw new RemoteDebugInputError('engine must be "vm"');
+			if (!isInt(args.timeout, EXEC_TIMEOUT_MIN, EXEC_TIMEOUT_MAX)) throw new RemoteDebugInputError(`timeout: whole seconds, ${EXEC_TIMEOUT_MIN}-${EXEC_TIMEOUT_MAX}`);
+			if (args.rules !== "dev" && args.rules !== "prod") throw new RemoteDebugInputError('rules: "dev" or "prod" (the server\'s rules, signed)');
+			const bytes = base64Bytes(args.bytecode);
+			if (bytes === undefined || bytes < 1) throw new RemoteDebugInputError("bytecode: base64");
+			if (bytes > EXEC_BYTECODE_MAX) throw new RemoteDebugInputError(`bytecode over ${EXEC_BYTECODE_MAX / 1024} KB`);
+			if (base64Bytes(args.sig) !== 64) throw new RemoteDebugInputError("sig: an Ed25519 signature, base64");
+			if (args.label !== undefined && (typeof args.label !== "string" || args.label.length > EXEC_LABEL_MAX || /[\u0000-\u001f\u007f-\u009f]/.test(args.label)))
+				throw new RemoteDebugInputError(`label: at most ${EXEC_LABEL_MAX} characters, no control characters`);
+			return {
+				v: EXEC_ARGS_VERSION,
+				id: args.id,
+				h: args.h,
+				exp: args.exp,
+				engine: "vm",
+				timeout: args.timeout,
+				rules: args.rules,
+				bytecode: args.bytecode,
+				sig: args.sig,
+				...(args.label !== undefined ? { label: args.label } : {}),
+			};
+		},
+		summary: (a) => execSummary(a),
+	},
 };
+
+/** Strict base64 (standard alphabet, padded): its decoded size, else undefined. */
+function base64Bytes(v: unknown): number | undefined {
+	if (typeof v !== "string" || v.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(v)) return undefined;
+	return (v.length / 4) * 3 - (v.endsWith("==") ? 2 : v.endsWith("=") ? 1 : 0);
+}
+
+/** What the remote-debug audit keeps of an exec: the hash (h8 in the line), the label, the size, the timeout and the rules. */
+export interface ExecAudit {
+	h: string;
+	label?: string;
+	bytes: number;
+	timeout: number;
+	rules: string;
+}
+
+export function execAudit(a: Args): ExecAudit {
+	return { h: String(a.h), ...(typeof a.label === "string" ? { label: a.label } : {}), bytes: base64Bytes(a.bytecode) ?? 0, timeout: Number(a.timeout), rules: String(a.rules) };
+}
+
+function execSummary(a: Args): string {
+	const e = execAudit(a);
+	return [e.label !== undefined ? JSON.stringify(e.label) : "", `h=${e.h.slice(0, 8)}`, `${e.bytes} B`, `timeout=${e.timeout}s`, `rules=${e.rules}`].filter(Boolean).join(" ");
+}
 
 /** Plans/34: a game-defined command's args at most (JSON). */
 export const GAME_ARGS_MAX = 2 * 1024;
@@ -180,7 +270,8 @@ export function checkCommand(op: unknown, args: unknown, declared: (name: string
 	if (typeof op !== "string" || !Object.hasOwn(OPS, op)) throw new RemoteDebugInputError(`unknown op ${JSON.stringify(String(op).slice(0, 40))}: v1 is read-only (${Object.keys(OPS).join(", ")}, or a game.<name> the server declared)`);
 	if (args !== undefined && args !== null && !isRecord(args)) throw new RemoteDebugInputError("args must be an object");
 	const raw = (args ?? {}) as Args;
-	if (JSON.stringify(raw).length > ARGS_MAX) throw new RemoteDebugInputError(`args over ${ARGS_MAX} bytes`);
+	const max = op === "exec" ? EXEC_ARGS_MAX : ARGS_MAX;
+	if (JSON.stringify(raw).length > max) throw new RemoteDebugInputError(`args over ${max} bytes`);
 	return { op, args: OPS[op].check(raw) };
 }
 
@@ -210,6 +301,10 @@ interface Command {
 	resultBytes: number;
 	error?: string;
 	redacted?: number;
+	/** Plans/37: an exec's audit context (the outcome line repeats it). */
+	audit?: { who: string; ip: string; branch?: string };
+	/** Plans/37 v2: the signer's fingerprint the kernel reported (8 hex): the results item's `signer`, or the result's. */
+	signer?: string;
 }
 
 /** What the explorer reads back. */
@@ -244,6 +339,17 @@ export interface AuditEntry {
 	job: string;
 	args: string;
 	id: string;
+	/** Plans/37: the server's branch, when the fleet knows it (exec lines). */
+	branch?: string;
+	/** Plans/37: an exec's hash, label, bytecode size and timeout (never the bytecode). */
+	exec?: ExecAudit;
+	/**
+	 * Plans/37: set on an exec's second line, its outcome: "ok" (the snippet ran and returned), "error" (it raised: the
+	 * message stays out), a kernel refusal code (EXEC_REFUSALS), "failed" (a bad answer) or "expired". Never the result.
+	 */
+	outcome?: string;
+	/** Plans/37: the run's time on the server (outcome lines). */
+	ms?: number;
 }
 
 export interface DebugStatus {
@@ -262,11 +368,26 @@ export interface RemoteDebugOptions {
 	newId?: () => string;
 	/** Plans/34: whether `job` declared the game command `name` (live-debug.ts hasCommand); none = no game.* op passes. */
 	gameCommand?: (job: string, name: string) => boolean;
+	/**
+	 * Plans/37 v2: an exec ended (answered, refused, failed or expired): the append-only exec audit's outcome row
+	 * (exec-audit.ts). Called once per exec; never throws into the hub (the app logs a failed write).
+	 */
+	execFinished?: (e: { id: string; job: string; at: number; outcome: string; ms: number | null; signer: string | null }) => void;
 }
 
 interface Waiter {
 	resolve: () => void;
 	timer: ReturnType<typeof setTimeout>;
+}
+
+/** Plans/37: the exec counters (/healthz). */
+export interface ExecStats {
+	queued: number;
+	ok: number;
+	error: number;
+	refused: number;
+	failed: number;
+	expired: number;
 }
 
 export class RemoteDebugHub {
@@ -276,9 +397,12 @@ export class RemoteDebugHub {
 	private readonly commands = new Map<string, Command>();
 	private readonly byJob = new Map<string, string[]>();
 	private readonly waiters = new Map<string, Waiter>();
+	/** Plans/37: callers holding for a command's answer (POST .../exec with `wait`). */
+	private readonly answerWaiters = new Map<string, Set<() => void>>();
 	private readonly audits: AuditEntry[] = [];
 	private resultBytes = 0;
 	readonly stats = { queued: 0, sent: 0, done: 0, failed: 0, expired: 0, ignored: 0, dropped: 0 };
+	readonly execStats: ExecStats = { queued: 0, ok: 0, error: 0, refused: 0, failed: 0, expired: 0 };
 
 	constructor(private readonly options: RemoteDebugOptions = {}) {
 		this.clock = options.clock ?? Date.now;
@@ -287,6 +411,16 @@ export class RemoteDebugHub {
 	// Watching ----------------------------------------------------------------------------------------------------------
 
 	/** The explorer page is open on `job`. */
+	/** The hub's clock (unix ms). */
+	now(): number {
+		return this.clock();
+	}
+
+	/** A fresh command id (POST .../exec takes one first, to write the audit row under it before queueing). */
+	newCommandId(): string {
+		return this.options.newId?.() ?? crypto.randomUUID().replaceAll("-", "");
+	}
+
 	watch(job: string, caller: Caller): DebugStatus {
 		const now = this.clock();
 		this.watches.delete(job);
@@ -329,14 +463,17 @@ export class RemoteDebugHub {
 	 * Queues a checked command. Throws RemoteDebugInputError (unknown op, bad args), or returns the reason it can't:
 	 * "not_watched" (409: watch first), "busy" (429: PENDING_MAX waiting).
 	 */
-	enqueue(job: string, op: unknown, args: unknown, caller: Caller, ip = ""): CommandView | "not_watched" | "busy" {
+	enqueue(job: string, op: unknown, args: unknown, caller: Caller, ip = "", context: { branch?: string; exec?: { id: string } } = {}): CommandView | "not_watched" | "busy" {
+		// Plans/37 v2: an exec is queued only by POST .../exec, which wrote its audit row first under this id.
+		if (op === "exec" && !context.exec) throw new RemoteDebugInputError('op "exec" goes through POST /v1/fleet/servers/<job>/exec only');
+		if (op !== "exec" && context.exec) throw new RemoteDebugInputError("an exec id without op exec");
 		const checked = checkCommand(op, args, (name) => this.options.gameCommand?.(job, name) ?? false);
 		this.sweep();
 		if (!this.isWatched(job)) return "not_watched";
 		if (this.pending(job).length >= PENDING_MAX) return "busy";
 		const now = this.clock();
 		const command: Command = {
-			id: this.options.newId?.() ?? crypto.randomUUID().replaceAll("-", ""),
+			id: context.exec?.id ?? this.newCommandId(),
 			job,
 			op: checked.op,
 			args: checked.args,
@@ -347,13 +484,26 @@ export class RemoteDebugHub {
 			state: "queued",
 			resultBytes: 0,
 		};
+		if (command.op === "exec") {
+			command.audit = { who: command.owner, ip, ...(context.branch ? { branch: context.branch } : {}) };
+			this.execStats.queued++;
+		}
 		this.commands.set(command.id, command);
 		this.byJob.set(job, [...(this.byJob.get(job) ?? []), command.id]);
 		this.stats.queued++;
 		// A command means the page is open: the watch (and so the kernel's poll) lasts WATCH_MS from now at least.
 		const watched = this.watches.get(job);
 		if (watched) watched.until = Math.max(watched.until, now + WATCH_MS);
-		this.audit({ at: now, who: command.owner, ip, op: command.op, job, args: auditSummary(command.op, command.args), id: command.id });
+		this.audit({
+			at: now,
+			who: command.owner,
+			ip,
+			op: command.op,
+			job,
+			args: auditSummary(command.op, command.args),
+			id: command.id,
+			...(command.op === "exec" ? { ...(context.branch ? { branch: context.branch } : {}), exec: execAudit(command.args) } : {}),
+		});
 		this.trim();
 		// A held poll answers at once.
 		const waiter = this.waiters.get(job);
@@ -395,9 +545,10 @@ export class RemoteDebugHub {
 			if (c.state !== "queued") continue;
 			c.state = "sent";
 			c.sentAt = now;
-			c.expiresAt = now + SENT_TTL_MS;
+			// Plans/37: an exec runs up to its timeout: it expires queued + 30 s + timeout + 15 s (a sent one at least that).
+			c.expiresAt = c.op === "exec" ? execExpiry(c.createdAt, c.args) : now + SENT_TTL_MS;
 			this.stats.sent++;
-			out.push({ id: c.id, op: c.op, args: c.args, by: c.by, exp: c.expiresAt });
+			out.push({ id: c.id, op: c.op, args: c.args, by: forGame(c.by), exp: c.expiresAt });
 		}
 		return out;
 	}
@@ -457,6 +608,8 @@ export class RemoteDebugHub {
 			command.expiresAt = now + RESULT_TTL_MS;
 			if (isInt(r.ms, 0, 600_000)) command.ms = r.ms;
 			if (isInt(r.redacted, 1, 100_000)) command.redacted = r.redacted;
+			// Plans/37 v2: the kernel names the key that signed an exec (its result, or a refusal after the signature verified).
+			if (command.op === "exec" && typeof r.signer === "string" && SIGNER_PATTERN.test(r.signer)) command.signer = r.signer;
 			let value: unknown;
 			let problem: string | undefined;
 			if (r.ok === true) {
@@ -484,6 +637,7 @@ export class RemoteDebugHub {
 				this.stats.failed++;
 			}
 			accepted++;
+			this.finished(command);
 		}
 		this.stats.ignored += ignored;
 		this.trim();
@@ -501,6 +655,7 @@ export class RemoteDebugHub {
 				c.error = c.sentAt === undefined ? "the server never picked it up" : "the server didn't answer in time";
 				c.expiresAt = now + RESULT_TTL_MS;
 				this.stats.expired++;
+				this.finished(c);
 			} else if ((c.state === "done" || c.state === "failed" || c.state === "expired") && now >= c.expiresAt) {
 				this.forget(id, c);
 			}
@@ -534,6 +689,70 @@ export class RemoteDebugHub {
 
 	stop(): void {
 		for (const w of this.waiters.values()) w.resolve();
+		for (const set of this.answerWaiters.values()) for (const done of set) done();
+	}
+
+	// Answers (plans/37) ------------------------------------------------------------------------------------------------
+
+	/**
+	 * Holds until command `id` is answered, failed or expired, or `ms` passed, or `signal` aborted; then its view (for
+	 * its caller only, like `get`). A sweep runs on wake-up so an expired command shows as expired.
+	 */
+	async waitForAnswer(id: string, caller: Caller, ms: number, signal?: AbortSignal): Promise<CommandView | undefined> {
+		const first = this.get(id, caller);
+		if (!first || (first.state !== "queued" && first.state !== "sent") || ms <= 0 || signal?.aborted) return first;
+		const command = this.commands.get(id) as Command;
+		await new Promise<void>((resolve) => {
+			const set = this.answerWaiters.get(id) ?? new Set<() => void>();
+			this.answerWaiters.set(id, set);
+			// Wake at the command's own expiry too, so an unanswered exec reads "expired" rather than "sent".
+			const until = Math.min(ms, Math.max(0, command.expiresAt - this.clock()) + 5);
+			const done = () => {
+				clearTimeout(timer);
+				set.delete(done);
+				if (!set.size && this.answerWaiters.get(id) === set) this.answerWaiters.delete(id);
+				signal?.removeEventListener("abort", done);
+				resolve();
+			};
+			const timer = setTimeout(done, until);
+			set.add(done);
+			signal?.addEventListener("abort", done);
+		});
+		return this.get(id, caller);
+	}
+
+	/** A command ended (answered, failed or expired): wakes its holders; an exec gets its outcome audit line. */
+	private finished(c: Command): void {
+		const set = this.answerWaiters.get(c.id);
+		if (set) for (const done of [...set]) done();
+		if (c.op !== "exec") return;
+		const outcome = execOutcome(c);
+		if (outcome === "ok") this.execStats.ok++;
+		else if (outcome === "error") this.execStats.error++;
+		else if (outcome === "failed") this.execStats.failed++;
+		else if (outcome === "expired") this.execStats.expired++;
+		else this.execStats.refused++;
+		const ms = c.ms ?? (isRecord(c.result) && isInt(c.result.ms, 0, 600_000) ? c.result.ms : undefined);
+		const signer = c.signer ?? (isRecord(c.result) && typeof c.result.signer === "string" && SIGNER_PATTERN.test(c.result.signer) ? c.result.signer : undefined);
+		try {
+			this.options.execFinished?.({ id: c.id, job: c.job, at: this.clock(), outcome, ms: ms ?? null, signer: signer ?? null });
+		} catch (error) {
+			this.options.log?.(`remote exec: the audit outcome could not be written: ${(error as Error).message.slice(0, 200)}`);
+		}
+		const a = c.audit ?? { who: c.owner, ip: "" };
+		this.audit({
+			at: this.clock(),
+			who: a.who,
+			ip: a.ip,
+			op: "exec",
+			job: c.job,
+			args: `${execSummary(c.args)} -> ${outcome}${ms !== undefined ? ` in ${ms} ms` : ""}${signer ? ` signer=${signer}` : ""}`,
+			id: c.id,
+			...(a.branch ? { branch: a.branch } : {}),
+			exec: execAudit(c.args),
+			outcome,
+			...(ms !== undefined ? { ms } : {}),
+		});
 	}
 
 	// Audit -------------------------------------------------------------------------------------------------------------
@@ -546,6 +765,7 @@ export class RemoteDebugHub {
 		if (!dir) return;
 		try {
 			if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+			// Plans/37 v2: exec lines land here too (a summary); the durable exec record is the SQLite exec audit.
 			const file = join(dir, "remote-debug.jsonl");
 			if (existsSync(file) && statSync(file).size > AUDIT_FILE_MAX) renameSync(file, `${file}.1`);
 			appendFileSync(file, `${JSON.stringify({ ...entry, at: new Date(entry.at).toISOString() })}\n`, { mode: 0o600 });
@@ -558,4 +778,26 @@ export class RemoteDebugHub {
 	auditLog(limit = 100): AuditEntry[] {
 		return this.audits.slice(-Math.max(1, Math.min(AUDIT_KEPT, limit))).reverse();
 	}
+}
+
+/** Plans/37: when an exec command expires once picked up: queued + 30 s + its timeout + 15 s. */
+export function execExpiry(createdAt: number, args: Args): number {
+	const timeout = isInt(args.timeout, EXEC_TIMEOUT_MIN, EXEC_TIMEOUT_MAX) ? args.timeout : EXEC_TIMEOUT_MAX;
+	return createdAt + QUEUED_TTL_MS + timeout * 1000 + EXEC_GRACE_MS;
+}
+
+const isRefusal = (v: unknown): v is string => typeof v === "string" && (EXEC_REFUSALS as readonly string[]).includes(v);
+
+/**
+ * An ended exec's outcome for the audit: "ok", "error" (the snippet raised; its message is result data and stays out),
+ * a refusal code (the kernel answers `{ ok: false, error: <code> }`, as the item or inside the result), "failed" or
+ * "expired".
+ */
+function execOutcome(c: Command): string {
+	if (c.state === "expired") return "expired";
+	if (c.state === "failed") return isRefusal(c.error) ? c.error : "failed";
+	const r = c.result;
+	if (!isRecord(r)) return "failed";
+	if (r.ok === true) return "ok";
+	return isRefusal(r.error) ? r.error : "error";
 }

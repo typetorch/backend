@@ -140,8 +140,9 @@ import { FLEET_AUDIT_ACTION, FLEET_AUDIT_BODY_MAX, FLEET_AUDIT_PER_JOB_MINUTE, F
 import { FLEET_LIMITS, handleFleet, NewJobLimiter } from "../fleet/http.ts";
 import { createNotifier, type Notifier } from "../fleet/notify.ts";
 import { FleetService, type Alert } from "../fleet/service.ts";
-import { RemoteDebugHub, type Caller } from "../fleet/remote-debug.ts";
+import { EXEC_PER_MINUTE, RemoteDebugHub, type Caller } from "../fleet/remote-debug.ts";
 import { handleRemoteDebug, isRemoteDebugPath } from "../fleet/remote-debug-http.ts";
+import { ExecAuditStore, type ExecQueued } from "../fleet/exec-audit.ts";
 import { RemoteDebugWaker } from "../fleet/remote-debug-wake.ts";
 import { LiveDebugHub } from "../fleet/live-debug.ts";
 import { handleLiveDebug, isLiveDebugPath, STREAM_POSTS_PER_MINUTE } from "../fleet/live-debug-http.ts";
@@ -155,7 +156,7 @@ import { PACKAGE } from "../version.ts";
 import { AccessStore } from "./access.ts";
 import { ENV_KEYS, KEEP_OLD_MAX_HOURS, KeyError, KeyStore, type CallerKey, type EnvOrigin } from "./keys.ts";
 import { metaGet, metaSet, parseUserId, RoleError, RoleStore, UserStore, type UserInfo } from "./roles.ts";
-import { can, isPermission, legacyRole, PERMISSION_INFO, PERMISSIONS, pathRules, ROUTES, ruleFor, READ_ONLY_PERMISSIONS, type Permission, type RouteRule } from "./permissions.ts";
+import { can, holdsAdmin, isPermission, legacyRole, PERMISSION_INFO, PERMISSIONS, pathRules, ROUTES, ruleFor, READ_ONLY_PERMISSIONS, type Permission, type RouteRule } from "./permissions.ts";
 import { NAMES_MAX } from "../queries/player-support.ts";
 import { ANONYMOUS, AUDIT_PAGE_MAX, AuditLog, actorOfUser, routeAction, settingChanges, type AuditActor, type AuditOutcome, type AuditRole, type AuditVia } from "./audit.ts";
 import { BackupError, Backups } from "./backup.ts";
@@ -709,8 +710,17 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	// Plans/34: what each game server declared (commands, streams, columns), its stream frames, the live map watch.
 	// Memory only; the remote-debug hub asks it whether a game.<name> command was declared.
 	let liveDebug: LiveDebugHub | undefined;
+	// Plans/37 v2: the append-only remote exec audit (fleet SQLite; triggers refuse UPDATE / DELETE; never pruned).
+	const execAudits = fleet ? await ExecAuditStore.open(sqlite) : undefined;
 	const remoteDebug = fleet
-		? new RemoteDebugHub({ clock, log, auditDir: join(config.dataDir, "audit"), gameCommand: (job, name) => liveDebug?.hasCommand(job, name) ?? false })
+		? new RemoteDebugHub({
+				clock,
+				log,
+				auditDir: join(config.dataDir, "audit"),
+				gameCommand: (job, name) => liveDebug?.hasCommand(job, name) ?? false,
+				// Plans/37 v2: an exec's outcome row in the append-only exec audit.
+				execFinished: (e) => void execAudits?.outcome(e).catch((error) => log(`remote exec: the audit outcome of ${e.id} could not be written: ${(error as Error).message.slice(0, 160)}`)),
+			})
 		: undefined;
 	// Plans/25 "Instant wake": with OPENCLOUD_API_KEY and TYPETORCH_UNIVERSE_ID, a watch that starts on a server
 	// that isn't polling publishes a wake (Open Cloud Messaging); without them, the heartbeat reply alone wakes it.
@@ -838,8 +848,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	/** access.json's owners for an older build: the users holding every permission now (see endLostAccess). */
 	function mirrorLegacyOwners(): void {
 		const admins = users.ids().filter((id) => {
-			const held = users.permissionsOf(id);
-			return PERMISSIONS.every((p) => held.has(p));
+			return holdsAdmin(users.permissionsOf(id));
 		});
 		try {
 			access.mirrorOwners(admins);
@@ -1159,6 +1168,8 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		userCommands: new RateLimiter(30, clock),
 		jobCommands: new RateLimiter(60, clock),
 		watches: new RateLimiter(30, clock),
+		// Plans/37: remote execs per caller a minute (on top of the command limits).
+		exec: new RateLimiter(EXEC_PER_MINUTE, clock),
 	};
 	// Plans/34: stream posts per JobId, live map watches per user (the page repeats every 20 s).
 	const liveLimiters = { streams: new RateLimiter(STREAM_POSTS_PER_MINUTE, clock), watches: new RateLimiter(30, clock) };
@@ -2725,7 +2736,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 		if (mainQueue) out.queue = { ...mainQueue.stats };
 		if (fleet) out.fleet = { ...(await fleet.counts()), streams: fleet.subscribers, ...(notifier.configured ? { webhook: notifier.stats } : {}) };
 		// Plans/25: counters and what is held in memory (never an answer).
-		if (remoteDebug) out.remoteDebug = { ...remoteDebug.stats, ...remoteDebug.memory, ...(waker?.enabled ? { wake: waker.stats } : { wake: "off" }) };
+		if (remoteDebug) out.remoteDebug = { ...remoteDebug.stats, ...remoteDebug.memory, exec: { ...remoteDebug.execStats }, ...(waker?.enabled ? { wake: waker.stats } : { wake: "off" }) };
 		// Plans/34: counts only (never a frame).
 		if (liveDebug) out.liveDebug = { ...liveDebug.stats, ...liveDebug.memory };
 		// The bus: per subscriber what was handled, what is waiting and what was dropped (full queue).
@@ -3639,6 +3650,57 @@ ${goesTo}
 		);
 	}
 
+	/**
+	 * Plans/37 v2: an exec is about to be queued: its append-only audit row (with the full bytecode), then its alert (the
+	 * fleet's alert store: the Fleet page, the stream, the webhook), then a push to every phone with alerts on (not
+	 * awaited). The first two throw on failure, and the exec is then refused (remote-debug-http.ts).
+	 */
+	async function execQueued(e: ExecQueued): Promise<void> {
+		if (!execAudits || !fleet) throw new Error("the fleet part is off");
+		await execAudits.queued(e);
+		// Prod unless both the signed request and the server's row say dev (a row without rules: an older kernel, prod).
+		const rules = e.rules === "dev" && e.serverRules === "dev" ? "dev" : "prod";
+		await fleet.execAlert({ id: e.id, job: e.job, branch: e.branch, rules, who: e.who, label: e.label, h: e.h, bytes: e.bytes });
+		void execPush(e, rules).catch((error) => log(`mobile push: exec alert failed (${(error as Error).message.slice(0, 160)})`));
+	}
+
+	/** Plans/37 v2: an exec as a push to every registration with alerts on (ids only in data). Never throws. */
+	async function execPush(e: ExecQueued, rules: "dev" | "prod"): Promise<void> {
+		const game = await liveGame();
+		await mobilePush.sendAlerts(
+			(to): ExpoMessage => ({
+				to,
+				title: `${game.name}: remote exec on ${rules === "prod" ? "a PROD" : "a dev"} server`,
+				body: `${e.who} ran${e.label ? ` "${e.label}"` : " a snippet"} on ${e.job.slice(0, 8)}${e.branch ? ` (${e.branch})` : ""}`.slice(0, 178),
+				channelId: "alerts",
+				priority: "high",
+				sound: "default",
+				data: { kind: "exec", backendUrl: config.publicUrl ?? null, job: e.job, id: e.id, rules },
+			}),
+		);
+	}
+
+	/** GET /v1/fleet/exec/audit (newest first, no bytecode) and GET /v1/fleet/exec/audit/<id> (with the bytecode). */
+	async function execAuditRoute(req: Request, url: URL, path: string): Promise<Response> {
+		const principal = needs(req, "sensitive:read");
+		if (principal instanceof Response) return principal;
+		if (req.method !== "GET" && req.method !== "HEAD") return json(405, { error: "GET only" });
+		if (!execAudits) return json(404, { error: "the fleet part is off on this server" });
+		if (path === "/v1/fleet/exec/audit") {
+			const job = url.searchParams.get("job") ?? undefined;
+			const before = url.searchParams.get("before");
+			const limit = url.searchParams.get("limit");
+			if (job !== undefined && !/^[A-Za-z0-9_.:{}-]{1,64}$/.test(job)) return json(400, { error: "bad JobId" });
+			if (before !== null && !/^[0-9]{1,15}$/.test(before)) return json(400, { error: "before: an entry's seq" });
+			if (limit !== null && !/^[0-9]{1,3}$/.test(limit)) return json(400, { error: "limit: 1..200" });
+			return json(200, await execAudits.list({ ...(job !== undefined ? { job } : {}), ...(before !== null ? { before: Number(before) } : {}), ...(limit !== null ? { limit: Number(limit) } : {}) }));
+		}
+		const id = path.slice("/v1/fleet/exec/audit/".length);
+		if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) return json(404, { error: "no such exec" });
+		const entry = await execAudits.get(id);
+		return entry ? json(200, entry) : json(404, { error: "no such exec" });
+	}
+
 	/** A raised CCU milestone (its alert details) as a push to every registration with milestones on. Never throws. */
 	async function milestonePush(details: Record<string, unknown>): Promise<void> {
 		const milestone = Number(details.milestone);
@@ -3947,6 +4009,19 @@ ${goesTo}
 		for (const p of touched) if (!principal.permissions.has(p)) throw new RoleError(`you can't give or take away ${p}: you don't hold it`, 403);
 	}
 	const permsOf = (names: readonly string[]) => roles.permissionsOf(names);
+	/**
+	 * The escalation rule for a user's roles: `grantable` on their roles' permissions, and the admin role needs
+	 * `fleet:exec` too (plans/37 v2: an admin user's browser session holds it), so only a caller holding fleet:exec can
+	 * make or unmake an owner (an admin API key can't give an account remote exec).
+	 */
+	const grantableUser = (principal: SignedIn, names: readonly string[]) => {
+		if (names.includes("admin") && !principal.permissions.has("fleet:exec"))
+			throw new RoleError(
+				"only the admin token (TYPETORCH_ADMIN_TOKEN from env) or an owner can give or take away the admin role: an admin user's session holds fleet:exec (remote exec), and you don't",
+				403,
+			);
+		grantable(principal, permsOf(names));
+	};
 	const roleNames = (v: unknown): string[] => (Array.isArray(v) ? v.filter((g): g is string => typeof g === "string") : []);
 	/** The key a caller is (its Bearer, or the key a pasted-key session was made with). */
 	const ownKeyId = (p: SignedIn) => (p.via === "bearer" && p.key ? p.key.id : p.user.kind === "key" ? p.user.id : undefined);
@@ -4164,7 +4239,7 @@ ${goesTo}
 			if (body instanceof Response) return body;
 			try {
 				const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
-				grantable(admin, permsOf(roleNames(b.roles)));
+				grantableUser(admin, roleNames(b.roles));
 				let input: unknown = body;
 				if (b.userId === undefined && b.username !== undefined) {
 					const userId = typeof b.username === "string" ? await robloxProfiles.resolveUsername(b.username.trim()) : undefined;
@@ -4186,14 +4261,14 @@ ${goesTo}
 		const action = method === "PATCH" ? "users.update" : "users.remove";
 		try {
 			const current = users.get(userId);
-			if (current) grantable(admin, permsOf(current.roles));
+			if (current) grantableUser(admin, current.roles);
 			if (method === "PATCH") {
 				const body = await accessBody(req, "{ roles?, note? }");
 				if (body instanceof Response) return body;
 				const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
 				if (Array.isArray(b.roles)) {
+					grantableUser(admin, roleNames(b.roles));
 					const next = permsOf(roleNames(b.roles));
-					grantable(admin, next);
 					if (ownUserId(admin) === userId && current && permsOf(current.roles).has("access:manage") && !next.has("access:manage")) throw new RoleError("you can't take your own access:manage away: ask another admin", 403);
 					if (current && permsOf(current.roles).has("access:manage") && !next.has("access:manage") && !adminKeepsAWayIn({ user: userId })) throw new RoleError(NO_WAY_IN, 409);
 				}
@@ -4543,7 +4618,9 @@ ${goesTo}
 			if (found instanceof Response) return found;
 			principal = found;
 			if (rule?.only === "mobile" && !(principal.via === "bearer" && "mobile" in principal && principal.mobile)) return json(401, { error: "a mobile app token is required (Authorization: Bearer ttm_...)" });
-			const held = need === "admin" ? PERMISSIONS.every((p) => principal.permissions.has(p)) : can(principal, need);
+			// Plans/37 v2: "admin" (a path no rule names) means the admin role's set (fleet:exec not needed); a rule's `alt`
+			// permissions also let a caller through (GET a server row or a command's answer with fleet:exec).
+			const held = need === "admin" ? holdsAdmin(principal.permissions) : can(principal, need) || (rule?.alt ?? []).some((p) => can(principal, p));
 			if (!held) return refusal(principal, need);
 			// Plans/31: `keys.ratePerMinute` per key, except the env tokens saved as keys (the CLI's admin token, as before
 			// API keys); game routes keep the ingest limits.
@@ -4671,6 +4748,9 @@ ${goesTo}
 		if (path === "/v1/identity" && method === "POST") return postIdentity(req, ip);
 		if (path === "/v1/notify/intents" || path === "/v1/notify/opened" || path === "/v1/notify/played") return notifyGame(req, path, ip);
 		if (path === "/v1/fleet/audit") return method === "POST" ? postFleetAudit(req, ip) : json(405, { error: "POST only" });
+		// Plans/37 v2: the append-only remote exec audit (fleet:debug by the route table, and sensitive:read here: addresses
+		// and code).
+		if (path === "/v1/fleet/exec/audit" || path.startsWith("/v1/fleet/exec/audit/")) return execAuditRoute(req, url, path);
 		if (path.startsWith("/v1/fleet/") && isLiveDebugPath(path)) {
 			if (!fleet || !liveDebug) return json(404, { error: "the fleet part is off on this server" });
 			return handleLiveDebug(req, url, path, {
@@ -4696,17 +4776,28 @@ ${goesTo}
 				isGame: (r) => auth.hasGameKey(r),
 				badGameKey: (r) => badGameKey(r, ip, "remote debug"),
 				admin: (r, need) => {
-					const gate = gatedFor(r, need === "read" ? undefined : "fleet:debug");
+					// Plans/37 v2: "exec" (queue an exec) needs fleet:exec; a command's answer and the server's row were let in by
+					// the route table on fleet:exec too (ROUTES `alt`); "manage" needs fleet:debug.
+					const gate = need === "manage" ? gatedFor(r, "fleet:debug") : gated(r);
 					if ("response" in gate) return gate;
-					const user = gate.principal.user;
-					const caller: Caller = user.kind === "roblox" ? { kind: "roblox", userId: user.userId } : { kind: "token" };
-					return { caller, ips: can(gate.principal, "sensitive:read") };
+					const principal = gate.principal;
+					if (need === "exec" && !can(principal, "fleet:exec")) return { response: refusal(principal, "fleet:exec") };
+					if (need === "answer" && !can(principal, "fleet:exec") && !can(principal, "fleet:debug")) return { response: refusal(principal, "fleet:debug") };
+					if (need === "read" && !can(principal, "explorer:read") && !can(principal, "fleet:exec")) return { response: refusal(principal, "explorer:read") };
+					const user = principal.user;
+					// An API key other than the admin token keeps its own commands and answers (callerKey key:<id>).
+					// A pasted-key session is its key too (the admin token's stays the plain token, as before).
+					const viaKey = principal.via === "bearer" ? principal.key : user.kind === "key" ? keys.byId(user.id) : undefined;
+					const caller: Caller =
+						user.kind === "roblox" ? { kind: "roblox", userId: user.userId } : viaKey ? (viaKey.origin === "env:admin" ? { kind: "token" } : { kind: "token", key: viaKey.id }) : user.kind === "key" ? { kind: "token", key: user.id } : { kind: "token" };
+					return { caller, ips: can(principal, "sensitive:read"), reads: can(principal, "explorer:read") };
 				},
 				limiters: debugLimiters,
 				...(waker?.enabled ? { waker } : {}),
 				readCapped,
 				keepOpen: (r) => keepOpen.get(r)?.(),
 				ip,
+				...(execAudits ? { execAudit: { queued: execQueued, outcome: (e) => void execAudits.outcome(e).catch((error) => log(`remote exec: the audit outcome of ${e.id} could not be written: ${(error as Error).message.slice(0, 160)}`)) } } : {}),
 			});
 		}
 		if (path.startsWith("/v1/fleet/")) {
@@ -4894,7 +4985,7 @@ ${goesTo}
 			if (path === "/v1/admin/permissions") {
 				if (method !== "GET") return json(405, { error: "GET only" });
 				const admin = manage("access:manage");
-				return admin instanceof Response ? admin : json(200, { permissions: PERMISSIONS.map((name) => ({ name, description: PERMISSION_INFO[name] })), roles: roles.list(), routes: ROUTES.map((r) => ({ method: r.method, path: r.path, permission: r.permission, ...(r.only ? { only: r.only } : {}) })) });
+				return admin instanceof Response ? admin : json(200, { permissions: PERMISSIONS.map((name) => ({ name, description: PERMISSION_INFO[name] })), roles: roles.list(), routes: ROUTES.map((r) => ({ method: r.method, path: r.path, permission: r.permission, ...(r.only ? { only: r.only } : {}), ...(r.alt ? { alt: r.alt } : {}) })) });
 			}
 			if (path === "/v1/admin/settings") {
 				if (method !== "GET" && method !== "PATCH") return json(405, { error: "GET or PATCH only" });

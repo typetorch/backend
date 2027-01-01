@@ -343,6 +343,9 @@ export function serverInfo(m: Model, j: PackJob, ips = true): FleetServer {
 		ipChangedAt: geo.firstIp !== geo.ip ? iso(startOf(j) + 41 * 60_000) : null,
 		location: geo.location,
 		region: geo.region,
+		// Plans/37 v2: the rules and remote exec runs (the demo never execs: no "exec'd" badge).
+		rules: j.channel === "prod" ? "prod" : "dev",
+		execRuns: 0,
 		geoSource: geo.geoSource,
 		cv: columnValuesAt(j, live ? lastSeen : j.lastAt, players),
 	};

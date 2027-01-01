@@ -27,7 +27,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, w
 import { dirname } from "node:path";
 import { bearer, readCookie } from "./http.ts";
 import { KeyStore, type CallerKey } from "./keys.ts";
-import { legacyRole, READ_ONLY_PERMISSIONS, type Permission } from "./permissions.ts";
+import { EXEC_PERMISSION, legacyRole, PERMISSIONS, READ_ONLY_PERMISSIONS, type Permission } from "./permissions.ts";
 
 export const SESSION_COOKIE = "tt_session";
 export const CSRF_HEADER = "x-typetorch";
@@ -509,7 +509,8 @@ export class Auth {
 	 * e.g. a custom role with settings:write only).
 	 */
 	keyPrincipal(key: CallerKey): Principal {
-		const grants = this.grants(key.roles);
+		// Plans/37 v2: the admin token holds fleet:exec on top of its admin role (no admin `ttk_` key does).
+		const grants = key.origin === "env:admin" ? withExec(this.grants(key.roles)) : this.grants(key.roles);
 		const held = [...grants.permissions];
 		if (held.length && held.every((p) => p === "ingest:write")) return { role: "game", via: "bearer", key, ...grants };
 		if (held.every((p) => p === "identity:resolve" || p === "players:read")) return { role: "lookup", via: "bearer", key, ...grants };
@@ -530,8 +531,20 @@ export class Auth {
 		const found = this.cookieSession(req);
 		if (!found) return undefined;
 		const held = this.signedIn(found.session.user, found.session.role);
-		return held ? { role: held.role, via: "cookie", user: found.session.user, cookie: found.cookie, ...held.grants } : undefined;
+		if (!held) return undefined;
+		// Plans/37 v2: an owner's browser session (a Roblox user holding the admin role, uncapped) holds fleet:exec on top.
+		// Not a mobile app token, not a pasted-key session: those go through a role that lists it, like any key.
+		const user = found.session.user;
+		const owner = user.kind === "roblox" && found.session.role === "admin" && held.grants.roles.includes("admin");
+		return { role: held.role, via: "cookie", user, cookie: found.cookie, ...(owner ? withExec(held.grants) : held.grants) };
 	}
+}
+
+/** Grants plus `fleet:exec` (plans/37 v2: the admin token, owners' browser sessions), in the list's order. */
+function withExec(grants: Grants): Grants {
+	if (grants.permissions.has(EXEC_PERMISSION)) return grants;
+	const held = new Set<Permission>([...grants.permissions, EXEC_PERMISSION]);
+	return { permissions: new Set(PERMISSIONS.filter((p) => held.has(p))), roles: grants.roles };
 }
 
 /** Whether the request came over https (directly, or through a trusted proxy that says so, or the public URL is https). */

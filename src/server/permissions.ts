@@ -25,6 +25,7 @@ export const PERMISSIONS = [
 	"maps:manage",
 	"queries:write",
 	"fleet:debug",
+	"fleet:exec",
 	"data:manage",
 	"access:manage",
 ] as const;
@@ -45,9 +46,23 @@ export const PERMISSION_INFO: Record<Permission, string> = {
 	"maps:manage": "Export maps and animations, override map geometry.",
 	"queries:write": "Create, edit and delete saved queries.",
 	"fleet:debug": "Debug game servers: watch one, send it commands, open its streams and the live map, read the debug audit.",
+	"fleet:exec": "Remote exec (plans/37): queue a signed Luau snippet on one live server (POST .../exec), read that server's row and its own execs' answers. In no role by default, not even admin: the admin token and owners' browser sessions hold it; an API key only through a role that lists it (the built-in exec role). The kernel still checks the prod key's signature.",
 	"data:manage": "Manage the data: erasure, identity backfill, exports, backups, the migration, the backend's own stats, how long data is kept.",
 	"access:manage": "Manage who gets in: API keys, roles, users, mobile app tokens of others; the sign-in settings (API key login, admin IP allow-list).",
 };
+
+/**
+ * Plans/37 v2: `fleet:exec` is in no role by default, so the admin role is every permission BUT it (an admin API key
+ * doesn't gain remote exec). The admin token (the key saved from TYPETORCH_ADMIN_TOKEN) and the browser sessions of users
+ * holding the admin role get it on top (auth.ts `withExec`); any other caller only through a role that lists it.
+ */
+export const EXEC_PERMISSION = "fleet:exec" as const satisfies Permission;
+/** What "admin" means: every permission but `fleet:exec` (the admin role; the deprecated `role: "admin"`). */
+export const ADMIN_PERMISSIONS: readonly Permission[] = PERMISSIONS.filter((p) => p !== EXEC_PERMISSION);
+/** Whether a set holds everything the admin role holds (`fleet:exec` is not needed for that). */
+export function holdsAdmin(permissions: ReadonlySet<Permission>): boolean {
+	return ADMIN_PERMISSIONS.every((p) => permissions.has(p));
+}
 
 export function isPermission(value: unknown): value is Permission {
 	return typeof value === "string" && (PERMISSIONS as readonly string[]).includes(value);
@@ -68,12 +83,14 @@ export interface RoleDef {
  * (roles.ts keeps the edited set).
  */
 export const BUILTIN_ROLES: readonly RoleDef[] = [
-	{ name: "admin", description: "Everything: reads, changes, and who gets in. The key saved from TYPETORCH_ADMIN_TOKEN has it.", permissions: PERMISSIONS, builtIn: true, editable: false },
+	{ name: "admin", description: "Everything but remote exec: reads, changes, and who gets in. The key saved from TYPETORCH_ADMIN_TOKEN has it (and fleet:exec on top, like owners' browser sessions).", permissions: ADMIN_PERMISSIONS, builtIn: true, editable: false },
 	{ name: "fleet", description: "Game servers: they send data and read nothing. The fleet key (TYPETORCH_API_KEY, the settings record's backend.key) has it.", permissions: ["ingest:write"], builtIn: true, editable: false },
 	{ name: "viewer", description: "Read-only: sees the explorer and runs read-only SQL, changes nothing.", permissions: ["explorer:read", "analytics:sql"], builtIn: true, editable: true },
 	{ name: "analyst", description: "A viewer that may also map player ids to Roblox UserIds (scripts, LLM agents).", permissions: ["explorer:read", "analytics:sql", "identity:resolve"], builtIn: true, editable: true },
 	{ name: "support", description: "Support bots: one player's rows by UserId, and the id lookup.", permissions: ["identity:resolve", "players:read"], builtIn: true, editable: true },
 	{ name: "lookup", description: "The id lookup only (GET /v1/identity/resolve). The key saved from TYPETORCH_LOOKUP_TOKEN has it.", permissions: ["identity:resolve"], builtIn: true, editable: true },
+	// Plans/37 v2: `typetorch keys create --role exec`. Fixed like admin and fleet, so "exec" means the same everywhere.
+	{ name: "exec", description: "Remote exec only (plans/37): queue signed Luau snippets on live servers, read the targeted server's row and its own execs' answers. Give it to a key only on purpose: the kernel still checks the prod key's signature, but every exec is audited and alerted.", permissions: ["fleet:exec"], builtIn: true, editable: false },
 ];
 export const BUILTIN_NAMES: readonly string[] = BUILTIN_ROLES.map((g) => g.name);
 export const ALL_PERMISSIONS: ReadonlySet<Permission> = new Set(PERMISSIONS);
@@ -97,7 +114,7 @@ const ROLE_REACH: Record<KeyRole, readonly Permission[]> = {
 	lookup: ["identity:resolve"],
 	support: ["identity:resolve", "players:read"],
 	analyst: ["explorer:read", "analytics:sql", "identity:resolve"],
-	admin: PERMISSIONS,
+	admin: ADMIN_PERMISSIONS,
 };
 
 /**
@@ -113,7 +130,7 @@ export function legacyRoleFor(permissions: ReadonlySet<Permission>): { role: Key
 
 /** The legacy role a caller shows (`/v1/auth/check`, old clients): admin with every permission, else web / game / lookup. */
 export function legacyRole(permissions: ReadonlySet<Permission>): "admin" | "web" | "game" | "lookup" {
-	if (PERMISSIONS.every((p) => permissions.has(p))) return "admin";
+	if (holdsAdmin(permissions)) return "admin";
 	if (permissions.has("explorer:read")) return "web";
 	if (permissions.has("ingest:write")) return "game";
 	return "lookup";
@@ -141,9 +158,14 @@ export interface RouteRule {
 	/** The permission it needs; null = open (the handler checks what it needs: a sign-in, a webhook secret, a code). */
 	permission: Permission | null;
 	only?: Only;
+	/**
+	 * Plans/37 v2: other permissions that also let a caller through (the handler narrows what it sees): `fleet:exec` on
+	 * a server's row and on a command's answer (the CLI reads the row's rules before signing, then polls its exec).
+	 */
+	alt?: readonly Permission[];
 }
 
-const r = (method: RouteRule["method"], path: string, permission: Permission | null, only?: Only): RouteRule => ({ method, path, permission, ...(only ? { only } : {}) });
+const r = (method: RouteRule["method"], path: string, permission: Permission | null, only?: Only, alt?: readonly Permission[]): RouteRule => ({ method, path, permission, ...(only ? { only } : {}), ...(alt ? { alt } : {}) });
 const open = (method: RouteRule["method"], path: string) => r(method, path, null);
 const read = (path: string) => r("GET", path, "explorer:read");
 const game = (method: RouteRule["method"], path: string) => r(method, path, "ingest:write", "key");
@@ -249,7 +271,7 @@ export const ROUTES: readonly RouteRule[] = [
 	r("POST", "/v1/players/{pid}/unban", "players:ban"),
 	read("/v1/servers/{jobId}/errors"),
 	read("/v1/fleet/servers"),
-	read("/v1/fleet/servers/{jobId}"),
+	r("GET", "/v1/fleet/servers/{jobId}", "explorer:read", undefined, ["fleet:exec"]),
 	read("/v1/fleet/servers/{jobId}/metrics"),
 	read("/v1/fleet/servers/{jobId}/bundles"),
 	read("/v1/fleet/bundles/{id}"),
@@ -322,7 +344,11 @@ export const ROUTES: readonly RouteRule[] = [
 	r("DELETE", "/v1/saved-queries/{id}", "queries:write"),
 	r("POST", "/v1/fleet/servers/{jobId}/watch", "fleet:debug"),
 	r("POST", "/v1/fleet/servers/{jobId}/commands", "fleet:debug"),
-	r("GET", "/v1/fleet/servers/{jobId}/commands/{id}", "fleet:debug"),
+	r("GET", "/v1/fleet/servers/{jobId}/commands/{id}", "fleet:debug", undefined, ["fleet:exec"]),
+	// Plans/37 v2: remote exec (the generic .../commands refuses op "exec"), and its append-only audit.
+	r("POST", "/v1/fleet/servers/{jobId}/exec", "fleet:exec"),
+	r("GET", "/v1/fleet/exec/audit", "fleet:debug"),
+	r("GET", "/v1/fleet/exec/audit/{id}", "fleet:debug"),
 	r("GET", "/v1/fleet/debug/audit", "fleet:debug"),
 	r("GET", "/v1/fleet/servers/{jobId}/streams", "fleet:debug"),
 	r("POST", "/v1/fleet/live-map/watch", "fleet:debug"),

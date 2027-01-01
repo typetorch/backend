@@ -1800,6 +1800,10 @@ export interface FleetServer {
 	geoSource?: "roblox" | "ip" | null;
 	/** Plans/34: the game's custom column values from its latest heartbeat (GET /v1/fleet/columns names them); null or missing: none. */
 	cv?: Record<string, GameColumnValue> | null;
+	/** Plans/37 v2: the rules the kernel enforces (heartbeat `rules`); null or missing from older kernels (prod). */
+	rules?: "dev" | "prod" | null;
+	/** Plans/37 v2: remote exec runs on this server (heartbeat `xr`); over 0 = "exec'd" (untrusted until it closes). */
+	execRuns?: number;
 }
 
 // Plans/34: game-defined debug (backend src/fleet/live-debug.ts) ---------------------------------------------------------
@@ -2043,9 +2047,16 @@ export interface DebugAuditEntry {
 	ip: string;
 	op: string;
 	job: string;
-	/** Sizes and plain numbers only. */
+	/** Sizes and plain numbers only (an exec: its label, h=<8 hex>, size, timeout, and on its outcome line "-> <outcome> in <ms> ms"). */
 	args: string;
 	id: string;
+	/** Plans/37 exec lines: the server's branch when known. */
+	branch?: string;
+	/** Plans/37 exec lines: the hash, label, bytecode size, timeout and signed rules (never the code). */
+	exec?: { h: string; label?: string; bytes: number; timeout: number; rules?: string };
+	/** Plans/37: set on an exec's outcome line ("ok", "error", a refusal code, "failed", "expired"). */
+	outcome?: string;
+	ms?: number;
 }
 
 /** The read-only remote debug ops (v1). */
@@ -2431,6 +2442,7 @@ export type Permission =
 	| "maps:manage"
 	| "queries:write"
 	| "fleet:debug"
+	| "fleet:exec"
 	| "data:manage"
 	| "access:manage";
 

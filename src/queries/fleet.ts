@@ -118,6 +118,13 @@ export interface ServerInfo {
 	 * bool or null); null when the game declares none. The Fleet page's Columns button shows them (GET /v1/fleet/columns).
 	 */
 	cv?: Record<string, string | number | boolean | null> | null;
+	/**
+	 * Fleet API only, plans/37 v2: the rules the kernel enforces on this server (heartbeat `rules`: "dev" or "prod"; a dev
+	 * branch running a prod-channel artifact is "prod"), or null (older kernels: treat as prod).
+	 */
+	rules?: "dev" | "prod" | null;
+	/** Fleet API only, plans/37 v2: remote exec runs on this server (heartbeat `xr`); over 0 = "exec'd" (untrusted until it closes). */
+	execRuns?: number;
 }
 
 /** A server's location (city level at best). */

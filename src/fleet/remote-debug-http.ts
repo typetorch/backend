@@ -15,22 +15,35 @@
  *   POST /v1/fleet/servers/<job>/watch                -> { job, ...debug, wake }   (wake: a wake message went out lately
  *                                                        for this job: "Waking server..."; remote-debug-wake.ts)
  *   POST /v1/fleet/servers/<job>/commands { op, args } -> 202 { id, op, state, expiresAt }
- *   GET  /v1/fleet/servers/<job>/commands/<id>        -> the command and, once answered, its result
+ *   GET  /v1/fleet/servers/<job>/commands/<id>        -> the command and, once answered, its result (also fleet:exec,
+ *                                                        for the caller's own execs)
  *   GET  /v1/fleet/debug/audit?limit=                 -> { entries }
+ *
+ *   exec (plans/37 v2: the `fleet:exec` permission; the generic .../commands refuses op "exec")
+ *   POST /v1/fleet/servers/<job>/exec { args, wait? }  -> 200 { id, state, result?, error? }: writes the append-only audit
+ *                                                        row and raises the exec alert (both must succeed, else 503),
+ *                                                        watches the job, sends the instant wake, queues op `exec` and
+ *                                                        holds up to `wait` (0-45) s for the answer; still queued / sent:
+ *                                                        poll .../commands/<id>
  */
 import type { FleetService } from "./service.ts";
 import { JOB_ID_MAX, withoutIps } from "./service.ts";
-import { RemoteDebugInputError, type Caller, type RemoteDebugHub } from "./remote-debug.ts";
+import { callerKey, checkCommand, EXEC_ARGS_MAX, execAudit, RemoteDebugInputError, type Caller, type RemoteDebugHub } from "./remote-debug.ts";
 import type { RemoteDebugWaker } from "./remote-debug-wake.ts";
+import type { ExecOutcome, ExecQueued } from "./exec-audit.ts";
 
 /** POST /v1/fleet/results at most (each result is at most 256 KB of JSON text; the kernel sends 200 KB at most). */
 export const RESULTS_BODY_MAX = 512 * 1024;
 /** POST .../commands at most. */
 const COMMAND_BODY_MAX = 32 * 1024;
+/** Plans/37: POST .../exec at most: the args cap and room for the rest. */
+export const EXEC_BODY_MAX = EXEC_ARGS_MAX + 4 * 1024;
+/** Plans/37: the longest POST .../exec holds for the answer, seconds. */
+export const EXEC_WAIT_MAX_S = 45;
 const JOB_PATTERN = /^[A-Za-z0-9_.:{}-]{1,64}$/;
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 /** The server page's routes: /v1/fleet/servers/<job>, .../watch, .../commands, .../commands/<id> (nothing else). */
-const SERVER_ROUTE = /^\/v1\/fleet\/servers\/([^/]+)(?:\/(watch|commands)(?:\/([^/]+))?)?$/;
+const SERVER_ROUTE = /^\/v1\/fleet\/servers\/([^/]+)(?:\/(watch|commands|exec)(?:\/([^/]+))?)?$/;
 
 export interface Limiter {
 	take(key: string): boolean;
@@ -48,6 +61,8 @@ export interface RemoteDebugLimiters {
 	jobCommands: Limiter;
 	/** Watches per explorer user a minute. */
 	watches: Limiter;
+	/** Plans/37: execs per caller a minute. */
+	exec?: Limiter;
 }
 
 export interface RemoteDebugHttpOptions {
@@ -61,7 +76,22 @@ export interface RemoteDebugHttpOptions {
 	 * The signed-in gate: the caller, or the answer to send (401/403/404/429). `read` (one server's view) lets the
 	 * read-only web role in; `manage` (a watch, a command, a command's answer, the audit with its addresses) is for admins.
 	 */
-	admin(req: Request, need: "read" | "manage"): { caller: Caller; /** The caller may see game servers' addresses (the admin role). */ ips?: boolean } | { response: Response };
+	admin(
+		req: Request,
+		/** read: a server's row; manage: fleet:debug; exec: POST .../exec (fleet:exec); answer: a command's answer (either). */
+		need: "read" | "manage" | "exec" | "answer",
+	):
+		| {
+				caller: Caller;
+				/** The caller may see game servers' addresses (sensitive:read). */
+				ips?: boolean;
+				/**
+				 * Plans/37 v2: the caller reads the explorer (explorer:read). A caller let in on `fleet:exec` alone reads a
+				 * server's row and state only (the CLI checks its rules before signing), not its history or debug state.
+				 */
+				reads?: boolean;
+		  }
+		| { response: Response };
 	limiters: RemoteDebugLimiters;
 	/** Plans/25 "Instant wake": publishes a wake when a watch starts on a job that isn't polling (none: heartbeats only). */
 	waker?: Pick<RemoteDebugWaker, "wake" | "waking">;
@@ -70,6 +100,12 @@ export interface RemoteDebugHttpOptions {
 	/** Turns off the idle timeout of a held request (the kernel's long-poll). */
 	keepOpen?(req: Request): void;
 	ip: string;
+	/**
+	 * Plans/37 v2: the exec's audit row and alert, before it is queued. `queued` writes the append-only row (with the full
+	 * bytecode) and raises the alert; when it throws the exec is refused with 503 and never queued. `outcome` records an
+	 * exec that was audited but then not queued. Without it, every exec is refused (503): nothing runs unaudited.
+	 */
+	execAudit?: { queued(e: ExecQueued): Promise<void>; outcome(e: ExecOutcome): void };
 }
 
 function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
@@ -130,10 +166,12 @@ export async function handleRemoteDebug(req: Request, url: URL, path: string, o:
 
 		// Admin routes ------------------------------------------------------------------------------------------------------
 		const m = SERVER_ROUTE.exec(path);
-		const gate = o.admin(req, method === "GET" && m && !m[2] ? "read" : "manage");
+		// Plans/37 v2: the exec route needs `fleet:exec`; a command's answer takes it too (the hub shows a caller only its own
+		// commands).
+		const gate = o.admin(req, method === "GET" && m && !m[2] ? "read" : m && m[2] === "exec" ? "exec" : m && m[2] === "commands" && m[3] && method === "GET" ? "answer" : "manage");
 		if ("response" in gate) return gate.response;
 		const caller = gate.caller;
-		const who = caller.kind === "roblox" ? `roblox:${caller.userId}` : "token";
+		const who = callerKey(caller);
 		if (path === "/v1/fleet/debug/audit") {
 			if (method !== "GET") return json(405, { error: "GET only" });
 			const limit = Number(url.searchParams.get("limit") ?? "100");
@@ -151,9 +189,13 @@ export async function handleRemoteDebug(req: Request, url: URL, path: string, o:
 		if (!part) {
 			if (method !== "GET") return json(405, { error: "GET only" });
 			const found = await o.fleet.server(job);
+			const server = found.server && !gate.ips ? withoutIps(found.server) : found.server;
+			// Plans/37 v2: a caller with fleet:exec but not explorer:read gets the row and its state only.
+			if (gate.reads === false) return json(200, { server, state: found.state });
 			// The server's addresses are for owners; the read-only web role gets its location.
-			return json(200, { ...found, server: found.server && !gate.ips ? withoutIps(found.server) : found.server, debug: o.hub.status(job) });
+			return json(200, { ...found, server, debug: o.hub.status(job) });
 		}
+		if (part === "exec") return await exec(req, job, caller, who, o, m[3]);
 		if (part === "watch") {
 			if (method !== "POST" || m[3]) return json(405, { error: "POST only" });
 			if (!o.limiters.watches.take(who)) return tooMany(o.limiters.watches.retryAfter(who));
@@ -179,8 +221,11 @@ export async function handleRemoteDebug(req: Request, url: URL, path: string, o:
 		const body = await readJson(req, o, COMMAND_BODY_MAX);
 		if (body instanceof Response) return body;
 		const b = (typeof body === "object" && body !== null ? body : {}) as { op?: unknown; args?: unknown };
-		if (!o.limiters.userCommands.take(who)) return tooMany(o.limiters.userCommands.retryAfter(who), "rate limited: too many commands from you this minute");
-		if (!o.limiters.jobCommands.take(job)) return tooMany(o.limiters.jobCommands.retryAfter(job), "rate limited: too many commands to this server this minute");
+		// Plans/37 v2: an exec goes through POST .../exec only (its audit row and alert come first there). Refused before any
+		// limit is taken.
+		if (b.op === "exec") return json(400, { error: 'op "exec" goes through POST /v1/fleet/servers/<job>/exec only' });
+		const limited = takeLimits(o, who, job, false);
+		if (limited) return limited;
 		const queued = o.hub.enqueue(job, b.op, b.args, caller, o.ip);
 		if (queued === "not_watched") return json(409, { error: "this server isn't watched: open its page (POST .../watch) first" });
 		if (queued === "busy") return tooMany(2, "this server already has 8 commands waiting");
@@ -189,4 +234,79 @@ export async function handleRemoteDebug(req: Request, url: URL, path: string, o:
 		if (error instanceof RemoteDebugInputError) return json(400, { error: error.message });
 		throw error;
 	}
+}
+
+/** The per-caller and per-job command limits, and for an exec the exec limit (plans/37: 20 a minute per caller). */
+function takeLimits(o: RemoteDebugHttpOptions, who: string, job: string, exec: boolean): Response | undefined {
+	if (exec && o.limiters.exec && !o.limiters.exec.take(who)) return tooMany(o.limiters.exec.retryAfter(who), "rate limited: too many execs from you this minute");
+	if (!o.limiters.userCommands.take(who)) return tooMany(o.limiters.userCommands.retryAfter(who), "rate limited: too many commands from you this minute");
+	if (!o.limiters.jobCommands.take(job)) return tooMany(o.limiters.jobCommands.retryAfter(job), "rate limited: too many commands to this server this minute");
+	return undefined;
+}
+
+/**
+ * Plans/37 v2 POST /v1/fleet/servers/<job>/exec `{ args, wait? }`: checks the args (shape only; the kernel checks the
+ * signature), takes the limits, writes the append-only audit row and raises the exec alert (o.execAudit; either failing
+ * refuses the exec with 503, before anything is queued), watches the job like the server page does, sends the instant
+ * wake when it isn't polling, queues op `exec` under the audited id and holds up to `wait` s for the answer.
+ * 200 `{ id, state, result?, error? }`; while still queued / sent the CLI polls GET .../commands/<id>.
+ */
+async function exec(req: Request, job: string, caller: Caller, who: string, o: RemoteDebugHttpOptions, extra: string | undefined): Promise<Response> {
+	if (req.method !== "POST" || extra) return json(405, { error: "POST only" });
+	const body = await readJson(req, o, EXEC_BODY_MAX);
+	if (body instanceof Response) return body;
+	if (typeof body !== "object" || body === null || Array.isArray(body)) return json(400, { error: "body: { args, wait? }" });
+	const b = body as { args?: unknown; wait?: unknown };
+	for (const key of Object.keys(b)) if (key !== "args" && key !== "wait") return json(400, { error: `unknown field ${JSON.stringify(key.slice(0, 40))}` });
+	const wait = b.wait ?? 0;
+	if (typeof wait !== "number" || !Number.isInteger(wait) || wait < 0 || wait > EXEC_WAIT_MAX_S) return json(400, { error: `wait: whole seconds, 0-${EXEC_WAIT_MAX_S}` });
+	// The shape first: a refused exec watches nothing, wakes nothing, costs no limit and leaves no audit row.
+	const { args } = checkCommand("exec", b.args);
+	if (!o.execAudit) return json(503, { error: "exec_audit_unavailable: this server can't record execs, so it queues none" });
+	const found = await o.fleet.server(job);
+	if (found.state === "closed" || found.state === "gone" || found.state === "unknown")
+		return json(409, { error: found.state === "closed" ? "this server closed" : found.state === "gone" ? "this server is gone" : "no heartbeat from this JobId", state: found.state });
+	const limited = takeLimits(o, who, job, true);
+	if (limited) return limited;
+	const row = found.server as { branch?: unknown; rules?: unknown } | null;
+	const branch = typeof row?.branch === "string" && row.branch ? row.branch.slice(0, 64) : null;
+	const serverRules = row?.rules === "dev" || row?.rules === "prod" ? row.rules : null;
+	const summary = execAudit(args);
+	const id = o.hub.newCommandId();
+	try {
+		await o.execAudit.queued({
+			id,
+			execId: String(args.id),
+			at: o.hub.now(),
+			who,
+			ip: o.ip,
+			job,
+			branch,
+			rules: args.rules === "dev" ? "dev" : "prod",
+			serverRules,
+			label: summary.label ?? null,
+			h: summary.h,
+			bytes: summary.bytes,
+			timeout: summary.timeout,
+			bytecode: String(args.bytecode),
+		});
+	} catch (error) {
+		// The row may have been written before the alert failed: close it, so the audit shows it never ran.
+		o.execAudit.outcome({ id, job, at: o.hub.now(), outcome: "not_queued", ms: null, signer: null });
+		return json(503, { error: `exec_audit_unavailable: ${(error as Error).message.slice(0, 160)}` });
+	}
+	const before = o.hub.status(job);
+	const status = o.hub.watch(job, caller);
+	if (o.waker && !before.watched && !status.connected) o.waker.wake(job);
+	const queued = o.hub.enqueue(job, "exec", args, caller, o.ip, { ...(branch ? { branch } : {}), exec: { id } });
+	if (queued === "not_watched" || queued === "busy") {
+		o.execAudit.outcome({ id, job, at: o.hub.now(), outcome: "not_queued", ms: null, signer: null });
+		return queued === "busy" ? tooMany(2, "this server already has 8 commands waiting") : json(409, { error: "this server isn't watched" });
+	}
+	let view = queued;
+	if (wait > 0) {
+		o.keepOpen?.(req);
+		view = (await o.hub.waitForAnswer(queued.id, caller, wait * 1000, req.signal)) ?? queued;
+	}
+	return json(200, { id: view.id, state: view.state, ...(view.state === "done" ? { result: view.result } : {}), ...(view.error !== undefined ? { error: view.error } : {}) });
 }

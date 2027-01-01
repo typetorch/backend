@@ -107,18 +107,23 @@ export function createNotifier(options: NotifierOptions): Notifier {
 				return;
 			}
 			const now = clock();
+			// Plans/37 v2: every remote exec is sent (no dedup, no throttle: the exec limits bound them) and doesn't use up the
+			// throttle of the other alerts.
+			const every = alert.code === "exec" && alert.source === "server";
 			const key = `${alert.code}\u0000${alert.branch ?? ""}\u0000${alert.artifact ?? ""}`;
-			if (now - (lastSent.get(key) ?? -Infinity) < dedupMs) {
+			if (!every && now - (lastSent.get(key) ?? -Infinity) < dedupMs) {
 				stats.deduped++;
 				return;
 			}
 			while (sentTimes.length && now - sentTimes[0] > 60_000) sentTimes.shift();
-			if (sentTimes.length >= perMinute) {
+			if (!every && sentTimes.length >= perMinute) {
 				stats.throttled++;
 				return;
 			}
-			lastSent.set(key, now);
-			sentTimes.push(now);
+			if (!every) {
+				lastSent.set(key, now);
+				sentTimes.push(now);
+			}
 			if (lastSent.size > 10_000) for (const [k, t] of lastSent) if (now - t > dedupMs) lastSent.delete(k);
 			chain = chain.then(async () => {
 				try {

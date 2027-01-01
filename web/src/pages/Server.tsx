@@ -18,6 +18,7 @@ import { useCallback, useMemo, useState } from "react";
 import { Link, useParams } from "react-router";
 import { ErrorState, KeyValue, LoadingBlock, PageHeader, Section } from "@/components/common";
 import { HealthBadge, ReasonList, reasonLines } from "@/components/HealthReasons";
+import { ExecBadge, execdTitle, isExecd } from "@/components/ExecBadge";
 import { GeoCredit, isIpEstimate, LocationLabel, networkText } from "@/components/ServerLocation";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -138,6 +139,12 @@ function Header({ job, detail, placeVersion }: { job: string; detail?: FleetServ
 					</KeyValue>
 					<KeyValue label={live ? "Up" : "Ran for"}>{uptime !== undefined && uptime >= 0 ? fmtDuration(uptime) : "–"}</KeyValue>
 					<KeyValue label="Health">{live ? <HealthBadge server={s} /> : <OfflineBadge detail={detail as FleetServerDetail} />}</KeyValue>
+					{s.rules ? <KeyValue label="Rules">{s.rules}</KeyValue> : null}
+					{isExecd(s) ? (
+						<KeyValue label="Remote exec">
+							<ExecBadge server={s} /> <span className="text-xs text-muted-foreground">{s.execRuns} run{s.execRuns === 1 ? "" : "s"}</span>
+						</KeyValue>
+					) : null}
 					<KeyValue label="Place version">{placeVersion ?? "–"}</KeyValue>
 					<KeyValue label="Last heartbeat">{fmtAgo(s.lastSeen)}</KeyValue>
 					<KeyValue label="Type">{s.serverType ?? "–"}</KeyValue>
@@ -166,6 +173,12 @@ function Header({ job, detail, placeVersion }: { job: string; detail?: FleetServ
 				</div>
 			) : null}
 			{s && isIpEstimate(s) ? <GeoCredit geo={detail?.geo} /> : null}
+			{s && isExecd(s) ? (
+				<Alert variant="destructive">
+					<AlertTitle>Remote exec ran on this server</AlertTitle>
+					<AlertDescription>{execdTitle(s)} Every exec is in the exec audit (Audit tab and GET /v1/fleet/exec/audit).</AlertDescription>
+				</Alert>
+			) : null}
 			{s && live && reasonLines(s).length ? (
 				<section aria-label="Why this server needs a look" className="space-y-1">
 					<div className="text-xs font-medium text-muted-foreground">Why it is {s.health && s.health !== "ok" ? s.health : "flagged"}</div>
