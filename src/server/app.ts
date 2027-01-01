@@ -785,7 +785,7 @@ export async function startApp(config: ServerConfig, options: AppOptions = {}): 
 	let legacyAdminUser: SessionUser | undefined;
 	const sessions = new Sessions({ ...(config.adminToken ? { legacyAdminToken: config.adminToken } : {}), legacyTokenUser: () => legacyAdminUser, maxMs: config.sessionMaxMs, file: join(config.dataDir, "sessions.json"), clock });
 	// Plans/38: users, roles, permissions and API keys, all in the fleet SQLite file (roles.ts, keys.ts).
-	const roles = await RoleStore.open(sqlite, clock);
+	const roles = await RoleStore.open(sqlite, clock, log);
 	const users = await UserStore.open(sqlite, roles, clock);
 	const keys = await KeyStore.open(sqlite, roles, clock);
 	await migrateLegacyAccess();
@@ -3670,8 +3670,8 @@ ${goesTo}
 		await mobilePush.sendAlerts(
 			(to): ExpoMessage => ({
 				to,
-				title: `${game.name}: remote exec on ${rules === "prod" ? "a PROD" : "a dev"} server`,
-				body: `${e.who} ran${e.label ? ` "${e.label}"` : " a snippet"} on ${e.job.slice(0, 8)}${e.branch ? ` (${e.branch})` : ""}`.slice(0, 178),
+				title: `${game.name}: remote exec queued on ${rules === "prod" ? "a PROD" : "a dev"} server`,
+				body: `${e.who} queued${e.label ? ` "${e.label}"` : " a snippet"} on ${e.job.slice(0, 8)}${e.branch ? ` (${e.branch})` : ""}`.slice(0, 178),
 				channelId: "alerts",
 				priority: "high",
 				sound: "default",
@@ -4022,6 +4022,17 @@ ${goesTo}
 			);
 		grantable(principal, permsOf(names));
 	};
+	/** Plans/37 v2: whether a key holds fleet:exec through its origin (the env admin key with the admin role; auth.ts). */
+	const execByOrigin = (key: { origin?: string | null; roles: readonly string[] }) => key.origin === "env:admin" && key.roles.includes("admin");
+	/**
+	 * The escalation rule for an existing key: `grantable` on its permissions, and the env admin key (fleet:exec through
+	 * its origin) needs fleet:exec to change, revoke or regenerate.
+	 */
+	const grantableKey = (principal: SignedIn, key: { origin?: string | null; roles: readonly string[]; permissions: readonly Permission[] }) => {
+		if (execByOrigin(key) && !principal.permissions.has("fleet:exec"))
+			throw new RoleError("only the admin token (TYPETORCH_ADMIN_TOKEN from env) or an owner can change, revoke or regenerate the env admin key: it holds fleet:exec (remote exec), and you don't", 403);
+		grantable(principal, key.permissions);
+	};
 	const roleNames = (v: unknown): string[] => (Array.isArray(v) ? v.filter((g): g is string => typeof g === "string") : []);
 	/** The key a caller is (its Bearer, or the key a pasted-key session was made with). */
 	const ownKeyId = (p: SignedIn) => (p.via === "bearer" && p.key ? p.key.id : p.user.kind === "key" ? p.user.id : undefined);
@@ -4053,11 +4064,19 @@ ${goesTo}
 		const body = await accessBody(req, "{ keepOldHours? }");
 		if (body instanceof Response) return body;
 		try {
-			const done = await keys.regenerate(id, body, actorOf(admin).who, (key, hours) => {
-				grantable(admin, key.permissions);
-				// The caller's own key must outlive this answer: if it got lost, the old key still works to try again.
-				if (ownKeyId(admin) === id && hours === 0) throw new RoleError(`this is the key you are using: send keepOldHours (1-${KEEP_OLD_MAX_HOURS}) so it keeps working while you switch, or use another key`, 403);
-			});
+			const done = await keys.regenerate(
+				id,
+				body,
+				actorOf(admin).who,
+				(key, hours) => {
+					grantableKey(admin, key);
+					// The caller's own key must outlive this answer: if it got lost, the old key still works to try again.
+					if (ownKeyId(admin) === id && hours === 0) throw new RoleError(`this is the key you are using: send keepOldHours (1-${KEEP_OLD_MAX_HOURS}) so it keeps working while you switch, or use another key`, 403);
+				},
+				// The env admin key's exec came from its origin, which the new key doesn't have: it keeps it as the exec role
+				// (grantableKey checked the caller holds fleet:exec), so rotating TYPETORCH_ADMIN_TOKEN doesn't lose exec.
+				(key) => (execByOrigin(key) ? [...new Set([...key.roles, "exec"])] : undefined),
+			);
 			rememberMadeKey(done.key);
 			const ended = await endLostAccess();
 			noteAudit(req, { action: "keys.regenerate", details: { id: done.info.id, name: done.info.name, roles: done.info.roles, replaced: id, oldStopsAt: done.stopsAt, ...(ended ? { sessionsEnded: ended } : {}) } });
@@ -4122,7 +4141,7 @@ ${goesTo}
 		try {
 			const current = keys.get(id);
 			if (current) {
-				grantable(admin, current.permissions);
+				grantableKey(admin, current);
 				if (ownKeyId(admin) === id) throw new RoleError("you can't change or revoke the key you are using: use another key", 403);
 				if (method === "DELETE" && current.permissions.includes("access:manage") && !adminKeepsAWayIn({ key: id })) throw new RoleError(NO_WAY_IN, 409);
 			}
@@ -4797,7 +4816,7 @@ ${goesTo}
 				readCapped,
 				keepOpen: (r) => keepOpen.get(r)?.(),
 				ip,
-				...(execAudits ? { execAudit: { queued: execQueued, outcome: (e) => void execAudits.outcome(e).catch((error) => log(`remote exec: the audit outcome of ${e.id} could not be written: ${(error as Error).message.slice(0, 160)}`)) } } : {}),
+				...(execAudits ? { execAudit: { queued: execQueued, outcome: (e) => void execAudits.outcome(e).catch((error) => log(`remote exec: the audit outcome of ${e.id} could not be written: ${(error as Error).message.slice(0, 160)}`)), usage: (who, since) => execAudits.usage(who, since) } } : {}),
 			});
 		}
 		if (path.startsWith("/v1/fleet/")) {

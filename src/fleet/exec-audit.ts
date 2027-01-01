@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS exec_audit (
 	signer TEXT, outcome TEXT, ms INTEGER);
 CREATE UNIQUE INDEX IF NOT EXISTS exec_audit_once ON exec_audit (id, kind);
 CREATE INDEX IF NOT EXISTS exec_audit_job ON exec_audit (job, seq);
+CREATE INDEX IF NOT EXISTS exec_audit_who ON exec_audit (who, at);
 CREATE TRIGGER IF NOT EXISTS exec_audit_no_update BEFORE UPDATE ON exec_audit BEGIN SELECT RAISE(ABORT, 'exec_audit is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS exec_audit_no_delete BEFORE DELETE ON exec_audit BEGIN SELECT RAISE(ABORT, 'exec_audit is append-only'); END;
 `;
@@ -160,6 +161,15 @@ export class ExecAuditStore {
 	async get(id: string): Promise<ExecAuditEntry | undefined> {
 		const row = await this.db.first<Row>(`${SELECT}, q.bytecode ${FROM} AND q.id = ?`, [id]);
 		return row ? { ...entryOf(row), bytecode: row.bytecode ?? "" } : undefined;
+	}
+
+	/**
+	 * What one caller queued since `since` (ms): execs and stored bytecode characters (base64), for the daily quota.
+	 * Every queued row counts, the ones the queue then refused too (they take the same room).
+	 */
+	async usage(who: string, since: number): Promise<{ execs: number; bytes: number }> {
+		const row = await this.db.first<{ n: number; b: number | null }>("SELECT COUNT(*) AS n, SUM(length(bytecode)) AS b FROM exec_audit WHERE kind = 'queued' AND who = ? AND at >= ?", [who, since]);
+		return { execs: Number(row?.n ?? 0), bytes: Number(row?.b ?? 0) };
 	}
 
 	/** Counts for /healthz. */

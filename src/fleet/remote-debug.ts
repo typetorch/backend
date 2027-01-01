@@ -789,15 +789,12 @@ export function execExpiry(createdAt: number, args: Args): number {
 const isRefusal = (v: unknown): v is string => typeof v === "string" && (EXEC_REFUSALS as readonly string[]).includes(v);
 
 /**
- * An ended exec's outcome for the audit: "ok", "error" (the snippet raised; its message is result data and stays out),
- * a refusal code (the kernel answers `{ ok: false, error: <code> }`, as the item or inside the result), "failed" or
- * "expired".
+ * An ended exec's outcome for the audit: "ok" or "error" for an answered one (the snippet ran; whether it raised, its
+ * message is result data and stays out, and whatever it returned can't pose as a refusal), a refusal code only from a
+ * failed item (the kernel refuses with `{ id, ok: false, error: <code> }`), else "failed", or "expired".
  */
 function execOutcome(c: Command): string {
 	if (c.state === "expired") return "expired";
 	if (c.state === "failed") return isRefusal(c.error) ? c.error : "failed";
-	const r = c.result;
-	if (!isRecord(r)) return "failed";
-	if (r.ok === true) return "ok";
-	return isRefusal(r.error) ? r.error : "error";
+	return isRecord(c.result) && c.result.ok === true ? "ok" : "error";
 }

@@ -1630,7 +1630,7 @@ export class FleetService {
 		return this.addAlert({
 			level: e.rules === "prod" ? "critical" : "info",
 			code: "exec",
-			message: `remote exec${label} (${e.bytes} B, h=${e.h.slice(0, 8)}) queued by ${e.who} on ${e.rules} server ${e.job}${e.branch ? ` (branch ${e.branch})` : ""}: it runs with full trust; soft-shut-down the server when done if it is prod`.slice(0, 500),
+			message: `remote exec${label} (${e.bytes} B, h=${e.h.slice(0, 8)}) queued by ${e.who} on ${e.rules} server ${e.job}${e.branch ? ` (branch ${e.branch})` : ""}: if the kernel accepts it, it runs with full trust; soft-shut-down the server when done if it is prod`.slice(0, 500),
 			job: e.job,
 			branch: e.branch,
 			artifact: null,

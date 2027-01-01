@@ -225,7 +225,8 @@ describe("keys saved from the environment, over restarts", () => {
 		// The only admin key, regenerating itself: with time to switch.
 		expect((await s.call(`/v1/admin/keys/${oldId}/regenerate`, init("POST", ADMIN, {}))).status).toBe(403);
 		const made = await s.regenerate(oldId, ADMIN, { keepOldHours: 2 });
-		expect(made).toMatchObject({ name: "admin", roles: ["admin"], replaced: { id: oldId, name: "admin (from env)", origin: "env:admin", env: "TYPETORCH_ADMIN_TOKEN" } });
+		// Plans/37 v2: the env key's remote exec came from its origin; the new key keeps it as the exec role.
+		expect(made).toMatchObject({ name: "admin", roles: ["admin", "exec"], replaced: { id: oldId, name: "admin (from env)", origin: "env:admin", env: "TYPETORCH_ADMIN_TOKEN" } });
 		expect(made.note).toContain("TYPETORCH_ADMIN_TOKEN");
 		expect(made.note).not.toContain("ttk_");
 		expect((await s.keys(made.key)).find((k) => k.id === made.id)?.origin).toBeUndefined();

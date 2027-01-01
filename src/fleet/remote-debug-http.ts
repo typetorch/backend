@@ -32,12 +32,22 @@ import { callerKey, checkCommand, EXEC_ARGS_MAX, execAudit, RemoteDebugInputErro
 import type { RemoteDebugWaker } from "./remote-debug-wake.ts";
 import type { ExecOutcome, ExecQueued } from "./exec-audit.ts";
 
-/** POST /v1/fleet/results at most (each result is at most 256 KB of JSON text; the kernel sends 200 KB at most). */
-export const RESULTS_BODY_MAX = 512 * 1024;
+/**
+ * POST /v1/fleet/results at most: a POST carries several answers, each at most RESULT_MAX (256 KB of JSON text; the
+ * kernel refuses more than 200 KB itself), so 1 MB holds four full ones plus their envelopes.
+ */
+export const RESULTS_BODY_MAX = 1024 * 1024;
 /** POST .../commands at most. */
 const COMMAND_BODY_MAX = 32 * 1024;
 /** Plans/37: POST .../exec at most: the args cap and room for the rest. */
 export const EXEC_BODY_MAX = EXEC_ARGS_MAX + 4 * 1024;
+/**
+ * Plans/37 v2: execs per caller per UTC day, and their stored bytecode (base64 characters), checked before the audit
+ * row is written (429 exec_quota): the audit is never pruned, so this bounds how fast one caller can grow it.
+ */
+export const EXEC_DAY_MAX = 200;
+export const EXEC_DAY_BYTES = 20 * 1024 * 1024;
+const DAY_MS = 86_400_000;
 /** Plans/37: the longest POST .../exec holds for the answer, seconds. */
 export const EXEC_WAIT_MAX_S = 45;
 const JOB_PATTERN = /^[A-Za-z0-9_.:{}-]{1,64}$/;
@@ -105,7 +115,7 @@ export interface RemoteDebugHttpOptions {
 	 * bytecode) and raises the alert; when it throws the exec is refused with 503 and never queued. `outcome` records an
 	 * exec that was audited but then not queued. Without it, every exec is refused (503): nothing runs unaudited.
 	 */
-	execAudit?: { queued(e: ExecQueued): Promise<void>; outcome(e: ExecOutcome): void };
+	execAudit?: { queued(e: ExecQueued): Promise<void>; outcome(e: ExecOutcome): void; usage(who: string, since: number): Promise<{ execs: number; bytes: number }> };
 }
 
 function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
@@ -266,6 +276,21 @@ async function exec(req: Request, job: string, caller: Caller, who: string, o: R
 	const found = await o.fleet.server(job);
 	if (found.state === "closed" || found.state === "gone" || found.state === "unknown")
 		return json(409, { error: found.state === "closed" ? "this server closed" : found.state === "gone" ? "this server is gone" : "no heartbeat from this JobId", state: found.state });
+	// The daily quota before the minute limits (a refused exec costs none) and before the audit row.
+	const now = o.hub.now();
+	const day = now - (now % DAY_MS);
+	let used: { execs: number; bytes: number };
+	try {
+		used = await o.execAudit.usage(who, day);
+	} catch (error) {
+		return json(503, { error: `exec_audit_unavailable: ${(error as Error).message.slice(0, 160)}` });
+	}
+	if (used.execs + 1 > EXEC_DAY_MAX || used.bytes + String(args.bytecode).length > EXEC_DAY_BYTES)
+		return json(
+			429,
+			{ error: `exec_quota: at most ${EXEC_DAY_MAX} execs or ${EXEC_DAY_BYTES / 1024 / 1024} MB of bytecode per caller per UTC day (you have ${used.execs}, ${Math.ceil(used.bytes / 1024)} KB); it resets at 00:00 UTC` },
+			{ "retry-after": String(Math.max(1, Math.ceil((day + DAY_MS - now) / 1000))) },
+		);
 	const limited = takeLimits(o, who, job, true);
 	if (limited) return limited;
 	const row = found.server as { branch?: unknown; rules?: unknown } | null;

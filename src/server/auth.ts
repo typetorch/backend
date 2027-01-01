@@ -509,8 +509,9 @@ export class Auth {
 	 * e.g. a custom role with settings:write only).
 	 */
 	keyPrincipal(key: CallerKey): Principal {
-		// Plans/37 v2: the admin token holds fleet:exec on top of its admin role (no admin `ttk_` key does).
-		const grants = key.origin === "env:admin" ? withExec(this.grants(key.roles)) : this.grants(key.roles);
+		// Plans/37 v2: the admin token (saved from TYPETORCH_ADMIN_TOKEN, still holding the admin role) holds fleet:exec on
+		// top of it; no admin `ttk_` key does.
+		const grants = key.origin === "env:admin" && key.roles.includes("admin") ? withExec(this.grants(key.roles)) : this.grants(key.roles);
 		const held = [...grants.permissions];
 		if (held.length && held.every((p) => p === "ingest:write")) return { role: "game", via: "bearer", key, ...grants };
 		if (held.every((p) => p === "identity:resolve" || p === "players:read")) return { role: "lookup", via: "bearer", key, ...grants };

@@ -25,9 +25,11 @@ import {
 } from "../src/fleet/remote-debug.ts";
 import type { Alert } from "../src/fleet/service.ts";
 import { parseAlert, parseHeartbeat } from "../src/fleet/service.ts";
+import { KeyStore } from "../src/server/keys.ts";
 import { EXPO_PUSH_URL } from "../src/server/mobile-push.ts";
 import { openApiSpec } from "../src/server/openapi.ts";
 import { ADMIN_PERMISSIONS, BUILTIN_ROLES, legacyRole, legacyRoleFor, PERMISSIONS, ruleFor } from "../src/server/permissions.ts";
+import { RoleStore, UserStore } from "../src/server/roles.ts";
 import { ADMIN, API, asJson, bearer, harness, post, setOwners, T0, type Harness } from "./harness.ts";
 
 const JOB = "7d1e0c2a-2222-4b3c-8d4e-abcdefabcdef";
@@ -148,7 +150,7 @@ describe("op exec: the hub", () => {
 		const hub = new RemoteDebugHub({ clock: () => T0, execFinished: (e) => finished.push(e) });
 		const t = { kind: "token" as const };
 		hub.watch(JOB, t);
-		for (let i = 1; i <= 7; i++) hub.enqueue(JOB, "exec", execArgs(), t, "", { exec: { id: `o${i}` } });
+		for (let i = 1; i <= 8; i++) hub.enqueue(JOB, "exec", execArgs(), t, "", { exec: { id: `o${i}` } });
 		await hub.poll(JOB, 0);
 		hub.complete(JOB, [
 			{ id: "o1", ok: true, json: JSON.stringify({ ok: true, returns: [RESULT_MARKER], output: [], ms: 12, signer: "a1b2c3d4" }), ms: 14 },
@@ -158,6 +160,8 @@ describe("op exec: the hub", () => {
 			{ id: "o5", ok: false, error: "keys_pending" },
 			{ id: "o6", ok: false, error: `weird ${RESULT_MARKER}`, signer: "NOT-HEX!" },
 			{ id: "o7", ok: true, json: JSON.stringify({ ok: true, signer: "toolongsigner" }) },
+			// A snippet ending error("signature", 0) answers a result that reads like a refusal: it ran, so it's "error".
+			{ id: "o8", ok: true, json: JSON.stringify({ ok: false, error: "signature", ms: 3 }) },
 		]);
 		const byId = Object.fromEntries(finished.map((e) => [e.id, [e.outcome, e.ms, e.signer]]));
 		expect(byId).toEqual({
@@ -168,10 +172,11 @@ describe("op exec: the hub", () => {
 			o5: ["keys_pending", null, null],
 			o6: ["failed", null, null],
 			o7: ["ok", null, null],
+			o8: ["error", 3, null],
 		});
 		expect(JSON.stringify(finished)).not.toContain(RESULT_MARKER);
 		expect(JSON.stringify(hub.auditLog(50))).not.toContain(RESULT_MARKER);
-		expect(hub.execStats).toMatchObject({ queued: 7, ok: 2, error: 1, refused: 3, failed: 1 });
+		expect(hub.execStats).toMatchObject({ queued: 8, ok: 2, error: 2, refused: 3, failed: 1 });
 	});
 });
 
@@ -444,8 +449,63 @@ describe("POST /v1/fleet/servers/<job>/exec", () => {
 			db.exec("ALTER TABLE exec_audit_moved RENAME TO exec_audit");
 			db.close();
 		}
+		// The quota read works but the row can't be written: the same.
+		const db2 = new Database(join(h.dir, "fleet.sqlite"));
+		db2.exec("CREATE TRIGGER exec_audit_test_block BEFORE INSERT ON exec_audit WHEN NEW.kind = 'queued' BEGIN SELECT RAISE(ABORT, 'disk full (test)'); END");
+		try {
+			const res = await exec(ADMIN, { args: execArgs() });
+			expect(res.status).toBe(503);
+			expect((await asJson(res)).error).toBe("exec_audit_unavailable: disk full (test)");
+			expect(await drain()).toEqual([]);
+		} finally {
+			db2.exec("DROP TRIGGER exec_audit_test_block");
+			db2.close();
+		}
 		expect((await exec(ADMIN, { args: execArgs() })).status).toBe(200);
 		await drain();
+	});
+
+	test("the daily quota: 200 execs or 20 MB of bytecode per caller per UTC day, checked before the audit row", async () => {
+		const mint = async (name: string) => (await asJson(await h.call("/v1/admin/keys", post(ADMIN, { name, roles: ["exec"] })))).key as string;
+		const whoOf = async (token: string) => {
+			const r = await asJson(await exec(token, { args: execArgs() }));
+			await drain();
+			return auditRows().find((row) => row.id === r.id && row.kind === "queued")?.who as string;
+		};
+		const fill = (who: string, rows: number, bytecode = "QQ==") => {
+			const db = new Database(join(h.dir, "fleet.sqlite"));
+			try {
+				const insert = db.prepare("INSERT INTO exec_audit (kind, id, at, who, job, bytecode) VALUES ('queued', ?, ?, ?, ?, ?)");
+				for (let i = 0; i < rows; i++) insert.run(`fill-${who}-${i}-${bytecode.length}`, h.now(), who, JOB, bytecode);
+			} finally {
+				db.close();
+			}
+		};
+		const quotaRows = () => auditRows().filter((row) => row.kind === "queued").length;
+		// Count: this caller has 1 (the probe) + 198 = 199 today; the 200th goes, the 201st is refused.
+		const counted = await mint("quota-count");
+		const who = await whoOf(counted);
+		fill(who, 198);
+		expect((await exec(counted, { args: execArgs() })).status).toBe(200);
+		await drain();
+		const before = quotaRows();
+		const refused = await exec(counted, { args: execArgs() });
+		expect(refused.status).toBe(429);
+		expect((await asJson(refused)).error).toStartWith("exec_quota: at most 200 execs or 20 MB of bytecode per caller per UTC day (you have 200,");
+		// T0 is 12:00 UTC: it resets in 12 hours.
+		expect(refused.headers.get("retry-after")).toBe(String(12 * 3600));
+		expect(quotaRows()).toBe(before);
+		expect(await drain()).toEqual([]);
+		// Another caller isn't affected.
+		expect((await exec(ADMIN, { args: execArgs() })).status).toBe(200);
+		await drain();
+		// Bytes: 20 MB of stored bytecode already today refuses the next, whatever the count.
+		const heavy = await mint("quota-bytes");
+		const heavyWho = await whoOf(heavy);
+		fill(heavyWho, 1, "x".repeat(20 * 1024 * 1024 - 8));
+		const big = await exec(heavy, { args: execArgs() });
+		expect(big.status).toBe(429);
+		expect((await asJson(big)).error).toContain("(you have 2,");
 	});
 
 	test("an alert on every exec: prod critical, dev info; two in a minute on one branch = two webhook posts and two pushes", async () => {
@@ -475,6 +535,10 @@ describe("POST /v1/fleet/servers/<job>/exec", () => {
 		expect(webhook).toHaveLength(3);
 		expect(pushes).toHaveLength(4);
 		expect(pushes[0]).toMatchObject({ channelId: "alerts", data: { kind: "exec", job: JOB, rules: "prod" } });
+		// It fires at queue time: the text says queued, never ran.
+		expect(pushes[0].title).toContain("remote exec queued on a PROD server");
+		expect(pushes[0].body).toMatch(/ queued /);
+		expect(JSON.stringify(pushes)).not.toMatch(/\bran\b/);
 		expect(pushes.find((p) => p.data.job === DEV_JOB)?.data.rules).toBe("dev");
 	});
 
@@ -519,5 +583,89 @@ describe("POST /v1/fleet/servers/<job>/exec", () => {
 		expect((await exec(ADMIN, { args: execArgs() }, "limit-job")).status).toBe(200);
 		await drain("limit-job");
 		h.setNow(T0);
+	});
+});
+
+describe("the env admin key (TYPETORCH_ADMIN_TOKEN) and fleet:exec", () => {
+	let h: Harness;
+	const OWNER = 5151;
+	let adminKey = "";
+	let envId = "";
+	const XT = { "x-typetorch": "1" };
+	const owner = () => ({ cookie: `tt_session=${h.app.sessions.create({ kind: "roblox", userId: OWNER, name: `User${OWNER}` }, "admin")}`, ...XT });
+	const send = (headers: Record<string, string>, path: string, method: string, body?: unknown) =>
+		h.call(path, { method, headers: { "content-type": "application/json", ...headers }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+	const perms = async (token: string): Promise<string[]> => (await asJson(await h.call("/v1/auth/me", { headers: bearer(token) }))).permissions;
+
+	beforeAll(async () => {
+		h = await harness({ TYPETORCH_PARTS: "fleet" });
+		expect(await setOwners(h, [OWNER])).toBe(200);
+		const made = await h.call("/v1/admin/keys", post(ADMIN, { name: "admin-key", roles: ["admin"] }));
+		adminKey = (await asJson(made)).key;
+		const list = (await asJson(await h.call("/v1/admin/keys", { headers: bearer(ADMIN) }))).keys as { id: string; origin?: string }[];
+		envId = list.find((k) => k.origin === "env:admin")?.id ?? "";
+		expect(envId).toMatch(/^[0-9a-z]{10}$/);
+	});
+	afterAll(() => h.close());
+
+	test("an admin API key can't change, revoke or regenerate it (it holds fleet:exec)", async () => {
+		const message = /^only the admin token \(TYPETORCH_ADMIN_TOKEN from env\) or an owner can change, revoke or regenerate the env admin key/;
+		for (const [method, path, body] of [
+			["PATCH", `/v1/admin/keys/${envId}`, { roles: ["viewer"] }],
+			["DELETE", `/v1/admin/keys/${envId}`, undefined],
+			["POST", `/v1/admin/keys/${envId}/regenerate`, { keepOldHours: 1 }],
+		] as const) {
+			const r = await send(bearer(adminKey), path, method, body);
+			expect(r.status).toBe(403);
+			expect((await asJson(r)).error).toMatch(message);
+		}
+		expect(await perms(ADMIN)).toContain("fleet:exec");
+	});
+
+	test("it holds fleet:exec only while it has the admin role", async () => {
+		expect((await send(owner(), `/v1/admin/keys/${envId}`, "PATCH", { roles: ["viewer"] })).status).toBe(200);
+		expect(await perms(ADMIN)).not.toContain("fleet:exec");
+		expect((await send(owner(), `/v1/admin/keys/${envId}`, "PATCH", { roles: ["admin"] })).status).toBe(200);
+		expect(await perms(ADMIN)).toContain("fleet:exec");
+	});
+
+	test("regenerated by a fleet:exec holder, the new key keeps exec as the exec role", async () => {
+		const r = await send(owner(), `/v1/admin/keys/${envId}/regenerate`, "POST", { keepOldHours: 1 });
+		expect(r.status).toBe(201);
+		const done = await asJson(r);
+		expect(done.roles).toEqual(["admin", "exec"]);
+		expect(done.permissions).toContain("fleet:exec");
+		expect(await perms(done.key)).toContain("fleet:exec");
+	});
+});
+
+describe("a custom role named exec from before", () => {
+	test("is renamed exec-custom-<date> with its users and keys at start, logged; nobody gains fleet:exec", async () => {
+		const db = wrapSync(new Database(":memory:"));
+		const roles = await RoleStore.open(db, () => T0);
+		await UserStore.open(db, roles, () => T0);
+		const keys = await KeyStore.open(db, roles, () => T0);
+		const made = await keys.create({ name: "old-exec-key", roles: ["viewer"] }, "test", () => {});
+		// What a build before plans/37 v2 could hold: a custom role "exec", a user and a key in it.
+		await db.run(`INSERT INTO roles VALUES ('exec', 'my exec role', '["explorer:read"]', 1, 'x', 1)`);
+		await db.run(`INSERT INTO users VALUES (9191, '["exec"]', 'explorer', '', 1, 'x')`);
+		await db.run(`UPDATE api_keys SET roles = '["viewer","exec"]' WHERE id = ?`, [made.info.id]);
+
+		const lines: string[] = [];
+		const again = await RoleStore.open(db, () => T0, (line) => lines.push(line));
+		const users = await UserStore.open(db, again, () => T0);
+		const keys2 = await KeyStore.open(db, again, () => T0);
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).toStartWith('WARNING: a custom role named "exec" existed');
+		expect(lines[0]).toContain('renamed "exec-custom-20261009"');
+		expect(lines[0]).toContain("1 user(s) and 1 key(s)");
+		expect(again.get("exec-custom-20261009")).toMatchObject({ description: "my exec role", permissions: ["explorer:read"], builtIn: false });
+		expect(again.get("exec")).toMatchObject({ builtIn: true, permissions: ["fleet:exec"] });
+		expect(users.get(9191)?.roles).toEqual(["exec-custom-20261009"]);
+		expect(keys2.get(made.info.id)).toMatchObject({ roles: ["viewer", "exec-custom-20261009"] });
+		expect(keys2.get(made.info.id)?.permissions).not.toContain("fleet:exec");
+		// Once: the next start finds nothing to rename.
+		await RoleStore.open(db, () => T0, (line) => lines.push(line));
+		expect(lines).toHaveLength(1);
 	});
 });

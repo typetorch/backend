@@ -2675,7 +2675,7 @@ prevention, the same as deploys.
 
 | Endpoint | Permission | Body / answer |
 |---|---|---|
-| `POST /v1/fleet/servers/<jobId>/exec` | `fleet:exec` | `{ args, wait?: 0-45 }` -> `200 { id, state, result?, error? }`: audits, alerts, watches the job, sends the instant wake, queues, holds up to `wait` s; still `queued` / `sent`: poll `GET .../commands/<id>`. `400` bad args, `409` a closed, gone or unknown server, `429` limits, `503 exec_audit_unavailable` when the audit row or the alert can't be written (nothing queued) |
+| `POST /v1/fleet/servers/<jobId>/exec` | `fleet:exec` | `{ args, wait?: 0-45 }` -> `200 { id, state, result?, error? }`: audits, alerts, watches the job, sends the instant wake, queues, holds up to `wait` s; still `queued` / `sent`: poll `GET .../commands/<id>`. `400` bad args, `409` a closed, gone or unknown server, `429` limits (and `exec_quota`: 200 execs or 20 MB of bytecode per caller per UTC day), `503 exec_audit_unavailable` when the audit row or the alert can't be written (nothing queued) |
 | `GET /v1/fleet/exec/audit?job=&before=&limit=` | `fleet:debug` + `sensitive:read` | `{ entries, next }`, newest first, without the bytecode |
 | `GET /v1/fleet/exec/audit/<id>` | `fleet:debug` + `sensitive:read` | one entry with its `bytecode` (base64) |
 
@@ -2684,19 +2684,27 @@ prevention, the same as deploys.
   characters, no control characters }`; unknown keys refused (a v1 request with `v: 1` or `sigF` is a 400); args at
   most 128 KB (the other ops keep 16 KB).
 - **POST .../exec is the only way in**: `POST .../commands { op: "exec" }` answers 400 before any limit is taken.
-- Who: `fleet:exec` (see [Permissions](#permissions-roles-and-users)): the admin token, an owner's browser session, or
-  an API key with the `exec` role (or a role that lists it). Such a key reads the targeted server's row and state (no
+- Who: `fleet:exec` (see [Permissions](#permissions-roles-and-users)): the admin token (the key saved from
+  `TYPETORCH_ADMIN_TOKEN`, while it keeps the `admin` role), an owner's browser session, or an API key with the `exec`
+  role (or a role that lists it). Only a caller holding `fleet:exec` may give or take away the `admin` role on a user,
+  or change, revoke or regenerate the env admin key; regenerating it gives the new key the roles `admin` + `exec`, so
+  rotating `TYPETORCH_ADMIN_TOKEN` keeps exec. A custom role named `exec` from before this build is renamed
+  `exec-custom-<date>` at start (with its users and keys, logged as a WARNING), so nobody gains exec through the name. Such a key reads the targeted server's row and state (no
   addresses, no history) so the CLI can sign the right rules, and only its own execs' answers.
 - Expiry: picked up within 30 s; once sent it expires at queued + 30 s + `timeout` + 15 s. The answer (the kernel's
   `{ ok, returns, output, error?, traceback?, ms, interrupts, engine, signer, truncated?, notes? }`) is kept 3 minutes
   in memory like every remote-debug answer; never on disk.
 - Limits: 20 execs a minute per caller, on top of the command limits (the kernel: one at a time, 6 a minute per server).
+  **Daily quota**: at most 200 execs or 20 MB of bytecode (as stored, base64) per caller per UTC day, counted from the
+  audit's `queued` rows (so it holds across restarts and deploys) and checked before the row is written: `429
+  exec_quota: ...` with `Retry-After` until 00:00 UTC. It bounds how fast one caller can grow the never-pruned audit.
 - **The exec audit** (`exec_audit` in the fleet SQLite file): a `queued` row is written, with the FULL bytecode, before
   the server can pick the command up (if that write fails, the exec is refused with 503 and never queued): time, who
   (`roblox:<UserId>`, `token`, `key:<id>`), address, JobId, branch, the rules it was signed for and the rules the
-  server's row said, label, hash, size, timeout. When it ends an `outcome` row follows: `ok`, `error` (the snippet
-  raised; its message is not kept), a kernel refusal code (`disabled`, `rules`, `rules_mismatch`, `keys_pending`,
-  `signature`, `replay`, ...), `failed`, `expired` or `not_queued`; the run time; the **signer's fingerprint** the kernel
+  server's row said, label, hash, size, timeout. When it ends an `outcome` row follows: `ok` or `error` when the
+  snippet ran (it raised; its message is not kept, and whatever it returned never reads as a refusal), a kernel refusal
+  code only when the kernel refused the item (`disabled`, `rules`, `rules_mismatch`, `keys_pending`, `signature`,
+  `replay`, ...), `failed`, `expired` or `not_queued`; the run time; the **signer's fingerprint** the kernel
   reported (8 hex, on a result or a refusal after the signature verified). Append-only: SQLite triggers abort every
   UPDATE and DELETE on the table, nothing rotates or prunes it, no route writes it. (Someone with the server's disk can
   still edit the file; this keeps the backend and its bugs from losing the record.) Never the result or the output.
@@ -2706,7 +2714,7 @@ prevention, the same as deploys.
   (prod unless both the signed request and the server's row say dev; a row without `rules` is an older kernel: prod),
   `info` for dev. It goes to the Fleet page and stream, the webhook (never deduped or throttled; the webhook's level
   filter still applies, `critical` by default, so add `info` to `alertWebhookLevels` to hear dev execs there) and a push
-  to every phone with alert pushes on (`data.kind: "exec"`).
+  to every phone with alert pushes on (`data.kind: "exec"`). It fires when the exec is queued, before the kernel answers, so its text says "queued".
 - **Heartbeat `rules` and `xr`** (kernel 0.6.0): the rules the kernel enforces (`"dev"` / `"prod"`) and the exec runs on
   the server are kept on its row as `rules` and `execRuns` (`xr` never goes down while the server lives; a heartbeat
   without them keeps them). `x` stays the A/B experiment flag. A server with `execRuns > 0` is "exec'd": the Fleet list
