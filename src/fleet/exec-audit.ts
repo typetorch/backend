@@ -164,7 +164,7 @@ export class ExecAuditStore {
 	}
 
 	/**
-	 * What one caller queued since `since` (ms): execs and stored bytecode characters (base64), for the daily quota.
+	 * What one caller queued since `since` (ms): execs and decoded bytecode bytes (the `bytes` column), for the daily quota.
 	 * Every queued row counts, the ones the queue then refused too (they take the same room).
 	 */
 	async usage(who: string, since: number): Promise<{ execs: number; bytes: number }> {

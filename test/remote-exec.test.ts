@@ -500,7 +500,7 @@ describe("POST /v1/fleet/servers/<job>/exec", () => {
 		// Another caller isn't affected.
 		expect((await exec(ADMIN, { args: execArgs() })).status).toBe(200);
 		await drain();
-		// Bytes: 20 MB of stored bytecode already today refuses the next, whatever the count.
+		// Bytes: 20 MB of (decoded) bytecode already today refuses the next, whatever the count.
 		const heavy = await mint("quota-bytes");
 		const heavyWho = await whoOf(heavy);
 		fill(heavyWho, 1, 20 * 1024 * 1024 - 2);
