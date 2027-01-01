@@ -33,9 +33,11 @@ describe("the route table", () => {
 	test("permissions have descriptions; built-in roles name real permissions; admin holds them all; admin and fleet are fixed", () => {
 		for (const p of PERMISSIONS) expect(PERMISSION_INFO[p].length).toBeGreaterThan(10);
 		for (const g of BUILTIN_ROLES) for (const p of g.permissions) expect(PERMISSIONS).toContain(p);
-		expect(BUILTIN_ROLES.find((g) => g.name === "admin")?.permissions).toEqual(PERMISSIONS);
+		// Plans/37 v2: admin holds every permission but fleet:exec (in no role by default; the exec role is only it).
+		expect(BUILTIN_ROLES.find((g) => g.name === "admin")?.permissions).toEqual(PERMISSIONS.filter((p) => p !== "fleet:exec"));
 		expect(BUILTIN_ROLES.find((g) => g.name === "fleet")?.permissions).toEqual(["ingest:write"]);
-		expect(BUILTIN_ROLES.filter((g) => !g.editable).map((g) => g.name)).toEqual(["admin", "fleet"]);
+		expect(BUILTIN_ROLES.find((g) => g.name === "exec")?.permissions).toEqual(["fleet:exec"]);
+		expect(BUILTIN_ROLES.filter((g) => !g.editable).map((g) => g.name)).toEqual(["admin", "fleet", "exec"]);
 		// The read-only cap is fixed in code, not the (editable) viewer role.
 		expect([...READ_ONLY_PERMISSIONS].sort()).toEqual(["analytics:sql", "explorer:read"]);
 	});

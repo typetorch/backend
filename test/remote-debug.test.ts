@@ -238,8 +238,10 @@ describe("expiry, memory only, audit", () => {
 		h.setNow(T0);
 	});
 
-	test("results bodies are capped", async () => {
-		expect((await results(JOB, [{ id: "x", ok: true, json: "x".repeat(600 * 1024) }])).status).toBe(413);
+	test("results bodies are capped at 1 MB: four near-full answers fit, more doesn't", async () => {
+		const four = Array.from({ length: 4 }, (_, i) => ({ id: `x${i}`, ok: true, json: "x".repeat(250 * 1024) }));
+		expect((await results(JOB, four)).status).not.toBe(413);
+		expect((await results(JOB, [{ id: "x", ok: true, json: "x".repeat(1100 * 1024) }])).status).toBe(413);
 	});
 });
 

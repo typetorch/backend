@@ -129,7 +129,7 @@ describe("permissions: users, roles, API keys, escalation", () => {
 		expect((await h.call("/v1/admin/roles/deployers", { ...call("PATCH", ADMIN, { permissions: ["explorer:read"] }), ip: ip() })).status).toBe(200);
 		expect((await as(deployer.body.key, "/v1/admin/settings", call("PATCH", deployer.body.key, { ipPerMinute: 6000 }))).status).toBe(403);
 		const list = await asJson(await as(ADMIN, "/v1/admin/roles"));
-		expect(list.roles.map((g: { name: string }) => g.name)).toEqual(["admin", "fleet", "viewer", "analyst", "support", "lookup", "deployers"]);
+		expect(list.roles.map((g: { name: string }) => g.name)).toEqual(["admin", "fleet", "viewer", "analyst", "support", "lookup", "exec", "deployers"]);
 		expect(list.roles.find((g: { name: string }) => g.name === "deployers").keys).toBe(1);
 		expect(list.permissions.length).toBe(PERMISSIONS.length);
 		expect((await h.call("/v1/admin/roles/deployers", { ...call("DELETE", ADMIN), ip: ip() })).status).toBe(409);
@@ -178,9 +178,13 @@ describe("permissions: users, roles, API keys, escalation", () => {
 		expect((await asJson(await as(ADMIN, "/v1/admin/users"))).users.some((u: { userId: number }) => u.userId === NEW)).toBe(false);
 		// GET keeps answering the last list the CLI sent (released CLIs read it).
 		expect(await asJson(await as(ADMIN, "/v1/access"))).toEqual(before);
-		// What the new CLI does instead, with an admin API key: add the owner once.
+		// What the new CLI does instead: add the owner once. An owner's session holds fleet:exec (plans/37 v2), so an
+		// admin API key (no fleet:exec) can't make one; the admin token (TYPETORCH_ADMIN_TOKEN from env) can.
 		const admin = await key("owner-adder", ["admin"]);
-		const added = await h.call("/v1/admin/users", { ...call("POST", admin.body.key, { userId: NEW, roles: ["admin"], note: "owner from typetorch.json" }), ip: ip() });
+		const refused = await h.call("/v1/admin/users", { ...call("POST", admin.body.key, { userId: NEW, roles: ["admin"], note: "owner from typetorch.json" }), ip: ip() });
+		expect(refused.status).toBe(403);
+		expect((await asJson(refused)).error).toContain("fleet:exec");
+		const added = await h.call("/v1/admin/users", { ...call("POST", ADMIN, { userId: NEW, roles: ["admin"], note: "owner from typetorch.json" }), ip: ip() });
 		expect(added.status).toBe(201);
 		expect((await asJson(added)).user).toMatchObject({ userId: NEW, roles: ["admin"] });
 		// Rollback (SC10): access.json's owners (what a build before roles makes admin) are the users holding every

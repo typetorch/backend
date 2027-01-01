@@ -146,8 +146,11 @@ describe("env tokens become API key records", () => {
 	test("an admin API key keeps a way in: the last key or user with access:manage can't be revoked or removed", async () => {
 		const s = await start(dataDir(), { TYPETORCH_ADMIN_TOKEN: ADMIN });
 		try {
-			const made = (await (await s.call("/v1/admin/keys", { method: "POST", headers: { "content-type": "application/json", ...s.bearer(ADMIN) }, body: JSON.stringify({ name: "ops", roles: ["admin"] }) })).json()) as { id: string; key: string };
+			const made = (await (await s.call("/v1/admin/keys", { method: "POST", headers: { "content-type": "application/json", ...s.bearer(ADMIN) }, body: JSON.stringify({ name: "ops", roles: ["admin", "exec"] }) })).json()) as { id: string; key: string };
 			const envAdmin = ((await s.keys(ADMIN)).find((k) => k.origin === "env:admin") as { id: string }).id;
+			// Plans/37 v2: the env key holds fleet:exec, so only a caller holding it may revoke it (an admin-only key: 403).
+			const adminOnly = (await (await s.call("/v1/admin/keys", { method: "POST", headers: { "content-type": "application/json", ...s.bearer(ADMIN) }, body: JSON.stringify({ name: "ops-no-exec", roles: ["admin"] }) })).json()) as { key: string };
+			expect((await s.call(`/v1/admin/keys/${envAdmin}`, { method: "DELETE", headers: s.bearer(adminOnly.key) })).status).toBe(403);
 			// Another admin key exists: the env one can go.
 			expect((await s.call(`/v1/admin/keys/${envAdmin}`, { method: "DELETE", headers: s.bearer(made.key) })).status).toBe(200);
 			expect(await s.admin(ADMIN)).toBe(401);

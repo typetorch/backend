@@ -487,7 +487,8 @@ clients.
 | `notify:manage` | the `/v1/notify/*` admin routes (config, status, keys, test, send), the `notify.*` runtime settings |
 | `maps:manage` | map and animation exports, map overrides |
 | `queries:write` | saved queries: create, edit, delete |
-| `fleet:debug` | remote debug: watch, commands, streams, the live map, the debug audit |
+| `fleet:debug` | remote debug: watch, commands, streams, the live map, the debug audit (and, with `sensitive:read`, the [exec audit](#remote-exec)) |
+| `fleet:exec` | [remote exec](#remote-exec): `POST /v1/fleet/servers/<jobId>/exec`, that server's row (`GET /v1/fleet/servers/<jobId>`: row and state only) and its own execs' answers (`GET .../commands/<id>`). **In no role by default, not even admin**: the admin token and owners' browser sessions hold it on top of the admin role; an API key only through a role that lists it (the built-in `exec` role) |
 | `players:ban` | ban and unban players: `POST /v1/players/:pid/ban\|unban` |
 | `data:manage` | erasure, the identity backfill, exports (an API key as a Bearer only), backups, the migration, `/v1/admin/stats`, the retention runtime settings |
 | `access:manage` | API keys, roles, users, every mobile app token, `GET /v1/access`, the sign-in runtime settings (`tokenLogin`, `adminAllowIps`) and the key settings (`keys.ratePerMinute`, `players.supportEvents`) |
@@ -504,12 +505,18 @@ these permissions and may be edited (their description stays):
 
 | Role | Permissions (default) | Editable | Who has it |
 |---|---|---|---|
-| `admin` | all | no | admin keys ("admin (from env)" among them), owners |
+| `admin` | all but `fleet:exec` | no | admin keys ("admin (from env)" among them), owners |
 | `fleet` | `ingest:write` | no | fleet keys ("fleet (from env)" among them) |
 | `viewer` | `explorer:read`, `analytics:sql` | yes | read-only users, MCP / agent keys |
 | `analyst` | `explorer:read`, `analytics:sql`, `identity:resolve` | yes | analyst keys (MCP agents that resolve ids) |
 | `support` | `identity:resolve`, `players:read` | yes | support bots |
 | `lookup` | `identity:resolve` | yes | lookup keys ("lookup (from env)" among them) |
+| `exec` | `fleet:exec` | no | remote exec keys (`typetorch keys create --role exec`); give one only on purpose |
+
+**`admin` is every permission but `fleet:exec`** (plans/37 v2). The admin token ("admin (from env)") and the browser
+session of a user holding the admin role (an owner) get `fleet:exec` on top; an admin `ttk_` key, a pasted-key session
+and a mobile app token don't (they go through a role that lists it, like any key). `role: "admin"` in `/v1/auth/me`
+still means "holds the admin role's set".
 
 **Custom roles** (`POST /v1/admin/roles { name, description?, permissions }`, `PATCH`, `DELETE /v1/admin/roles/<name>`)
 are stored in `fleet.sqlite` (`roles`, which also keeps the edited permissions of the editable built-ins). A role that
@@ -938,6 +945,8 @@ scope, and a key outside its role's scopes gets `403 { error: "forbidden", need 
 | `GET /v1/fleet/servers/<jobId>` | admin, web | one server's view (its heartbeats, its debug state, its [offline history](#debug-bundles-and-offline-history)); a read-only caller (no `sensitive:read`) gets its location but not its [addresses](#game-server-addresses-and-locations) |
 | `GET /v1/fleet/servers/<jobId>/bundles`, `GET /v1/fleet/bundles/<id>` | admin, web | [debug bundles](#debug-bundles-and-offline-history); a read-only caller gets a bundle's body without `playerLogs` |
 | `POST .../watch`, `POST .../commands`, `GET .../commands/<id>`, `GET /v1/fleet/debug/audit` | admin | [remote debug](#remote-debug) of one server: read-only ops only, each command audited, answers in memory only |
+| `POST /v1/fleet/servers/<jobId>/exec` | `fleet:exec` | [remote exec](#remote-exec): a signed, compiled Luau snippet on one server (the kernel checks the signature); audited and alerted |
+| `GET /v1/fleet/exec/audit`, `GET /v1/fleet/exec/audit/<id>` | `fleet:debug` + `sensitive:read` | the append-only [exec audit](#remote-exec) (the list without the bytecode, one entry with it) |
 | `GET /v1/fleet/servers/<jobId>/streams`, `POST /v1/fleet/live-map/watch`, `GET /v1/fleet/live-map` | admin | [streams and the live map](#game-defined-debug-streams-and-the-live-map) (player names and positions, memory only) |
 | `GET /v1/fleet/columns` | admin, web | the game's [custom fleet columns](#game-defined-debug-streams-and-the-live-map) (the live servers' declarations) |
 | `GET /v1/access` | admin | the CLI's last owner list (deprecated: users are the access list) |
@@ -2472,7 +2481,7 @@ section it still writes for kernels before 0.4), so it works even when a game's 
 | `POST /v1/fleet/closing` | game | the heartbeat body + `closing: true` (or `{ j, t }`): a clean close, not a lost server |
 | `POST /v1/fleet/deploy` | game | `{ s, b, a, ch, t, k?, fr?, m?, by? }` from the CLI after a release (stuck detection's start time, a chart mark and a deploy history row): `k` = `deploy`, `rollback`, `promote`, `resign`; `fr` the build the branch ran before; `m` the note (200); `by` who or what started it (64: a user, `ci`, `auto_rollback`); `t` unix ms or s (a clock a day off is replaced by the backend's) |
 | `POST /v1/fleet/mark` | game | `{ j: "cli", k: kernel\|backup, v?, pv?, b?, s?, a?, ch?, m?, t? }` from the CLI after `kernel deploy` / `kernel restore` (`v` kernel version, `pv` place version) and a backup refresh (`b`/`s`/`a` the build that became the backup). Only `j = "cli"` (one limiter key, 30 a minute) |
-| `GET /v1/fleet/servers?branch=&maxAge=` | admin, web | `{ servers: [...], players, byArtifact, byHealth, geo }` (live: seen in the last 90 s, not closed). Each server has `location`, `region` and `geoSource` and, for the admin role only, `ip`, `firstIp`, `ipChangedAt` ([addresses and locations](#game-server-addresses-and-locations)); `geo` = `{ state: ready\|missing\|off, source, attribution, attributionUrl, built }` |
+| `GET /v1/fleet/servers?branch=&maxAge=` | admin, web | `{ servers: [...], players, byArtifact, byHealth, geo }` (live: seen in the last 90 s, not closed). Each server has `location`, `region`, `geoSource`, `rules` and `execRuns` ([remote exec](#remote-exec)) and, for the admin role only, `ip`, `firstIp`, `ipChangedAt` ([addresses and locations](#game-server-addresses-and-locations)); `geo` = `{ state: ready\|missing\|off, source, attribution, attributionUrl, built }` |
 | `GET /v1/fleet/servers?gone=1&branch=&limit=` | admin, web | `{ servers: [...rows + closedAt, lostAt, state: closed\|lost, firstSeen] }`: servers that closed or were lost (kept 30 days), the most recently gone first (`limit` 200, at most 1,000) |
 | `GET /v1/fleet/servers/<jobId>/metrics?since=<unix ms>` | admin, web | `{ points: [{ t, tps, tpsMin, physFps, memMb, luaMb, players }] }`, oldest first, one per heartbeat; `t` = when it arrived (unix ms), only points after `since`; an unknown JobId gives `{ points: [] }`. A `since` older than the 2-hour raw window adds the 5-minute rollups before it (one point per bucket, `t` = the bucket's start) and `rolledUntil` (unix ms: where the raw points take over) |
 | `GET /v1/fleet/reports?seq=N` / `?artifact=ID` / `?latest` (`&branch=`) | admin, web | `{ reports: [...rows], seq, branch, artifact, startedAt, reported, results, errors, behind, stuck }` |
@@ -2651,8 +2660,66 @@ Unknown argument keys are refused; args are at most 16 KB.
   after the server picked them up). The game routes: 90 polls and 120 result posts a minute per JobId; JobIds without a
   heartbeat (or without a command out) never reach those limiters, so made-up JobIds can't grow them.
 - `GET /healthz` (admin) shows the counters and what is held (`remoteDebug: { queued, sent, done, failed, expired,
-  ignored, dropped, commands, resultBytes, watched, wake }`), never an answer. `wake` is `"off"` or
-  `{ published, failed, recent, limited }`.
+  ignored, dropped, commands, resultBytes, watched, exec, wake }`), never an answer. `wake` is `"off"` or
+  `{ published, failed, recent, limited }`; `exec` is `{ queued, ok, error, refused, failed, expired }`.
+
+### Remote exec
+
+Plans/37, contract v2 (`plans/37-remote-exec.md`, "Contract v2"). `typetorch exec <JobId>` compiles a Luau snippet on
+the owner's PC, signs it with the prod **main** key (text `tt1exec2`, which names the server's rules) and posts it here;
+the backend checks the shape, writes the audit row, raises the alert and queues remote-debug op `exec`; the server's
+kernel checks the signature against its loaded trust roots before it runs anything. **The backend never vouches for the
+code**: the admin token alone (or a compromised backend) can't run code. But a signed snippet is full trust, as powerful
+as a prod deploy: the protection against a rogue caller holding the key is detection (this audit and the alert), not
+prevention, the same as deploys.
+
+| Endpoint | Permission | Body / answer |
+|---|---|---|
+| `POST /v1/fleet/servers/<jobId>/exec` | `fleet:exec` | `{ args, wait?: 0-45 }` -> `200 { id, state, result?, error? }`: audits, alerts, watches the job, sends the instant wake, queues, holds up to `wait` s; still `queued` / `sent`: poll `GET .../commands/<id>`. `400` bad args, `409` a closed, gone or unknown server, `429` limits (and `exec_quota`: 200 execs or 20 MB of bytecode per caller per UTC day), `503 exec_audit_unavailable` when the audit row or the alert can't be written (nothing queued) |
+| `GET /v1/fleet/exec/audit?job=&before=&limit=` | `fleet:debug` + `sensitive:read` | `{ entries, next }`, newest first, without the bytecode |
+| `GET /v1/fleet/exec/audit/<id>` | `fleet:debug` + `sensitive:read` | one entry with its `bytecode` (base64) |
+
+- `args` = `{ v: 2, id: 32 hex, h: 64 hex (SHA-256 of the bytecode), exp: unix s, engine: "vm", timeout: 1-30,
+  rules: "dev" | "prod", bytecode: base64 (at most 64 KB decoded), sig: base64 Ed25519 (main key), label?: at most 80
+  characters, no control characters }`; unknown keys refused (a v1 request with `v: 1` or `sigF` is a 400); args at
+  most 128 KB (the other ops keep 16 KB).
+- **POST .../exec is the only way in**: `POST .../commands { op: "exec" }` answers 400 before any limit is taken.
+- Who: `fleet:exec` (see [Permissions](#permissions-roles-and-users)): the admin token (the key saved from
+  `TYPETORCH_ADMIN_TOKEN`, while it keeps the `admin` role), an owner's browser session, or an API key with the `exec`
+  role (or a role that lists it). Only a caller holding `fleet:exec` may give or take away the `admin` role on a user,
+  or change, revoke or regenerate the env admin key; regenerating it gives the new key the roles `admin` + `exec`, so
+  rotating `TYPETORCH_ADMIN_TOKEN` keeps exec. A custom role named `exec` from before this build is renamed
+  `exec-custom-<date>` at start (with its users and keys, logged as a WARNING), so nobody gains exec through the name. Such a key reads the targeted server's row and state (no
+  addresses, no history) so the CLI can sign the right rules, and only its own execs' answers.
+- Expiry: picked up within 30 s; once sent it expires at queued + 30 s + `timeout` + 15 s. The answer (the kernel's
+  `{ ok, returns, output, error?, traceback?, ms, interrupts, engine, signer, truncated?, notes? }`) is kept 3 minutes
+  in memory like every remote-debug answer; never on disk.
+- Limits: 20 execs a minute per caller, on top of the command limits (the kernel: one at a time, 6 a minute per server).
+  **Daily quota**: at most 200 execs or 20 MB of bytecode (as stored, base64) per caller per UTC day, counted from the
+  audit's `queued` rows (so it holds across restarts and deploys) and checked before the row is written: `429
+  exec_quota: ...` with `Retry-After` until 00:00 UTC. It bounds how fast one caller can grow the never-pruned audit.
+- **The exec audit** (`exec_audit` in the fleet SQLite file): a `queued` row is written, with the FULL bytecode, before
+  the server can pick the command up (if that write fails, the exec is refused with 503 and never queued): time, who
+  (`roblox:<UserId>`, `token`, `key:<id>`), address, JobId, branch, the rules it was signed for and the rules the
+  server's row said, label, hash, size, timeout. When it ends an `outcome` row follows: `ok` or `error` when the
+  snippet ran (it raised; its message is not kept, and whatever it returned never reads as a refusal), a kernel refusal
+  code only when the kernel refused the item (`disabled`, `rules`, `rules_mismatch`, `keys_pending`, `signature`,
+  `replay`, ...), `failed`, `expired` or `not_queued`; the run time; the **signer's fingerprint** the kernel
+  reported (8 hex, on a result or a refusal after the signature verified). Append-only: SQLite triggers abort every
+  UPDATE and DELETE on the table, nothing rotates or prunes it, no route writes it. (Someone with the server's disk can
+  still edit the file; this keeps the backend and its bugs from losing the record.) Never the result or the output.
+- The remote-debug audit (`remote-debug.jsonl` and the ring, the server page's Audit tab) also keeps a two-line summary
+  per exec (hash, label, size, rules, outcome, signer).
+- **An alert on every exec**, raised with the audit row (both must succeed): code `exec`, level `critical` for prod
+  (prod unless both the signed request and the server's row say dev; a row without `rules` is an older kernel: prod),
+  `info` for dev. It goes to the Fleet page and stream, the webhook (never deduped or throttled; the webhook's level
+  filter still applies, `critical` by default, so add `info` to `alertWebhookLevels` to hear dev execs there) and a push
+  to every phone with alert pushes on (`data.kind: "exec"`). It fires when the exec is queued, before the kernel answers, so its text says "queued".
+- **Heartbeat `rules` and `xr`** (kernel 0.6.0): the rules the kernel enforces (`"dev"` / `"prod"`) and the exec runs on
+  the server are kept on its row as `rules` and `execRuns` (`xr` never goes down while the server lives; a heartbeat
+  without them keeps them). `x` stays the A/B experiment flag. A server with `execRuns > 0` is "exec'd": the Fleet list
+  and the server page show an **exec'd** badge; treat it as untrusted until it closes (soft-shut-down a prod one).
+- `/healthz` (admin): `remoteDebug.exec = { queued, ok, error, refused, failed, expired }`.
 
 ### Game-defined debug, streams and the live map
 

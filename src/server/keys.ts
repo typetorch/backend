@@ -447,13 +447,18 @@ export class KeyStore {
 	 * or after `keepOldHours`, never later than its own expiry). A key saved from the environment becomes an ordinary one
 	 * ("admin (from env)" -> "admin"). `check` sees the key and the hours and throws (403) when the caller may not.
 	 */
-	async regenerate(id: string, input: unknown, createdBy: string, check: (key: KeyInfo, keepOldHours: number) => void): Promise<Regenerated> {
+	/**
+	 * `rolesFor`: the new key's roles when they differ from the old key's (plans/37 v2: the env admin key's exec, which
+	 * came from its origin, becomes the `exec` role of the new key); the caller has checked they are grantable.
+	 */
+	async regenerate(id: string, input: unknown, createdBy: string, check: (key: KeyInfo, keepOldHours: number) => void, rolesFor?: (key: KeyInfo) => readonly string[] | undefined): Promise<Regenerated> {
 		if (input !== undefined && (typeof input !== "object" || input === null || Array.isArray(input))) throw new KeyError("body is { keepOldHours? }", 400);
 		const hours = (input as { keepOldHours?: unknown } | undefined)?.keepOldHours ?? 0;
 		if (typeof hours !== "number" || !Number.isSafeInteger(hours) || hours < 0 || hours > KEEP_OLD_MAX_HOURS) throw new KeyError(`keepOldHours is a whole number from 0 to ${KEEP_OLD_MAX_HOURS}`, 400);
 		const row = this.rows.get(id);
 		if (!row) throw new KeyError("no such key", 404);
 		check(this.info(row), hours);
+		const newRoles = rolesFor?.(this.info(row));
 		const now = this.clock();
 		const again = (newer: string) => new KeyError(`this key was already regenerated: its new id is ${newer}`, 409);
 		if (row.replaced_by !== null) throw again(row.replaced_by);
@@ -474,7 +479,7 @@ export class KeyStore {
 			expires_at: null,
 			last_used_at: null,
 			revoked_at: null,
-			roles: row.roles,
+			roles: newRoles ? JSON.stringify(newRoles) : row.roles,
 			access_expires_at: row.access_expires_at,
 			origin: null,
 			replaced_by: null,
@@ -486,7 +491,7 @@ export class KeyStore {
 		const legacy = this.legacyOf({ ...row, access_expires_at: ends });
 		await this.db.transaction((tx) => {
 			// Only a key nobody changed, revoked or regenerated meanwhile (another request, or the other server of a rolling deploy).
-			const done = tx.run("UPDATE api_keys SET replaced_by = ?, revoked_at = ?, access_expires_at = ?, role = ?, expires_at = ? WHERE id = ? AND revoked_at IS NULL AND replaced_by IS NULL AND roles IS ?", [made.id, revoked, ends, legacy.role, legacy.expires_at, id, made.roles]);
+			const done = tx.run("UPDATE api_keys SET replaced_by = ?, revoked_at = ?, access_expires_at = ?, role = ?, expires_at = ? WHERE id = ? AND revoked_at IS NULL AND replaced_by IS NULL AND roles IS ?", [made.id, revoked, ends, legacy.role, legacy.expires_at, id, row.roles]);
 			if (done.changes !== 1) throw new KeyError("this key was just changed, revoked or regenerated: list the keys again", 409);
 			tx.run("INSERT INTO api_keys (id, name, role, hash, created_at, created_by, expires_at, last_used_at, revoked_at, roles, access_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)", [
 				made.id,

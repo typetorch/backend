@@ -89,7 +89,17 @@ const NEW_ROUTES: Record<string, string> = {
 	"GET /v1/hotfix/drafts/{id}": "GET /v1/admin/audit",
 	"POST /v1/hotfix/drafts": "POST /v1/admin/settings/test-alert",
 	"POST /v1/hotfix/drafts/{id}": "POST /v1/admin/settings/test-alert",
+	// Plans/37 v2: the exec audit (fleet:debug, and sensitive:read in the handler: both in the admin role, like the debug audit).
+	"GET /v1/fleet/exec/audit": "GET /v1/fleet/debug/audit",
+	"GET /v1/fleet/exec/audit/{id}": "GET /v1/fleet/debug/audit",
 };
+
+/**
+ * Plans/37 v2: POST .../exec needs `fleet:exec`, which no legacy role held and no role holds by default: only the admin
+ * token and an owner's (uncapped) browser session have it. Every other legacy principal is refused, the admin named key
+ * and the owner's mobile app token included.
+ */
+const EXEC_ROUTES: Record<string, readonly PrincipalName[]> = { "POST /v1/fleet/servers/{jobId}/exec": ["env-admin", "session-owner"] };
 
 /**
  * Refusals whose status changes on purpose: a named key on a mobile-app route hears "a mobile app token is required"
@@ -118,7 +128,7 @@ describe("permissions equivalence", () => {
 		expect(denies).toBeGreaterThan(cells.length / 4);
 		// No per-key rate limit and no lockout (each call has its own address); a route's own limit after the gate is fine.
 		expect(cells.some((c) => c?.error === "rate_limited" || /too many|blocked/i.test(c?.error ?? ""))).toBe(false);
-		for (const route of specRoutes()) if (!(route.key in recorded) && !(route.key in NEW_ROUTES)) throw new Error(`${route.key} is not in the fixture: record it (see the header)`);
+		for (const route of specRoutes()) if (!(route.key in recorded) && !(route.key in NEW_ROUTES) && !(route.key in EXEC_ROUTES)) throw new Error(`${route.key} is not in the fixture: record it (see the header)`);
 	});
 
 	test("every route × every legacy principal: the same allow / deny as before (the listed changes aside)", () => {
@@ -152,6 +162,18 @@ describe("permissions equivalence", () => {
 			for (const p of PRINCIPALS) {
 				const want = changed(like, p, old) ?? classOf(old[p] as Cell);
 				if (classOf(now[p] as Cell) !== want) diffs.push(`${key} as ${p}: ${now[p]?.status} ${now[p]?.error ?? ""}, but ${like} ${want}s`);
+			}
+		}
+		// Plans/37 v2: the exec route, exactly the listed principals.
+		for (const [key, allowed] of Object.entries(EXEC_ROUTES)) {
+			const now = run.matrix[key];
+			if (!now) {
+				diffs.push(`${key}: not called`);
+				continue;
+			}
+			for (const p of PRINCIPALS) {
+				const want = allowed.includes(p) ? "allow" : "deny";
+				if (now[p] && classOf(now[p] as Cell) !== want) diffs.push(`${key} as ${p}: ${now[p]?.status} ${now[p]?.error ?? ""}, want ${want}`);
 			}
 		}
 		// The removed blessing routes: 410 blessing_removed to every principal.

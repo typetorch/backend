@@ -328,6 +328,16 @@ export interface ParsedHeartbeat {
 	 * only, never trusted for anything security-related.
 	 */
 	region?: string | null;
+	/**
+	 * Plans/37 v2 (kernel 0.6.0): the rules the kernel enforces on this server (`rules`: "dev" | "prod"); null (missing,
+	 * older kernels, anything else) keeps the stored one.
+	 */
+	rules?: "dev" | "prod" | null;
+	/**
+	 * Plans/37 v2: remote exec runs on this server (`xr`, a whole number, omitted at 0). Stored as the highest seen, so a
+	 * server once exec'd stays marked until it closes; null keeps the stored one.
+	 */
+	execRuns?: number | null;
 }
 
 /** One point of a server's metrics history (`GET /v1/fleet/servers/<job>/metrics`); t = when it arrived (unix ms). */
@@ -426,6 +436,8 @@ export function parseHeartbeat(raw: unknown, jobHeader?: string | null): ParsedH
 		...parseMetrics(b.pf, b.bu),
 		columns: parseColumnValues(b.cv),
 		region: parseRegion(b.region),
+		rules: b.rules === "dev" || b.rules === "prod" ? b.rules : null,
+		execRuns: typeof b.xr === "number" && Number.isInteger(b.xr) && b.xr >= 0 && b.xr <= 1_000_000_000 ? b.xr : null,
 	};
 }
 
@@ -585,6 +597,8 @@ export function parseAlert(raw: unknown, source: "game" | "cli" = "game"): NewAl
 	if (!(ALERT_LEVELS as readonly string[]).includes(level ?? "")) throw new FleetInputError("level must be critical, warning or info");
 	const code = text(b, "code", 64, true) as string;
 	if (!/^[a-z0-9_.-]+$/.test(code)) throw new FleetInputError("code must be lowercase letters, digits, _ . -");
+	// Plans/37 v2: `exec` is the backend's own alert (raised for every remote exec); a game or the CLI can't fake one.
+	if (code === "exec") throw new FleetInputError('code "exec" is reserved for the backend\'s remote exec alert');
 	// The CLI posts with j = "cli" (cli/src/fleet.ts alertBody); auto_rollback only ever comes from the CLI.
 	const fromCli = source === "cli" || code === "auto_rollback" || b.j === "cli";
 	return {
@@ -817,6 +831,10 @@ interface ServerRow {
 	cv?: string | null;
 	/** game.ServerRegion's IATA code (the latest non-empty one), or null (older kernels, Studio). */
 	server_region?: string | null;
+	/** Plans/37 v2: the kernel's rules ("dev" | "prod"), or null (older kernels). */
+	rules?: string | null;
+	/** Plans/37 v2: remote exec runs (the highest `xr` seen), or null (never sent). */
+	exec_runs?: number | null;
 	/** From the ip_geo join on the latest address (null: no lookup stored). */
 	geo_country?: string | null;
 	geo_country_name?: string | null;
@@ -835,7 +853,7 @@ interface ServerRow {
  */
 const SERVER_COLUMNS =
 	"job, server_type, branch, channel, artifact, players, max_players, started_at, last_write, place_id, place_version, experiment, kernel, applied_seq, generation, health, last_error, server_version, budget, tps, tps_min, phys_fps, mem_mb, lua_mb, first_seen, last_seen, closed_at, lost_at, " +
-	"servers.ip AS ip, first_ip, ip_changed_at, cv, server_region, g.country AS geo_country, g.country_name AS geo_country_name, g.region AS geo_region, g.city AS geo_city, g.lat AS geo_lat, g.lon AS geo_lon, g.asn AS geo_asn, g.org AS geo_org, g.looked_up AS geo_at";
+	"servers.ip AS ip, first_ip, ip_changed_at, cv, server_region, rules, exec_runs, g.country AS geo_country, g.country_name AS geo_country_name, g.region AS geo_region, g.city AS geo_city, g.lat AS geo_lat, g.lon AS geo_lon, g.asn AS geo_asn, g.org AS geo_org, g.looked_up AS geo_at";
 
 /** servers with the stored lookup of each row's latest address (ip_geo, fleet/geo.ts). */
 const SERVERS_FROM = "servers LEFT JOIN ip_geo g ON g.ip = servers.ip";
@@ -857,6 +875,9 @@ const ADDED_SERVER_COLUMNS: [string, string][] = [
 	["cv", "TEXT"],
 	// game.ServerRegion (fleet/regions.ts): the data center's IATA code, the location's source of truth when known.
 	["server_region", "TEXT"],
+	// Plans/37 v2: the kernel's rules and the remote exec runs (heartbeat `rules`, `xr`).
+	["rules", "TEXT"],
+	["exec_runs", "INTEGER"],
 ];
 
 /** The stored IP lookup as the API's location, or null (none stored, or the database knew nothing). */
@@ -945,6 +966,8 @@ function serverInfo(r: ServerRow, now: number): ServerInfo {
 		region: r.server_region ?? null,
 		...locationOf(r),
 		cv: columnValuesOf(r.cv),
+		rules: r.rules === "dev" || r.rules === "prod" ? r.rules : null,
+		execRuns: r.exec_runs ?? 0,
 	};
 }
 
@@ -1048,7 +1071,7 @@ CREATE TABLE IF NOT EXISTS servers (
 	job TEXT PRIMARY KEY, server_type TEXT, branch TEXT, channel TEXT, artifact TEXT, players INTEGER, max_players INTEGER, started_at INTEGER,
 	last_write INTEGER, place_id INTEGER, experiment INTEGER, kernel TEXT, applied_seq INTEGER, generation INTEGER, health TEXT,
 	last_error TEXT, server_version INTEGER, sent_at INTEGER, budget TEXT, tps REAL, tps_min REAL, phys_fps REAL, mem_mb REAL, lua_mb REAL,
-	place_version INTEGER, ip TEXT, first_ip TEXT, ip_changed_at INTEGER, cv TEXT, server_region TEXT, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, closed_at INTEGER, lost_at INTEGER);
+	place_version INTEGER, ip TEXT, first_ip TEXT, ip_changed_at INTEGER, cv TEXT, server_region TEXT, rules TEXT, exec_runs INTEGER, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, closed_at INTEGER, lost_at INTEGER);
 CREATE INDEX IF NOT EXISTS servers_branch ON servers (branch, last_seen);
 CREATE INDEX IF NOT EXISTS servers_seen ON servers (last_seen);
 CREATE INDEX IF NOT EXISTS servers_open ON servers (last_seen) WHERE closed_at IS NULL AND lost_at IS NULL;
@@ -1283,13 +1306,15 @@ export class FleetService {
 		const job = p.job;
 		const before = await this.db.first<ServerRow>(`SELECT ${SERVER_COLUMNS} FROM ${SERVERS_FROM} WHERE job = ?`, [job]);
 		const experiment = p.experiment;
-		const row: SqlValue[] = [p.job, p.serverType, p.branch, p.channel, p.artifact, p.players, p.maxPlayers, p.startedAt, p.lastWrite, p.placeId, experiment, p.kernel, p.appliedSeq, p.generation, p.health, p.lastError, p.serverVersion, p.sentAt, p.budget, p.tps, p.tpsMin, p.physFps, p.memMb, p.luaMb, p.placeVersion, p.keepColumns ? (before?.cv ?? null) : (p.columns ?? null), ip, ip, p.region ?? null, now, now];
+		const row: SqlValue[] = [p.job, p.serverType, p.branch, p.channel, p.artifact, p.players, p.maxPlayers, p.startedAt, p.lastWrite, p.placeId, experiment, p.kernel, p.appliedSeq, p.generation, p.health, p.lastError, p.serverVersion, p.sentAt, p.budget, p.tps, p.tpsMin, p.physFps, p.memMb, p.luaMb, p.placeVersion, p.keepColumns ? (before?.cv ?? null) : (p.columns ?? null), ip, ip, p.region ?? null, p.rules ?? null, p.execRuns ?? null, now, now];
 		// One commit: the row, the history point (kernel 0.4.2: one per heartbeat) and the per-server cap on points.
 		// The address: an unknown one (null) keeps the stored one; first_ip is set once; ip_changed_at when it moves.
 		await this.db.transaction((tx) => {
 			tx.run(
-				`INSERT INTO servers (job, server_type, branch, channel, artifact, players, max_players, started_at, last_write, place_id, experiment, kernel, applied_seq, generation, health, last_error, server_version, sent_at, budget, tps, tps_min, phys_fps, mem_mb, lua_mb, place_version, cv, ip, first_ip, server_region, first_seen, last_seen) ` +
-					`VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(job) DO UPDATE SET server_type = excluded.server_type, branch = excluded.branch, channel = excluded.channel, ` +
+				`INSERT INTO servers (job, server_type, branch, channel, artifact, players, max_players, started_at, last_write, place_id, experiment, kernel, applied_seq, generation, health, last_error, server_version, sent_at, budget, tps, tps_min, phys_fps, mem_mb, lua_mb, place_version, cv, ip, first_ip, server_region, rules, exec_runs, first_seen, last_seen) ` +
+					`VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(job) DO UPDATE SET server_type = excluded.server_type, branch = excluded.branch, channel = excluded.channel, ` +
+					// Plans/37 v2: a heartbeat without rules / xr keeps them; the exec count never goes down (an exec'd server stays marked).
+					`rules = COALESCE(excluded.rules, servers.rules), exec_runs = CASE WHEN excluded.exec_runs IS NULL THEN servers.exec_runs WHEN servers.exec_runs IS NULL OR excluded.exec_runs > servers.exec_runs THEN excluded.exec_runs ELSE servers.exec_runs END, ` +
 					`ip = COALESCE(excluded.ip, servers.ip), server_region = COALESCE(excluded.server_region, servers.server_region), first_ip = COALESCE(servers.first_ip, excluded.ip), ` +
 					`ip_changed_at = CASE WHEN excluded.ip IS NOT NULL AND servers.ip IS NOT NULL AND excluded.ip <> servers.ip THEN excluded.last_seen ELSE servers.ip_changed_at END, ` +
 					`artifact = excluded.artifact, players = excluded.players, max_players = excluded.max_players, started_at = excluded.started_at, ` +
@@ -1311,7 +1336,7 @@ export class FleetService {
 		if (!before || before.closed_at !== null) change = "new";
 		else if (before.lost_at !== null) change = "back";
 		else {
-			const keys: (keyof ServerRow)[] = ["branch", "artifact", "players", "applied_seq", "generation", "health", "last_error", "kernel", "experiment", "ip", "cv", "server_region"];
+			const keys: (keyof ServerRow)[] = ["branch", "artifact", "players", "applied_seq", "generation", "health", "last_error", "kernel", "experiment", "ip", "cv", "server_region", "rules", "exec_runs"];
 			if (keys.some((k) => before[k] !== after[k])) change = "update";
 		}
 		if (change) this.emit({ type: "server", change, server: serverInfo(after, now) });
@@ -1593,6 +1618,28 @@ export class FleetService {
 	/** A backend alert (src/alerts): stored, streamed and published like the sweep's (source server). */
 	async serverAlert(a: { level: AlertLevel; code: string; message: string; branch: string | null; artifact: string | null; seq: number | null; details: Record<string, unknown> | null }): Promise<Alert> {
 		return this.addAlert({ ...a, message: a.message.slice(0, 500), job: null, generation: null, kernel: null, source: "server" });
+	}
+
+	/**
+	 * Plans/37 v2: the `exec` alert, raised for EVERY remote exec before it is queued (the HTTP handler refuses the exec
+	 * when this throws). Level `critical` for prod rules (the contract's "error"; the fleet has no such level, and
+	 * critical is what the webhook sends by default) and `info` for dev. The notifier never dedups or throttles `exec`.
+	 */
+	async execAlert(e: { id: string; job: string; branch: string | null; rules: "dev" | "prod"; who: string; label: string | null; h: string; bytes: number }): Promise<Alert> {
+		const label = e.label ? ` "${e.label}"` : "";
+		return this.addAlert({
+			level: e.rules === "prod" ? "critical" : "info",
+			code: "exec",
+			message: `remote exec${label} (${e.bytes} B, h=${e.h.slice(0, 8)}) queued by ${e.who} on ${e.rules} server ${e.job}${e.branch ? ` (branch ${e.branch})` : ""}: if the kernel accepts it, it runs with full trust; soft-shut-down the server when done if it is prod`.slice(0, 500),
+			job: e.job,
+			branch: e.branch,
+			artifact: null,
+			seq: null,
+			generation: null,
+			kernel: null,
+			source: "server",
+			details: { id: e.id, rules: e.rules, who: e.who, h: e.h, bytes: e.bytes, ...(e.label ? { label: e.label } : {}) },
+		});
 	}
 
 	/**

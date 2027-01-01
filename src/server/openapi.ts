@@ -12,7 +12,7 @@ import { ruleFor } from "./permissions.ts";
 import { NAME_MAX as SAVED_QUERY_NAME_MAX, PINNED_MAX, SAVED_QUERIES_MAX, SAVED_QUERY_CHARTS, WRITES_PER_MINUTE as SAVED_QUERY_WRITES } from "./saved-queries.ts";
 
 /** Who may call a route: the roles of README "Routes and roles". */
-type Role = "game" | "admin" | "web" | "lookup" | "open" | "support" | "mobile";
+type Role = "game" | "admin" | "web" | "lookup" | "open" | "support" | "mobile" | "exec";
 
 type Schema = Record<string, unknown>;
 
@@ -118,6 +118,8 @@ const SCHEMAS: Record<string, Schema> = {
 			region: nullable("string", "game.ServerRegion: the hosting data center's IATA airport code (IAD, LHR...); null from older kernels and Studio"),
 			geoSource: { type: ["string", "null"], enum: ["roblox", "ip", null], description: "where location came from: roblox (the region), ip (the IP database estimate), null (unknown)" },
 			cv: { type: ["object", "null"], description: "plans/34: the game's custom column values (name -> string, number, bool or null); null when it declares none" },
+			rules: { type: ["string", "null"], enum: ["dev", "prod", null], description: "plans/37 v2: the rules the kernel enforces on this server (heartbeat `rules`; a dev branch running a prod artifact is prod); null from older kernels (treat as prod). The CLI signs exec for this tier" },
+			execRuns: { type: "integer", description: "plans/37 v2: remote exec runs on this server (heartbeat `xr`; never goes down while the server lives). Over 0: the server is \"exec'd\" (treat as untrusted until it closes)" },
 		},
 	},
 };
@@ -784,9 +786,9 @@ const ROUTES: Route[] = [
 		method: "get",
 		path: "/v1/fleet/servers/{jobId}",
 		tag: "fleet",
-		roles: ["admin", "web"],
+		roles: ["admin", "web", "exec"],
 		summary: "One server: heartbeats, debug state, offline history",
-		description: "`{ server, state, history, debug, geo }`; the web role gets the server without `ip` / `firstIp`.",
+		description: "`{ server, state, history, debug, geo }`; the web role gets the server without `ip` / `firstIp`. Plans/37 v2: a caller with only `fleet:exec` reads it too (the CLI reads `rules` before it signs an exec): `{ server, state }`, no addresses.",
 		params: [JOB],
 		response: obj({ server: { oneOf: [ref("FleetServer"), { type: "null" }] }, state: str("live, closed, lost, gone or unknown"), history: obj(), debug: obj(), geo: ref("GeoStatus") }),
 	},
@@ -823,8 +825,47 @@ const ROUTES: Route[] = [
 	{ method: "get", path: "/v1/fleet/stream", tag: "fleet", roles: ["admin", "web"], summary: "Server-Sent Events of fleet changes", description: "A `server` event carries a FleetServer; the web role gets it without `ip` / `firstIp`.", ok: { status: 200, description: "an event stream", contentType: "text/event-stream" } },
 	{ method: "post", path: "/v1/fleet/servers/{jobId}/watch", tag: "fleet", roles: ["admin"], summary: "Remote debug: watch a server", params: [JOB] },
 	{ method: "post", path: "/v1/fleet/servers/{jobId}/commands", tag: "fleet", roles: ["admin"], summary: "Remote debug: queue a read-only command", params: [JOB], body: obj({ op: str(), args: obj() }, ["op"]) },
-	{ method: "get", path: "/v1/fleet/servers/{jobId}/commands/{id}", tag: "fleet", roles: ["admin"], summary: "Remote debug: one command's answer", params: [JOB, p("id", "the command id")] },
+	{ method: "get", path: "/v1/fleet/servers/{jobId}/commands/{id}", tag: "fleet", roles: ["admin", "exec"], summary: "Remote debug: one command's answer (with fleet:exec: its own execs' answers only)", params: [JOB, p("id", "the command id")] },
 	{ method: "get", path: "/v1/fleet/debug/audit", tag: "fleet", roles: ["admin"], summary: "Remote debug audit list" },
+	{
+		method: "post",
+		path: "/v1/fleet/servers/{jobId}/exec",
+		tag: "fleet",
+		roles: ["admin", "exec"],
+		summary: "Remote exec (plans/37 v2): queue a signed, compiled Luau snippet on one server and hold up to `wait` s for the answer",
+		description:
+			"`200 { id, state, result?, error? }`; while still queued / sent, poll GET .../commands/{id}. The backend checks the shape only; the kernel checks the Ed25519 signature (the prod MAIN key only) over the signed text `tt1exec2`. Needs `fleet:exec` (the admin token and owners' browser sessions hold it; an API key through the built-in `exec` role or a role listing it). The only way to queue an exec: `POST .../commands` refuses op `exec` (400). 20 a minute per caller, and a daily quota of 200 execs or 20 MB of bytecode per caller per UTC day, checked before the audit row (429 `exec_quota: ...`, Retry-After until 00:00 UTC). Every exec is written to the append-only exec audit (with its full bytecode) before the server can pick it up, and raises an `exec` alert (prod rules: critical, dev: info) to the webhook and the phones.",
+		params: [JOB],
+		body: obj(
+			{
+				args: obj(
+					{ v: int("2"), id: str("32 lowercase hex"), h: str("SHA-256 of the bytecode, 64 lowercase hex"), exp: int("unix seconds"), engine: str('"vm"'), timeout: int("1..30"), rules: { type: "string", enum: ["dev", "prod"], description: "the rules the request was signed for (the kernel refuses rules_mismatch)" }, bytecode: str("base64, at most 64 KB decoded"), sig: str("Ed25519 (main key), base64"), label: str("at most 80 characters, no control characters") },
+					["v", "id", "h", "exp", "engine", "timeout", "rules", "bytecode", "sig"],
+				),
+				wait: int("0..45 seconds"),
+			},
+			["args"],
+		),
+	},
+	{
+		method: "get",
+		path: "/v1/fleet/exec/audit",
+		tag: "fleet",
+		roles: ["admin"],
+		summary: "Remote exec audit (plans/37 v2): every exec, newest first, without the bytecode",
+		description:
+			"`{ entries: [{ id, execId, at, who, ip, job, branch, rules, label, h, bytes, timeout, signer, outcome, outcomeAt, ms }], next }`. Append-only (SQLite triggers refuse UPDATE and DELETE), never rotated or pruned. Needs `fleet:debug` and `sensitive:read` (addresses and code).",
+		params: [q("job", "one JobId"), q("before", "the last page's next (an entry's seq)", int()), q("limit", "1..200, default 50", int())],
+	},
+	{
+		method: "get",
+		path: "/v1/fleet/exec/audit/{id}",
+		tag: "fleet",
+		roles: ["admin"],
+		summary: "One remote exec from the audit, with its full bytecode (base64)",
+		description: "The list's entry plus `bytecode` (base64). Needs `fleet:debug` and `sensitive:read`.",
+		params: [p("id", "the command id (the audit entry's id)")],
+	},
 	{
 		method: "get",
 		path: "/v1/fleet/servers/{jobId}/streams",
@@ -1134,6 +1175,7 @@ const ROLE_TEXT: Record<Role, string> = {
 	lookup: "a key with the lookup role",
 	support: "a named key with players:read (support or admin role)",
 	mobile: "a mobile app token only (ttm_...)",
+	exec: "a caller with fleet:exec (the admin token, an owner's browser session, a key with the exec role)",
 };
 
 function security(roles: Role[]): Record<string, string[]>[] {
@@ -1144,7 +1186,7 @@ function security(roles: Role[]): Record<string, string[]>[] {
 	if (roles.includes("admin") || roles.includes("web")) out.push({ session: [] });
 	if (roles.includes("admin") || roles.includes("web") || roles.includes("mobile")) out.push({ mobileToken: [] });
 	if (roles.includes("lookup")) out.push({ lookupToken: [] });
-	if (roles.includes("support")) out.push({ namedKey: [] });
+	if (roles.includes("support") || roles.includes("exec")) out.push({ namedKey: [] });
 	return out;
 }
 
@@ -1174,6 +1216,7 @@ function operation(r: Route): Schema {
 		description: r.description ? `${roles}\n\n${r.description}` : roles,
 		"x-roles": r.roles,
 		...(permission !== undefined ? { "x-permission": permission } : {}),
+		...(rule?.alt && rule.path === r.path ? { "x-permission-alt": rule.alt } : {}),
 		...(r.params ? { parameters: r.params.map((x) => ({ name: x.name, in: x.in ?? "query", description: x.description, required: x.required ?? false, schema: x.schema ?? str() })) } : {}),
 		...(r.body ? { requestBody: { required: true, content: { "application/json": { schema: r.body } } } } : {}),
 		security: security(r.roles),
@@ -1267,7 +1310,7 @@ export function llmsTxt(o: DocsOptions = {}): string {
 
 Key facts for agents:
 - The API is described by the OpenAPI spec below; read it instead of crawling the docs. Every /v1 route is also served as /api/v1/....
-- Credentials are API keys with roles, and each route needs one permission (\`x-permission\` in the spec; \`GET /v1/auth/me\` lists what a key holds). Built-in roles: admin (everything), fleet (game servers write), viewer (reads the explorer, read-only SQL), analyst (viewer + pid <-> UserId), support (one player's rows by UserId + the lookup), lookup (\`GET /v1/identity/resolve\` only). An agent should get a key with the smallest role that does the job (viewer or analyst for MCP, lookup for pid <-> UserId), never an admin key.
+- Credentials are API keys with roles, and each route needs one permission (\`x-permission\` in the spec; \`GET /v1/auth/me\` lists what a key holds). Built-in roles: admin (everything but fleet:exec), fleet (game servers write), exec (remote exec only: fleet:exec, which the admin token and owners' browser sessions also hold), viewer (reads the explorer, read-only SQL), analyst (viewer + pid <-> UserId), support (one player's rows by UserId + the lookup), lookup (\`GET /v1/identity/resolve\` only). An agent should get a key with the smallest role that does the job (viewer or analyst for MCP, lookup for pid <-> UserId), never an admin key.
 - Never handle or ask for these secrets in chat; the operator sets them. Ask the operator to run any request that changes the server (settings, access, erasure, remote debug commands).
 - For analytics, \`GET /v1/queries\` lists the logical queries and \`POST /v1/query/<name>\` runs one (\`{ filters, options }\`); \`POST /v1/sql\` runs one read-only SELECT.
 - MCP: \`POST ${base}/v1/mcp\` is an MCP server (Streamable HTTP, Bearer auth, read-only) with the recorded sessions as tools: \`render_frame\` and \`contact_sheet\` return images of what the player's screen showed (the recorded UI, no 3D world), \`ui_lint\` / \`ui_lint_recent\` / \`ui_lint_diff\` find layout problems (UI over the crosshair, off-screen text, small tap targets on phones), \`last_screens\` shows what quitters last saw, \`build_report\` is the post-deploy check (new UI problems against the previous build, new errors, alerts), plus \`error_logs\`, \`live_servers\`, \`deploys\`, \`alerts\`, \`experiments\`, \`replay_summary\` and \`run_query\`; tools act with the caller's own role. The same as plain routes: \`GET /v1/recordings/<sid>/frame.png?t=12.5s\`, \`sheet.png\`, \`ui\`, \`ui-lint\`, \`summary\`, and \`GET /v1/recordings/ui-lint\`.

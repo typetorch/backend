@@ -367,8 +367,9 @@ export function NetworkTab({ active }: { active: boolean }) {
 
 const AUDIT_COLUMNS: DataColumn<DebugAuditEntry>[] = [
 	{ id: "at", header: "When (UTC)", type: "date", accessor: (a) => a.at, cell: (a) => fmtTime(a.at), className: "font-mono text-xs tabular-nums" },
-	{ id: "who", header: "Who", type: "enum", accessor: (a) => a.who, cell: (a) => (a.who === "token" ? "admin token" : a.who), className: "font-mono text-xs" },
-	{ id: "op", header: "Op", type: "enum", accessor: (a) => a.op, className: "font-mono text-xs" },
+	{ id: "who", header: "Who", type: "enum", accessor: (a) => a.who, cell: (a) => (a.who === "token" ? "admin token" : a.who.startsWith("key:") ? `API key ${a.who.slice(4)}` : a.who), className: "font-mono text-xs" },
+	// An exec has two lines (queued, then its outcome): "exec" and "exec: <outcome>".
+	{ id: "op", header: "Op", type: "enum", accessor: (a) => (a.outcome ? `${a.op}: ${a.outcome}` : a.op), className: "font-mono text-xs" },
 	{ id: "args", header: "Args", accessor: (a) => a.args || null, className: "text-xs" },
 	{ id: "ip", header: "From", accessor: (a) => a.ip || null, className: "font-mono text-xs" },
 	{ id: "id", header: "Command", accessor: (a) => a.id, className: "font-mono text-xs", defaultHidden: true },
@@ -396,7 +397,7 @@ export function AuditTab({ active, job }: { active: boolean; job: string }) {
 			) : audit.isError ? (
 				<ErrorState error={audit.error} title="Could not load the audit" />
 			) : audit.data ? (
-				<DataTable id="server-audit" label="Remote debug audit" columns={AUDIT_COLUMNS} data={rows} rowId={(a) => a.id} defaultSort={[{ id: "at", desc: true }]} empty={<EmptyState>No commands for this server yet.</EmptyState>} />
+				<DataTable id="server-audit" label="Remote debug audit" columns={AUDIT_COLUMNS} data={rows} rowId={(a) => (a.outcome ? `${a.id}:${a.outcome}` : a.id)} defaultSort={[{ id: "at", desc: true }]} empty={<EmptyState>No commands for this server yet.</EmptyState>} />
 			) : null}
 		</div>
 	);

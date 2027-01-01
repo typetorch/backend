@@ -75,6 +75,47 @@ async function tableExists(db: FleetDb, name: string): Promise<boolean> {
 	return (await db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [name])).length > 0;
 }
 
+/**
+ * Plans/37 v2: `exec` is now a fixed built-in role (fleet:exec, remote exec). A custom role someone made with that name
+ * before must not silently become it (its keys and users would get remote exec): it is renamed `exec-custom-<date>`,
+ * with every key and user holding it, and logged loudly.
+ */
+async function renameCustomExec(db: FleetDb, clock: () => number, log: (line: string) => void): Promise<void> {
+	if (!(await db.first("SELECT 1 AS found FROM roles WHERE name = 'exec'"))) return;
+	const now = clock();
+	const day = new Date(now).toISOString().slice(0, 10).replaceAll("-", "");
+	// Only scan api_keys when it already has its roles column (older databases get it later, in KeyStore.open).
+	const keysTable = (await tableExists(db, "api_keys")) && (await db.all<{ name: string }>("PRAGMA table_info(api_keys)")).some((c) => c.name === "roles");
+	// Everything inside one transaction: two backends starting at once (a rolling deploy) rename it once; the second sees
+	// no "exec" row, moves nobody and logs nothing.
+	const moved = await db.transaction((tx) => {
+		let name = `exec-custom-${day}`;
+		for (let n = 2; tx.all("SELECT 1 AS found FROM roles WHERE name = ?", [name]).length; n++) name = `exec-custom-${day}-${n}`;
+		if (tx.run("UPDATE roles SET name = ?, updated_at = ? WHERE name = 'exec'", [name, now]).changes !== 1) return null;
+		const rename = (list: string) => {
+			const roles = JSON.parse(list) as unknown;
+			return Array.isArray(roles) && roles.includes("exec") ? JSON.stringify(roles.map((r) => (r === "exec" ? name : r))) : undefined;
+		};
+		let users = 0;
+		let keys = 0;
+		for (const u of tx.all<{ user_id: number; roles: string }>("SELECT user_id, roles FROM users WHERE roles LIKE '%\"exec\"%'")) {
+			const next = rename(u.roles);
+			if (next) users += tx.run("UPDATE users SET roles = ? WHERE user_id = ?", [next, u.user_id]).changes;
+		}
+		if (keysTable)
+			for (const k of tx.all<{ id: string; roles: string | null }>("SELECT id, roles FROM api_keys WHERE roles LIKE '%\"exec\"%'")) {
+				const next = k.roles ? rename(k.roles) : undefined;
+				if (next) keys += tx.run("UPDATE api_keys SET roles = ? WHERE id = ?", [next, k.id]).changes;
+			}
+		return { name, users, keys };
+	});
+	if (!moved) return;
+	const name = moved.name;
+	log(
+		`WARNING: a custom role named "exec" existed; "exec" is now the built-in remote exec role (fleet:exec, plans/37). It was renamed "${name}" with the same permissions (${moved.users} user(s) and ${moved.keys} key(s) moved to it), so nobody gained remote exec. Rename it in Access if you like.`,
+	);
+}
+
 /** A one-time step done (`access_meta`): migrations run once, so removing what they added sticks. */
 export async function metaGet(db: FleetDb, key: string): Promise<string | undefined> {
 	await db.exec(SCHEMA);
@@ -104,12 +145,13 @@ export class RoleStore {
 		private readonly clock: () => number,
 	) {}
 
-	static async open(db: FleetDb, clock: () => number = Date.now): Promise<RoleStore> {
+	static async open(db: FleetDb, clock: () => number = Date.now, log: (line: string) => void = console.error): Promise<RoleStore> {
 		await db.exec(SCHEMA);
 		// The earlier name of this table (unreleased builds of plans/38): copied once, then dropped.
 		if (await tableExists(db, "groups")) {
 			await db.exec("INSERT OR IGNORE INTO roles (name, description, permissions, created_at, created_by, updated_at) SELECT name, description, permissions, created_at, created_by, updated_at FROM groups; DROP TABLE groups;");
 		}
+		await renameCustomExec(db, clock, log);
 		const store = new RoleStore(db, clock);
 		await store.reload();
 		return store;

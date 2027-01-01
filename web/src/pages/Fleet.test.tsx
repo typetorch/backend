@@ -61,6 +61,14 @@ const cells = (header: string) => {
 const sortBy = (name: string, options?: { shiftKey?: boolean }) => fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${name}`) }), options);
 
 describe("the fleet servers table", () => {
+	it("marks a server that ran a remote exec (execRuns > 0) with an exec'd badge; others and older rows show none", () => {
+		mount([server("job-x", { execRuns: 2, rules: "prod" }), server("job-y", { execRuns: 0, rules: "dev" }), server("job-z")]);
+		expect(jobs()).toEqual(["job-x exec'd", "job-y", "job-z"]);
+		const badge = screen.getByText("exec'd");
+		expect(badge.getAttribute("title")).toContain("2 remote exec runs on this server (prod rules)");
+		expect(badge.getAttribute("title")).toContain("soft-shut-down");
+	});
+
 	it("shows players as '47 / 60' but sorts them by the number", () => {
 		mount();
 		expect(screen.getByText("47 / 60")).toBeTruthy();

@@ -7,6 +7,7 @@ import { DataTable, type DataColumn } from "@/components/data-table";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { HealthBadge } from "@/components/HealthReasons";
+import { ExecBadge, isExecd } from "@/components/ExecBadge";
 import { CountryCode, countryCounts, GeoCredit, hasLocation, isIpEstimate, LocationLabel, locationText, networkText, placeText, type CountryCount } from "@/components/ServerLocation";
 import { api } from "@/lib/api";
 import { allows, useAuth } from "@/lib/auth";
@@ -183,10 +184,20 @@ export const SERVER_COLUMNS: DataColumn<FleetServer>[] = [
 		id: "job",
 		header: "Job",
 		accessor: (s) => s.job,
-		cell: (s) => <JobLink job={s.job} />,
+		cell: (s) =>
+			isExecd(s) ? (
+				<>
+					<JobLink job={s.job} /> <ExecBadge server={s} />
+				</>
+			) : (
+				<JobLink job={s.job} />
+			),
 		className: "font-mono text-xs",
 	},
 	{ id: "type", header: "Type", type: "enum", accessor: (s) => s.serverType },
+	// Plans/37 v2: the rules the kernel enforces, and whether a remote exec ran here (the badge next to the JobId).
+	{ id: "rules", header: "Rules", type: "enum", accessor: (s) => s.rules ?? null, defaultHidden: true },
+	{ id: "execd", header: "Exec'd", type: "boolean", accessor: (s) => isExecd(s), defaultHidden: true },
 	{ id: "branch", header: "Branch", type: "enum", accessor: (s) => s.branch },
 	{ id: "channel", header: "Channel", type: "enum", accessor: (s) => s.channel ?? null, defaultHidden: true },
 	{
